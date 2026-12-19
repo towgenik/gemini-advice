@@ -1,0 +1,22 @@
+#!/bin/bash
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+suites=("test/static")
+
+# Run every suite even when an earlier one fails, so a single failure cannot
+# hide the rest of the results.
+failed=()
+for suite in "${suites[@]}"; do
+  printf '==> %s\n' "$suite"
+  if ! "$ROOT/$suite"; then
+    failed+=("$suite")
+  fi
+done
+
+if (( ${#failed[@]} > 0 )); then
+  printf '\n%d of %d suites failed:\n' "${#failed[@]}" "${#suites[@]}" >&2
+  printf '  %s\n' "${failed[@]}" >&2
+  exit 1
+fi

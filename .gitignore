@@ -1,0 +1,36 @@
+# Dependencies and generated staging output
+node_modules/
+dist/
+build/
+coverage/
+test-results/
+playwright-report/
+.web-ext-artifacts/
+
+# Extension packages and signing material
+*.zip
+*.crx
+*.xpi
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local environment and browser profiles
+.env
+.env.*
+!.env.example
+.local/
+tmp/
+
+# Python bytecode and caches
+__pycache__/
+*.pyc
+.venv/
+
+# Editor and OS noise
+.claude/
+.idea/
+.vscode/
+.DS_Store
+*.log

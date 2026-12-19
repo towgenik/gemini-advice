@@ -1,0 +1,15 @@
+{
+  "name": "gemini-advice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Environment scaffold for the gemini-advice browser extension.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "node scripts/check-scaffold.mjs",
+    "stage": "node scripts/stage.mjs",
+    "test": "./test/all"
+  }
+}

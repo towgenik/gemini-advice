@@ -1,0 +1,60 @@
+#!/bin/bash
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+
+shopt -s nullglob
+discovered=("$ROOT"/test/static.d/*-test.sh)
+shopt -u nullglob
+
+tests=()
+for test_file in "${discovered[@]}"; do
+  if [[ $(basename -- "$test_file") != "base-test.sh" ]]; then
+    tests+=("$test_file")
+  fi
+done
+
+if (( ${#tests[@]} == 0 )); then
+  printf 'No static tests found in %s/test/static.d\n' "$ROOT" >&2
+  exit 1
+fi
+
+log_dir=$(mktemp -d "${TMPDIR:-/tmp}/gemini-advice-test.XXXXXX")
+failed=()
+skipped=()
+
+for test_file in "${tests[@]}"; do
+  name=$(basename -- "$test_file")
+  log="$log_dir/${name%.sh}.log"
+  printf '==> %s\n' "$name"
+
+  status=0
+  (cd "$ROOT" && bash "$test_file") >"$log" 2>&1 || status=$?
+  cat "$log"
+
+  if (( status != 0 )); then
+    failed+=("$test_file")
+  elif grep -q '^ok - .* # SKIP' "$log"; then
+    skipped+=("$test_file")
+  fi
+done
+
+printf '\nLogs: %s\n' "$log_dir"
+
+if (( ${#skipped[@]} > 0 )); then
+  printf '%d static test file(s) reported skips:\n' "${#skipped[@]}"
+  printf '  %s\n' "${skipped[@]}"
+fi
+
+if (( ${#failed[@]} > 0 )); then
+  printf '%d of %d static test files failed:\n' "${#failed[@]}" "${#tests[@]}" >&2
+  printf '  %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+
+printf '%d static test files completed without failures' "${#tests[@]}"
+if (( ${#skipped[@]} > 0 )); then
+  printf ' (%d with skips)' "${#skipped[@]}"
+fi
+printf '.\n'
