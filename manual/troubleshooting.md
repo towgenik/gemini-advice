@@ -57,11 +57,12 @@ The extension opens its own normal window with the Gemini tab, grouped under the
 
 A timeout is a bounded result, not a hang.
 
-- `timeout`: the bounded wait expired and the bridge cancelled the request. The job may still be running server-side; do not resend. If you have a `job_id` (from `detach` or a `gemini_result` wait), make at most one `gemini_result` call with an explicit `wait_s`, then continue locally.
+- `state: "generating"` (flag `soft_wait`) is not an error: the soft wait expired while the job is still running. Keep the `job_id`, do not resend, and make at most one `gemini_result` call with an explicit `wait_s`.
+- `timeout` (error): the transport deadline expired or the turn stalled. The job may still be running server-side; do not resend. If you have a `job_id`, make at most one `gemini_result` call with an explicit `wait_s`, then continue locally.
 - `state: "partial"` or `timed_out`: the answer is incomplete. Read what is there and collect more with `gemini_result` and `next_offset` if needed.
 - `state: "ambiguous"` or flag `ambiguous_submit`: the prompt may or may not have been sent. Never resend automatically; check the Gemini conversation first.
 - For long Deep Research or Tasks runs, raise `timeout.execution` in the OpenCode MCP config (for example `1800000`) and pass a larger `wait_s`.
-- For ordinary asks, pass a larger `wait_s`; Options → Default wait timeout is only the extension fallback when the bridge sends no deadline.
+- For ordinary asks, pass a larger `wait_s`; Options → Default wait timeout is the Chat job ceiling and the extension fallback when the bridge sends no deadline.
 - `max_chars` controls the preview, not the wait: page the full answer with `gemini_result` `offset`/`max_chars`.
 - If the tab was closed or discarded mid-job, the extension reopens or reattaches it when it can; a parked job can be picked up again when you reopen its conversation.
 
@@ -80,8 +81,14 @@ The extension never signs in for you and never solves a CAPTCHA, and it does not
 - `rate_limited` or `busy`: wait before asking again; do not parallelize.
 - One ask in flight per conversation; a duplicate returns `deduped`.
 - A stuck job: popup → **Cancel** for the active job or **Stop all**, then start a fresh ask.
-- `requires_action`: a Task approval or parked job needs attention in the Gemini UI. There is no approve tool yet, so resolve it there (or cancel it) and reconcile with `gemini_result`.
+- `requires_action`: a Task or Deep Research plan needs approval. Call `gemini_approve` with the result's `job_id` (`action: "approve"` or `"reject"`); it reattaches to the conversation, clicks the page control once and never resends the prompt. If approval keeps failing, resolve it in the Gemini UI or cancel the job, then reconcile with `gemini_result`.
 - A conversation Gemini no longer has: `conversation_not_found`; start a new ask instead of replying.
+
+## Generated media is not saved
+
+- Capture is opt-in: enable **Capture generated media** on Options (Chromium only). On Firefox the checkbox is disabled, because Firefox has no offscreen API and no download interception; URL-only media stays flagged `media_unavailable`/`media_not_materialized`.
+- A saved item appears in `media[]` as a local path under `Downloads/gemini-advice/<job>/`. If the answer has media but the field is empty, read the flags: `media_capture_timeout`, `media_download_failed`, `media_too_large`, `media_host_rejected` or `media_mime_rejected` name the failing stage.
+- Files are written by the browser's downloads system and stay until you delete them; the extension never overwrites an existing file, so repeated runs get unique names.
 
 ## Wrong or empty answers
 

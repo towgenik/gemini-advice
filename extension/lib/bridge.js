@@ -238,6 +238,10 @@ function frameBytes(frame) {
  *   `{state, previous, connected, welcomed, reason, error?}` on transitions.
  * @param {Function} [options.getInflight] Returns the durable in-flight request
  *   ids (array or Set) at connect time, for hello.inflight.
+ * @param {boolean} [options.releaseOnCancel] When true, a host `cancel` frame
+ *   frees the inbound request slot before `onCancel` runs, because the host has
+ *   already settled that request. Default false: a cancel alone does not
+ *   release.
  * @param {number} [options.handshakeTimeoutMs] One-shot watchdog for a host
  *   that opens a port but never sends welcome; 0 disables it.
  * @returns {object} Bridge API (frozen).
@@ -255,6 +259,7 @@ export function createNativeBridge(options = {}) {
     callbacks,
     onStateChange,
     getInflight,
+    releaseOnCancel = false,
     handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
   } = options;
 
@@ -266,6 +271,9 @@ export function createNativeBridge(options = {}) {
   assertNonEmptyString(instanceId, "instanceId", 128);
   if (getInflight !== undefined && typeof getInflight !== "function") {
     throw new TypeError("getInflight must be a function");
+  }
+  if (typeof releaseOnCancel !== "boolean") {
+    throw new TypeError("releaseOnCancel must be a boolean");
   }
   if (onStateChange !== undefined && typeof onStateChange !== "function") {
     throw new TypeError("onStateChange must be a function");
@@ -751,6 +759,10 @@ export function createNativeBridge(options = {}) {
         emit("onError", frame);
         break;
       case "cancel":
+        // The host has already settled this request; with releaseOnCancel the
+        // inbound slot is freed before the async cancel handler runs, so an
+        // immediate follow-up call (for example gemini.result) is not busy.
+        if (releaseOnCancel && frame.id !== undefined) releaseInflight(frame.id);
         emit("onCancel", frame);
         break;
       case "cancelled":

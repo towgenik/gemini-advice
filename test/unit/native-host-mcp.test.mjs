@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 import { generateToken, writeTokenAtomic } from "../../bridge/config.mjs";
 import { createNativeFrameDecoder, encodeNativeFrame } from "../../bridge/framing.mjs";
-import { extractAdvicePayload } from "../../bridge/protocol.mjs";
+import { TIMEOUTS, WAIT_DEFAULTS, extractAdvicePayload } from "../../bridge/protocol.mjs";
 import { MCP_PROTOCOL_VERSIONS } from "../../bridge/mcp-server.mjs";
 import { startHost } from "../../bridge/native-host.mjs";
 
@@ -227,6 +227,27 @@ function createJsonQueue(stream) {
         waiters.push(waiter);
       });
     },
+    expectNone(predicate, { timeoutMs = 300, label = "message" } = {}) {
+      const found = messages.findIndex(predicate);
+      if (found !== -1) {
+        return Promise.reject(new Error(`unexpected ${label}: ${JSON.stringify(messages[found])}`));
+      }
+      return new Promise((resolve, reject) => {
+        const waiter = {
+          predicate,
+          settle(message) {
+            clearTimeout(timer);
+            reject(new Error(`unexpected ${label}: ${JSON.stringify(message)}`));
+          },
+        };
+        const timer = setTimeout(() => {
+          const index = waiters.indexOf(waiter);
+          if (index !== -1) waiters.splice(index, 1);
+          resolve();
+        }, timeoutMs);
+        waiters.push(waiter);
+      });
+    },
   };
 }
 
@@ -314,6 +335,7 @@ function createMcpChild(runtimeDir, overrides = {}) {
       return stderr;
     },
     waitFor: (predicate, options) => queue.waitFor(predicate, options),
+    expectNone: (predicate, options) => queue.expectNone(predicate, options),
     send(message) {
       if (child.stdin.destroyed || child.stdin.writableEnded) {
         throw new Error(`MCP child stdin is closed; stderr=${stderr}`);
@@ -472,12 +494,23 @@ describe("MCP server over stdio against a live native host", () => {
     const list = await mcp.rpc("tools/list", {});
     assert.deepEqual(
       list.result.tools.map((tool) => tool.name).sort(),
-      ["ask", "reply", "result", "status", "task"],
+      ["approve", "ask", "reply", "result", "status", "task"],
     );
     for (const tool of list.result.tools) {
       assert.equal(tool.inputSchema.type, "object");
       assert.equal(typeof tool.description, "string");
     }
+
+    const approve = list.result.tools.find((tool) => tool.name === "approve");
+    assert.deepEqual(approve.inputSchema.required, ["job_id"]);
+    assert.deepEqual(approve.inputSchema.properties.action.enum, ["approve", "reject"]);
+    assert.equal(approve.inputSchema.properties.job_id.type, "string");
+    assert.equal(approve.inputSchema.additionalProperties, false);
+
+    const ask = list.result.tools.find((tool) => tool.name === "ask");
+    assert.equal(ask.inputSchema.properties.wait_s.maximum, TIMEOUTS.hardCeiling / 1000);
+    const resultTool = list.result.tools.find((tool) => tool.name === "result");
+    assert.equal(resultTool.inputSchema.properties.wait_s.maximum, WAIT_DEFAULTS.resultMax / 1000);
 
     const started = Date.now();
     const call = await mcp.rpc("tools/call", { name: "ask", arguments: { prompt: "is anyone there?" } });
@@ -561,7 +594,7 @@ describe("MCP server over stdio against a live native host", () => {
     assert.equal(envelope.meta.conversation_id, "conv-108");
   });
 
-  test("returns a typed timeout when the extension never answers", { timeout: 20000 }, async (t) => {
+  test("returns a typed timeout when no job handle arrives before the soft release", { timeout: 20000 }, async (t) => {
     const harness = await createHarness();
     t.after(() => harness.cleanup());
     const mcp = harness.spawnMcp();
@@ -579,13 +612,319 @@ describe("MCP server over stdio against a live native host", () => {
     const call = await callPromise;
     const elapsed = Date.now() - started;
     assert.equal(call.result, undefined);
+    assert.equal(call.error.code, -32000);
     assert.equal(call.error.data.code, "timeout");
+    assert.equal(call.error.data.detail.reason, "job_id_unavailable");
     assert.ok(elapsed < 8000, `timeout took ${elapsed}ms`);
 
-    // The pending extension request must be cancelled, never left running.
-    await harness.native.waitFor((frame) => frame.type === "cancel" && frame.id === request.id, {
-      label: "extension cancel",
+    // The soft release closes the request but must not look like a hard kill.
+    const cancel = await harness.native.waitFor(
+      (frame) => frame.type === "cancel" && frame.id === request.id,
+      { label: "soft release cancel", timeoutMs: 6000 },
+    );
+    assert.equal(cancel.reason, "soft_wait");
+  });
+
+  test("a soft wait returns a generating handle and leaves the job collectable", { timeout: 30000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const callPromise = mcp.rpc("tools/call", {
+      name: "ask",
+      arguments: { prompt: "long running", wait_s: 0 },
+      _meta: { progressToken: "tok-soft" },
     });
+    const request = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "extension request",
+    });
+    assert.equal(request.method, "gemini.ask");
+    // The transport deadline is the job ceiling, never wait_s.
+    assert.ok(
+      request.deadlineMs >= TIMEOUTS.hardCeiling - 1000,
+      `transport deadline ${request.deadlineMs} must be the job ceiling`,
+    );
+
+    harness.native.send({
+      v: 1,
+      type: "progress",
+      id: request.id,
+      state: "thinking",
+      seq: 1,
+      detail: { job_id: "gj_soft_1", job_state: "thinking", answer: "SECRET-PROGRESS" },
+    });
+    const progress = await mcp.waitFor(
+      (message) => message.method === "notifications/progress" && message.params?.progressToken === "tok-soft",
+      { label: "progress notification" },
+    );
+    assert.equal(progress.params.message, "state: thinking");
+    // Progress detail is not forwarded; only the validated job id is kept internally.
+    assert.equal(JSON.stringify(progress).includes("SECRET-PROGRESS"), false);
+    assert.equal(JSON.stringify(progress).includes("gj_soft_1"), false);
+
+    // wait_s:0 has a 1 s floor plus the 2 s grace: the MCP releases the request
+    // softly instead of waiting for the one-hour transport deadline.
+    const cancel = await harness.native.waitFor(
+      (frame) => frame.type === "cancel" && frame.id === request.id,
+      { label: "soft release cancel", timeoutMs: 6000 },
+    );
+    assert.equal(cancel.reason, "soft_wait", "a soft release must not look like a hard timeout");
+
+    const response = await callPromise;
+    assert.equal(response.error, undefined);
+    assert.equal(response.result.isError, undefined);
+    const envelope = extractAdvicePayload(response.result.content[0].text);
+    assert.equal(envelope.ok, true, JSON.stringify(envelope));
+    assert.equal(envelope.meta.state, "generating");
+    assert.equal(envelope.meta.job_id, "gj_soft_1");
+    assert.deepEqual(envelope.meta.flags, ["soft_wait"]);
+    assert.equal(envelope.answer, "");
+
+    // The job keeps running: its late terminal is acked as an orphan and never
+    // becomes a second MCP response for the closed request.
+    harness.native.send({
+      v: 1,
+      type: "result",
+      id: request.id,
+      result: { schema: "gemini.result.v1", state: "complete", job_id: "gj_soft_1", answer: "final answer" },
+    });
+    const ack = await harness.native.waitFor(
+      (frame) => frame.type === "ack" && frame.id === request.id && frame.terminal === true,
+      { label: "orphan terminal ack" },
+    );
+    assert.equal(ack.terminal, true);
+    await mcp.expectNone(
+      (message) => message.id === response.id && (message.result !== undefined || message.error !== undefined),
+      { label: "second response for the closed request" },
+    );
+
+    // The host slot was released by the soft release, so gemini.result is
+    // forwarded (not busy) and returns the job's durable answer.
+    const resultPromise = mcp.rpc("tools/call", {
+      name: "result",
+      arguments: { job_id: "gj_soft_1", wait_s: 10 },
+    });
+    const resultRequest = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "result request",
+    });
+    assert.equal(resultRequest.method, "gemini.result");
+    assert.equal(resultRequest.params.job_id, "gj_soft_1");
+    assert.equal(resultRequest.params.wait_s, 10);
+
+    harness.native.send({
+      v: 1,
+      type: "result",
+      id: resultRequest.id,
+      result: {
+        schema: "gemini.result.v1",
+        state: "complete",
+        job_id: "gj_soft_1",
+        answer: "final answer",
+        flags: [],
+      },
+    });
+    const resultResponse = await resultPromise;
+    assert.equal(resultResponse.error, undefined);
+    assert.equal(resultResponse.result.isError, undefined);
+    const resultEnvelope = extractAdvicePayload(resultResponse.result.content[0].text);
+    assert.equal(resultEnvelope.meta.state, "complete");
+    assert.match(resultEnvelope.answer, /final answer/);
+  });
+
+  test("prompt calls use the job ceiling as transport deadline regardless of wait_s", { timeout: 30000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const cases = [
+      { prompt: "no wait" },
+      { prompt: "short wait", wait_s: 30 },
+      { prompt: "detached", detach: true },
+    ];
+    for (const args of cases) {
+      const callPromise = mcp.rpc("tools/call", { name: "ask", arguments: args });
+      const request = await harness.native.waitFor((frame) => frame.type === "request", {
+        label: `request for ${JSON.stringify(args)}`,
+      });
+      assert.ok(
+        request.deadlineMs >= TIMEOUTS.hardCeiling - 1000,
+        `${JSON.stringify(args)}: transport deadline ${request.deadlineMs} must be the job ceiling`,
+      );
+      harness.native.send({
+        v: 1,
+        type: "result",
+        id: request.id,
+        result: { schema: "gemini.result.v1", state: "complete", answer: "done" },
+      });
+      const response = await callPromise;
+      assert.equal(response.error, undefined);
+    }
+  });
+
+  test("result forwards its wait defaults and cap", { timeout: 20000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const cases = [
+      { args: { job_id: "gj_r1" }, wait_s: WAIT_DEFAULTS.result / 1000, minDeadline: 40000, maxDeadline: 42000 },
+      {
+        args: { job_id: "gj_r1", wait_s: 600 },
+        wait_s: WAIT_DEFAULTS.resultMax / 1000,
+        minDeadline: 310000,
+        maxDeadline: 312000,
+      },
+      { args: { job_id: "gj_r1", wait_s: 0 }, wait_s: 1, minDeadline: 12000, maxDeadline: 13000 },
+    ];
+    for (const { args, wait_s, minDeadline, maxDeadline } of cases) {
+      const callPromise = mcp.rpc("tools/call", { name: "result", arguments: args });
+      const request = await harness.native.waitFor((frame) => frame.type === "request", {
+        label: `result request for ${JSON.stringify(args)}`,
+      });
+      assert.equal(request.method, "gemini.result");
+      assert.equal(request.params.job_id, "gj_r1");
+      assert.equal(request.params.wait_s, wait_s, JSON.stringify(args));
+      assert.ok(
+        request.deadlineMs >= minDeadline && request.deadlineMs <= maxDeadline,
+        `${JSON.stringify(args)}: deadline ${request.deadlineMs} not in [${minDeadline}, ${maxDeadline}]`,
+      );
+      harness.native.send({
+        v: 1,
+        type: "result",
+        id: request.id,
+        result: { schema: "gemini.result.v1", state: "complete", job_id: "gj_r1", answer: "done" },
+      });
+      const response = await callPromise;
+      assert.equal(response.error, undefined);
+    }
+  });
+
+  test("routes approve with metadata and returns a sanitized approval envelope", { timeout: 20000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+
+    // Missing job_id is rejected locally: nothing reaches the bridge.
+    const invalid = await mcp.rpc("tools/call", { name: "approve", arguments: {} });
+    assert.equal(invalid.result, undefined);
+    assert.equal(invalid.error.code, -32602);
+    assert.equal(invalid.error.data.code, "bad_request");
+    assert.equal(harness.native.frames.filter((frame) => frame.type === "request").length, 0);
+
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const callPromise = mcp.rpc("tools/call", {
+      name: "approve",
+      arguments: { job_id: "gj_1", action: "approve", wait_s: 5 },
+    });
+    const request = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "approve request",
+    });
+    assert.equal(request.method, "gemini.approve");
+    assert.equal(request.params.job_id, "gj_1");
+    assert.equal(request.params.action, "approve");
+    assert.equal(request.params.wait_s, 5);
+    assert.ok(request.deadlineMs > 5000 && request.deadlineMs <= 7000);
+
+    harness.native.send({ v: 1, type: "progress", id: request.id, state: "requires_action", seq: 3 });
+    harness.native.send({
+      v: 1,
+      type: "result",
+      id: request.id,
+      result: {
+        schema: "gemini.result.v1",
+        state: "requires_action",
+        job_id: "gj_1",
+        answer: "",
+        flags: ["needs_user_action"],
+        approval: {
+          kind: "deep_research_plan",
+          action: "start_research",
+          start_enabled: true,
+          auto_start: false,
+          plan: `Plan\u001b[31m step ${"x".repeat(400)}`,
+          secret: "dropped",
+        },
+      },
+    });
+
+    const response = await callPromise;
+    assert.equal(response.error, undefined);
+    assert.equal(response.result.isError, undefined);
+    const envelope = extractAdvicePayload(response.result.content[0].text);
+    assert.equal(envelope.meta.state, "requires_action");
+    assert.equal(envelope.meta.job_id, "gj_1");
+    assert.deepEqual(Object.keys(envelope.meta.approval).sort(), [
+      "action",
+      "auto_start",
+      "kind",
+      "plan",
+      "start_enabled",
+    ]);
+    assert.equal(envelope.meta.approval.kind, "deep_research_plan");
+    assert.equal(envelope.meta.approval.action, "start_research");
+    assert.equal(envelope.meta.approval.start_enabled, true);
+    assert.equal(envelope.meta.approval.auto_start, false);
+    assert.ok(envelope.meta.approval.plan.startsWith("Plan step"));
+    assert.ok(new TextEncoder().encode(envelope.meta.approval.plan).byteLength <= 200);
+  });
+
+  test("host error detail is allowlisted before it reaches the MCP client", { timeout: 20000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const callPromise = mcp.rpc("tools/call", { name: "ask", arguments: { prompt: "fails" } });
+    const request = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "extension request",
+    });
+    harness.native.send({
+      v: 1,
+      type: "error",
+      id: request.id,
+      code: "busy",
+      message: "try later",
+      detail: {
+        job_id: "gj_1",
+        job_state: "thinking",
+        retryable: true,
+        reason: "busy",
+        prompt: "SECRET-PROMPT",
+        answer: "SECRET-ANSWER",
+        nested: { secret: "SECRET-NESTED" },
+      },
+    });
+
+    const response = await callPromise;
+    assert.equal(response.result, undefined);
+    assert.equal(response.error.code, -32000);
+    assert.equal(response.error.data.code, "busy");
+    assert.deepEqual(response.error.data.detail, {
+      job_id: "gj_1",
+      job_state: "thinking",
+      retryable: true,
+      reason: "busy",
+    });
+    assert.equal(JSON.stringify(response).includes("SECRET"), false);
   });
 });
 

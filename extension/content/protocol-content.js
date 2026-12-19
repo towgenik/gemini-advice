@@ -89,6 +89,7 @@
   /** Bridge / MCP method names. */
   const METHODS = Object.freeze({
     ASK: "gemini.ask",
+    APPROVE: "gemini.approve",
     REPLY: "gemini.reply",
     STATUS: "gemini.status",
     RESULT: "gemini.result",
@@ -97,6 +98,9 @@
 
   /** Surfaces accepted by `gemini_ask`; `auto` lets the extension route. */
   const SURFACES = Object.freeze(["chat", "task", "auto"]);
+
+  /** Decisions accepted by `gemini_approve`. */
+  const APPROVAL_ACTIONS = Object.freeze(["approve", "reject"]);
 
   /** Job/turn states reported in progress frames and result envelopes. */
   const STATES = Object.freeze([
@@ -162,6 +166,30 @@
     user: 600000,
     parked: 600000,
   });
+
+  /**
+   * Client wait defaults in milliseconds, shared by the MCP proxy and the
+   * background worker so the two processes cannot drift: `ask` is the soft wait
+   * for ask/reply/task, `detach` the fast handle wait, `status` the control-plane
+   * bound, `result` the bounded gemini_result wait (capped at `resultMax`),
+   * `minimum` the floor for a zero wait, and `grace` the extra time an
+   * extension-answered terminal gets before the MCP soft release fires.
+   */
+  const WAIT_DEFAULTS = Object.freeze({
+    ask: 120000,
+    detach: 30000,
+    status: 15000,
+    result: 30000,
+    resultMax: 300000,
+    minimum: 1000,
+    grace: 2000,
+  });
+
+  /**
+   * Cancel reason meaning "close this bridge request; keep the job running".
+   * Sent by the MCP soft-wait release and understood by the background worker.
+   */
+  const SOFT_RELEASE_REASON = "soft_wait";
 
   /** Fixed error strings returned by `extractAdvicePayload`. */
   const ENVELOPE_ERRORS = Object.freeze({
@@ -1361,7 +1389,7 @@
 
   /**
    * Validate method-specific request params. Methods are `METHODS` values:
-   * ask/reply/status/result/task.
+   * ask/approve/reply/status/result/task.
    *
    * @returns {{ok: true} | {ok: false, error: string, message: string}}
    */
@@ -1414,6 +1442,20 @@
         const problem =
           optionalNumberProblem(params.wait_s, "wait_s", 0, TIMEOUTS.hardCeiling / 1000) ||
           optionalNumberProblem(params.offset, "offset", 0, Number.MAX_SAFE_INTEGER, true) ||
+          optionalNumberProblem(params.max_chars, "max_chars", 1, HARD_RESULT_BYTES, true);
+        return problem === null ? ok() : fail("bad_request", problem);
+      }
+      case METHODS.APPROVE: {
+        const jobProblem = stringProblem(params.job_id, "job_id", 1, 128);
+        if (jobProblem !== null) return fail("bad_request", jobProblem);
+        if (!ID_RE.test(params.job_id)) {
+          return fail("bad_request", "job_id must be printable ASCII without spaces");
+        }
+        if (params.action !== undefined && APPROVAL_ACTIONS.indexOf(params.action) === -1) {
+          return fail("bad_request", "action must be one of " + APPROVAL_ACTIONS.join(", "));
+        }
+        const problem =
+          optionalNumberProblem(params.wait_s, "wait_s", 0, TIMEOUTS.hardCeiling / 1000) ||
           optionalNumberProblem(params.max_chars, "max_chars", 1, HARD_RESULT_BYTES, true);
         return problem === null ? ok() : fail("bad_request", problem);
       }
@@ -1533,6 +1575,17 @@
     };
   }
 
+  /** Normalize `gemini.approve` params: `action` defaults to `approve`. */
+  function normalizeApproveParams(params) {
+    const source = isObject(params) ? params : {};
+    return {
+      job_id: typeof source.job_id === "string" ? source.job_id : "",
+      action: APPROVAL_ACTIONS.indexOf(source.action) !== -1 ? source.action : "approve",
+      wait_s: clampNumber(source.wait_s, 0, TIMEOUTS.hardCeiling / 1000, null),
+      max_chars: clampInteger(source.max_chars, 1, HARD_RESULT_BYTES, DEFAULT_PREVIEW_BYTES),
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Result and error envelopes
   // -------------------------------------------------------------------------
@@ -1588,11 +1641,17 @@
     return out;
   }
 
+  const MEDIA_MAX_ENTRIES = 20;
+  /** Largest materialized media size a result may claim (2 GiB). */
+  const MEDIA_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+  /** Content hash is exactly one lowercase hex SHA-256 digest. */
+  const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
   function sanitizeMedia(value) {
     if (!Array.isArray(value)) return [];
     const out = [];
     for (const item of value) {
-      if (out.length >= 20) break;
+      if (out.length >= MEDIA_MAX_ENTRIES) break;
       if (!isObject(item) || typeof item.path !== "string" || item.path.length === 0) continue;
       const entry = {
         kind: truncateUtf8(sanitizeText(typeof item.kind === "string" ? item.kind : "file"), 32).text,
@@ -1608,6 +1667,12 @@
       if (typeof item.height === "number" && isFinite(item.height)) {
         entry.height = Math.max(0, Math.floor(item.height));
       }
+      // Optional materialization facts: a bounded byte count and a canonical
+      // digest. Invalid values are dropped, never clamped into a wrong claim.
+      if (Number.isSafeInteger(item.bytes) && item.bytes >= 0 && item.bytes <= MEDIA_MAX_BYTES) {
+        entry.bytes = item.bytes;
+      }
+      if (typeof item.sha256 === "string" && SHA256_HEX_RE.test(item.sha256)) entry.sha256 = item.sha256;
       out.push(entry);
     }
     return out;
@@ -1626,6 +1691,25 @@
       out.push(flag);
     }
     return out;
+  }
+
+  /**
+   * Bounded approval metadata for a result envelope: short labels, two
+   * booleans and a capped plan preview. Page text is sanitized and never
+   * trusted.
+   */
+  function sanitizeApproval(value) {
+    if (!isObject(value)) return undefined;
+    const approval = {};
+    const kind = typeof value.kind === "string" ? truncateUtf8(sanitizeText(value.kind), 32).text : "";
+    const action = typeof value.action === "string" ? truncateUtf8(sanitizeText(value.action), 32).text : "";
+    const plan = typeof value.plan === "string" ? truncateUtf8(sanitizeText(value.plan), 200).text : "";
+    if (kind.length > 0) approval.kind = kind;
+    if (action.length > 0) approval.action = action;
+    if (typeof value.start_enabled === "boolean") approval.start_enabled = value.start_enabled;
+    if (typeof value.auto_start === "boolean") approval.auto_start = value.auto_start;
+    if (plan.length > 0) approval.plan = plan;
+    return Object.keys(approval).length > 0 ? approval : undefined;
   }
 
   function sanitizeOptionalJson(value, maxBytes) {
@@ -1681,7 +1765,9 @@
    *
    * Accepts `max_bytes` (preferred) or `max_chars` as the preview budget; the
    * latter is treated as a byte budget. `task` metadata is optional and only
-   * meaningful on the Tasks surface.
+   * meaningful on the Tasks surface. `approval`, when present, is sanitized,
+   * bounded and reserved out of the preview budget before the answer is cut,
+   * so the envelope stays under `HARD_RESULT_BYTES`.
    *
    * @param {object} [options]
    * @returns {object}
@@ -1694,12 +1780,14 @@
       throw new TypeError("createResultEnvelope: unknown state: " + String(source.state));
     }
 
-    const cap = clampInteger(
+    const approval = sanitizeApproval(source.approval);
+    const requestedCap = clampInteger(
       source.max_bytes === undefined || source.max_bytes === null ? source.max_chars : source.max_bytes,
       256,
       HARD_RESULT_BYTES,
       DEFAULT_PREVIEW_BYTES,
     );
+    const cap = Math.max(256, requestedCap - (approval === undefined ? 0 : jsonByteLength(approval)));
     const full = sanitizeMarkdown(source.answer === undefined ? "" : source.answer, Number.MAX_SAFE_INTEGER);
     const preview = cutMarkdown(full.markdown, cap);
     const timing = isObject(source.timing) ? source.timing : {};
@@ -1729,6 +1817,7 @@
       },
     };
     if (task !== undefined) envelope.task = task;
+    if (approval !== undefined) envelope.approval = approval;
     return fitResultEnvelope(envelope, full.markdown);
   }
 
@@ -1777,10 +1866,13 @@
     MAX_TOOL_LABEL_CHARS: MAX_TOOL_LABEL_CHARS,
     METHODS: METHODS,
     SURFACES: SURFACES,
+    APPROVAL_ACTIONS: APPROVAL_ACTIONS,
     STATES: STATES,
     STATE_ALIASES: STATE_ALIASES,
     ERROR_CODES: ERROR_CODES,
     TIMEOUTS: TIMEOUTS,
+    WAIT_DEFAULTS: WAIT_DEFAULTS,
+    SOFT_RELEASE_REASON: SOFT_RELEASE_REASON,
     ENVELOPE_ERRORS: ENVELOPE_ERRORS,
     isObject: isObject,
     isKnownState: isKnownState,
@@ -1797,6 +1889,7 @@
     normalizeAskParams: normalizeAskParams,
     normalizeReplyParams: normalizeReplyParams,
     normalizeTaskParams: normalizeTaskParams,
+    normalizeApproveParams: normalizeApproveParams,
     createResultEnvelope: createResultEnvelope,
     makeErrorEnvelope: makeErrorEnvelope,
     __test: Object.freeze({
@@ -1824,6 +1917,7 @@
       sanitizeCitations: sanitizeCitations,
       sanitizeMedia: sanitizeMedia,
       sanitizeFlags: sanitizeFlags,
+      sanitizeApproval: sanitizeApproval,
       sanitizeOptionalJson: sanitizeOptionalJson,
       fitResultEnvelope: fitResultEnvelope,
       clampInteger: clampInteger,

@@ -16,6 +16,10 @@
 //                     falls back to the default)
 //   maxCitations      cap citations at 10 or fewer (default 10)
 //   includeMedia      false to skip media metadata (default true)
+//   includeMediaHandles
+//                     true to return `mediaHandles` (live DOM handles for the
+//                     media entries: {url, kind, element, control}); the default
+//                     return shape is unchanged
 //   includeSourcesPanel
 //                     also read browse-item/sources-carousel anchors
 //   sourcesPanel      Element (or selector) for the sources panel to read
@@ -123,6 +127,25 @@
     ],
     mediaVideo: ["video"],
     mediaAudio: ["audio"],
+    mediaContainer: [
+      "single-image",
+      "generated-image",
+      ".generated-image",
+      "figure",
+      ".media-container",
+      ".image-container",
+      "video-container",
+      ".video-container",
+      "audio-container",
+      ".audio-container",
+    ],
+    mediaMenuButton: [
+      "button[aria-haspopup=\"menu\"]",
+      "button[aria-label*=\"More\" i]",
+      "[data-test-id*=\"more-options\"]",
+      "[data-test-id*=\"overflow\"]",
+      "mat-icon[fonticon=\"more_vert\"]",
+    ],
     suggestion: [
       "suggestions",
       ".suggestions",
@@ -168,6 +191,8 @@
     mediaImage: ["generatedImage"],
     mediaVideo: ["video", "mediaVideo"],
     mediaAudio: ["audio", "mediaAudio"],
+    mediaContainer: ["mediaContainer"],
+    mediaMenuButton: ["mediaMenuButton"],
     suggestion: ["suggestions"],
     srOnly: ["srOnly", "screenReaderOnly"],
     matIcon: ["matIcon", "icons"],
@@ -920,27 +945,50 @@
     return false;
   }
 
-  function findDownloadSelector(image, root, selectors) {
-    const container =
-      closestAny(
-        image,
-        ["single-image", "generated-image", ".generated-image", "figure", ".media-container", ".image-container"],
-        root
-      ) || image.parentElement;
-    for (const scope of [container, root]) {
+  // A download/menu control for one media element. The media's own container
+  // is searched first; the answer root only when it holds exactly one media
+  // element, so image 1 can never be paired with image 2's button.
+  function findMediaControl(element, root, selectors, mediaCount) {
+    const container = closestAny(element, selectors.mediaContainer, root);
+    const scopes = [];
+    if (container) scopes.push(container);
+    if (mediaCount <= 1) scopes.push(root);
+    const resolveControl = (found) => {
+      if (!found) return null;
+      if (typeof found.closest === "function") {
+        try {
+          const button = found.closest('button, [role="button"]');
+          if (button) return button;
+        } catch (_) {
+          // A hostile selector engine: use the found element.
+        }
+      }
+      return found;
+    };
+    for (const scope of scopes) {
       if (!scope || typeof scope.querySelector !== "function") continue;
       for (const selector of selectors.downloadButton) {
         try {
-          if (scope.querySelector(selector)) return selector;
+          const found = resolveControl(scope.querySelector(selector));
+          if (found) return { element: found, kind: "button", selector };
+        } catch (_) {
+          // fail open
+        }
+      }
+      const menuSelectors = selectors.mediaMenuButton || [];
+      for (const selector of menuSelectors) {
+        try {
+          const found = resolveControl(scope.querySelector(selector));
+          if (found) return { element: found, kind: "menu", selector };
         } catch (_) {
           // fail open
         }
       }
     }
-    return "";
+    return null;
   }
 
-  function imageEntry(image, root, selectors) {
+  function imageEntry(image) {
     const url = pickImageUrl(image);
     if (!url || /^data:/i.test(url)) return null;
     if (!/^(?:https?:|blob:)/i.test(url)) return null;
@@ -950,16 +998,13 @@
     if (isDecorativeImage(image, width, height)) return null;
     if (width && height && width <= 32 && height <= 32) return null;
 
-    const entry = {
+    return {
       kind: "image",
       url,
       alt: normalizeWhitespace(image.getAttribute("alt") || ""),
       width,
       height,
     };
-    const downloadSelector = findDownloadSelector(image, root, selectors);
-    if (downloadSelector) entry.downloadSelector = downloadSelector;
-    return entry;
   }
 
   function pickPlaybackUrl(element) {
@@ -988,21 +1033,26 @@
 
   function collectMedia(root, options, selectors) {
     const items = [];
-    const seen = new Set();
-    if (options.includeMedia === false) return items;
+    const handles = [];
+    const includeHandles = options.includeMediaHandles === true;
+    if (options.includeMedia === false) return { items, handles };
 
-    const add = (entry) => {
+    const accepted = [];
+    const seen = new Set();
+    const add = (entry, element) => {
       if (!entry || !entry.url || items.length >= MAX_MEDIA) return;
       const url = String(entry.url);
       if (url.length > MAX_MEDIA_URL_LENGTH) return;
       const key = entry.kind + "\u0000" + url;
       if (seen.has(key)) return;
       seen.add(key);
-      items.push({
+      const item = {
         ...entry,
         url,
         alt: String(entry.alt || "").slice(0, MAX_MEDIA_LABEL_LENGTH),
-      });
+      };
+      items.push(item);
+      accepted.push({ item, element });
     };
     const excluded = (element) => {
       let node = element;
@@ -1018,19 +1068,35 @@
     for (const image of safeQueryAll(root, dedupeStrings(["img", ...selectors.mediaImage]))) {
       if (items.length >= MAX_MEDIA) break;
       if (excluded(image)) continue;
-      add(imageEntry(image, root, selectors));
+      add(imageEntry(image), image);
     }
     for (const video of safeQueryAll(root, selectors.mediaVideo)) {
       if (items.length >= MAX_MEDIA) break;
       if (excluded(video)) continue;
-      add(playbackEntry(video, "video"));
+      add(playbackEntry(video, "video"), video);
     }
     for (const audio of safeQueryAll(root, selectors.mediaAudio)) {
       if (items.length >= MAX_MEDIA) break;
       if (excluded(audio)) continue;
-      add(playbackEntry(audio, "audio"));
+      add(playbackEntry(audio, "audio"), audio);
     }
-    return items;
+
+    // Controls are resolved after the full list is known (the count decides
+    // whether the answer root may be searched). Handles carry live elements and
+    // are only built on request; they never enter the returned result.
+    for (const record of accepted) {
+      const control = findMediaControl(record.element, root, selectors, accepted.length);
+      if (control && control.kind === "button") record.item.downloadSelector = control.selector;
+      if (includeHandles) {
+        handles.push({
+          url: record.item.url,
+          kind: record.item.kind,
+          element: record.element,
+          control,
+        });
+      }
+    }
+    return { items, handles };
   }
 
   // ---------------------------------------------------------------------------
@@ -1730,17 +1796,19 @@
     collectPanelCitations(options, selectors, addCitation, responseHost);
 
     const markdown = serializeMarkdown(clone, selectors);
-    const media = collectMedia(root, options, selectors);
+    const collected = collectMedia(root, options, selectors);
     const capped = truncateToBytes(markdown, resolveMaxBytes(options.maxBytes));
 
-    return {
+    const result = {
       markdown: capped.text,
       text: toPlainText(capped.text),
       citations,
-      media,
+      media: collected.items,
       thoughtsExcluded: true,
       truncated: capped.truncated,
     };
+    if (options.includeMediaHandles === true) result.mediaHandles = collected.handles;
+    return result;
   }
 
   globalThis.GeminiAdviceExtract = Object.freeze({

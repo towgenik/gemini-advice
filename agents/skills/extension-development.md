@@ -37,7 +37,7 @@ Both templates register two content-script entries, both matching `https://gemin
 
 | World | Load order | Role |
 | --- | --- | --- |
-| `MAIN` | `content/selectors.js`, `content/gemini-parser.js`, `content/gemini-main.js` | Passive network observer and page-world helper. |
+| `MAIN` | `content/gemini-parser.js`, `content/gemini-main.js` | Passive network observer and page-world helper. |
 | `ISOLATED` | `content/protocol-content.js`, `content/selectors.js`, `content/editor.js`, `content/completion.js`, `content/extract.js`, `content/attachments.js`, `content/gemini-isolated.js` | DOM driver, turn state machine, extraction, attachments and the coordinator. |
 
 Rules:
@@ -52,7 +52,7 @@ Rules:
 ## Manifest and permissions
 
 - `manifests/chrome.json` and `manifests/firefox.json` are un-staged templates. Shared metadata stays identical across them, and the version equals `package.json`.
-- Permissions in v1: `storage`, `alarms`, `nativeMessaging`, `downloads`, `tabs`, Chrome's `sidePanel` and `tabGroups`; Firefox has `tabs` and no `tabGroups` or `sidePanel`. Host access is exactly `https://gemini.google.com/*`.
+- Permissions in v1: `storage`, `alarms`, `nativeMessaging`, `downloads`, `tabs`, Chrome's `sidePanel`, `tabGroups` and `offscreen`; Firefox has `tabs` and no `tabGroups`, `sidePanel` or `offscreen`. Host access is exactly `https://gemini.google.com/*`.
 - Add a permission only in the change whose code uses it, and say why. The validator pins the exact arrays, so a permission change means changing the validator, both manifests and the code together.
 - The validator's deny list (`cookies`, `webRequest`, `debugger`, `identity`, `scripting`, `webNavigation`, `history`, `proxy`, and similar) is a hard line. Do not add `optional_permissions`, `optional_host_permissions`, `web_accessible_resources` or `externally_connectable` in v1.
 - Chrome's `key` pins the extension ID `pmmdhfddglheeneepgmodfmioghcihin`; only the public key is committed. Firefox's `browser_specific_settings.gecko.id` is still an `.invalid` development placeholder and must become a stable project-controlled ID before signing.
@@ -89,7 +89,7 @@ No call may stay unresolved. Every layer has a deadline and a terminal outcome, 
 - **Task** is a composer mode, not a separate page: the `gem-segmented-button` Chat/Task toggle whose buttons carry `aria-pressed`. It runs VM-backed agent work with a reduced mode/tool set, is explicitly slower, and may require approval or park server-side.
 - Jobs carry `surface: "chat" | "task"` and results carry the same field. Task jobs get the task deadline ceiling and surface `requires_action`, `parked`, `approval_required` or `task_unsupported` instead of pretending to finish.
 - `surface: "auto"` lets the extension route; `gemini_ask` with `surface: "task"` is the same as `gemini_task`.
-- Selectors for the toggle are conservative and fail closed when it is absent. Temporary Chat has no Chat/Task toggle; Deep Research and Tasks may need a normal New Chat. `/tasks` redirects to `/app`, and `/scheduled` is a separate recurring-tasks page that is never auto-clicked.
+- Selectors for the toggle are conservative and fail closed when it is absent. Temporary Chat has no Chat/Task toggle and no Deep Research item: for a tool that needs a normal chat, the driver tries once to leave Temporary Chat for a fresh normal conversation (New chat, then the Temporary Chat control; the conversation is then saved to history) and flags the exit, or fails with `temporary_chat_requires_new_chat`. It never moves a `reply` or any conversation-bound job, and Tools that work in Temporary Chat stay there. Tasks in Temporary Chat keep the typed rejection. `/tasks` redirects to `/app`, and `/scheduled` is a separate recurring-tasks page that is never auto-clicked.
 - Never click upsell or upgrade options.
 
 ## Native messaging, UDS and MCP
@@ -108,10 +108,10 @@ The bridge has three legs with three framings. Change a frame shape in `extensio
 - Never read, store or replay Gemini cookies, authorization tokens, `SAPISIDHASH`, or account identity. The browser's own session signs the page in.
 - No secrets in extension storage: `extension/lib/store.js` rejects secret-looking keys. The bridge token stays in the 0600 runtime directory, the UDS socket is 0600 inside a 0700 directory, and tokens never cross the native-messaging leg.
 - Logs carry IDs, stages, durations and fixed error codes only - never prompts, answers, params or tokens.
-- Every tool result is a compact `gemini.result.v1` object. The answer preview defaults to 8192 bytes, `max_chars` accepts 1-32768, and the whole envelope is hard-capped at 32 KiB, well under the proven 51,200-byte OpenCode display cap. Longer answers spill to `full_path` and page through `gemini_result` with `offset`/`next_offset`.
+- Every tool result is a compact `gemini.result.v1` object. The answer preview defaults to 8192 bytes, `max_chars` accepts 1-32768, and the whole envelope is hard-capped at 32 KiB, well under the proven 51,200-byte OpenCode display cap. `full_path` is reserved and stays null: the full extracted answer is stored durably in the extension and paged through `gemini_result` with `offset`/`next_offset`.
 - Compact by construction: at most a few citations, media as local file paths with mime and dimensions, no base64, no DOM/HTML dump, no prompt echo, no thinking traces.
 - Gemini output is untrusted. Wrap the preview in a fresh-nonce `GEMINI-ADVICE/1` envelope with `trust=UNTRUSTED-ADVISORY` and `verification=REQUIRED`. Sanitize control, bidi, zero-width, tag and ANSI/OSC sequences, preserve Markdown structure, escape HTML outside code, keep only `http(s)` link targets, and make hostile lines unable to forge or close the envelope.
-- Media capture writes to an extension-chosen root with `O_EXCL`/`O_NOFOLLOW`, magic sniffing, hashing and mode 0600; return paths and metadata, never bytes.
+- Media capture (opt-in, Chromium only) suggests sanitized filenames under the browser's Downloads directory (`gemini-advice/<job>/<index>-<kind>.<ext>`) through `downloads.onDeterminingFilename`, with an offscreen `BLOBS` document for blob-backed media; return local paths and metadata, never bytes or base64. The downloads API writes the files, so do not claim extension-controlled file modes or an arbitrary root; outside a capture session the listener is a strict pass-through and user downloads are never rerouted.
 - Retention is local only (7 days / 500 records by default) with no telemetry.
 
 ## Validator and the static contract

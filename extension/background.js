@@ -27,7 +27,10 @@
 //   worker -> host  ack      {v,type:"ack",id,terminal?}
 //
 // Methods: gemini.ask / gemini.task / gemini.reply enqueue jobs;
-// gemini.status (health|cancel) and gemini.result are bounded control calls.
+// gemini.status (health|cancel), gemini.result and gemini.approve are bounded
+// control calls. A cancel with reason "soft_wait" closes only the bridge
+// request: the job keeps running under its own budgets and is collected later
+// with gemini.result.
 //
 // UI messages (popup/options runtime.sendMessage, side panel port
 // name "sidepanel"):
@@ -45,8 +48,23 @@
 //                  -> {ok:true, accepted:true}
 //                   | {ok:false, error:{code,message,retryable,activeJobId?}}
 //   worker -> tab  GA_CANCEL {jobId, reason?} -> {ok:true, cancelled:boolean}
+//   worker -> tab  GA_APPROVE {jobId, intentId, action, approvalKind, surface,
+//                             seqBase, deadlineAt?, maxAnswerBytes?}
+//                  -> {ok:true, accepted:true, clicked, alreadyRunning,
+//                      startDisabled, host?}
+//                   | {ok:false, error:{code,message,retryable,activeJobId?}}
+//   worker -> tab  GA_DETACH {jobId} -> {ok:true, detached:boolean}
 //   worker -> tab  GA_PING   {}               -> {ok:true, health:{activeJobId?,
 //                                                 activeState?, url, surface, ...}}
+//   Media capture (content <-> worker, internal messages):
+//     GA_MEDIA_PREPARE {jobId, deadlineMs, slots[]} -> {ok, token, deadlineAt,
+//                                                    slots:[{i,mode}]} | {ok:false,error}
+//     GA_MEDIA_BLOB {token, i, mime, bytes, dataBase64} -> {ok, bytes, sha256?} | {ok:false,error}
+//     GA_MEDIA_WAIT {token, timeoutMs} -> {ok, media[], flags[]}
+//     GA_MEDIA_RELEASE {token, cancel} -> {ok, cancelled}
+//   Offscreen document (worker <-> offscreen): {target:"offscreen", type:
+//     "GA_BLOB_CREATE", id, mime, dataBase64} -> {ok, url, sha256?, bytes, mime,
+//     width?, height?}; {target:"offscreen", type:"GA_BLOB_REVOKE", id} -> {ok}
 //   tab -> worker  GA_EVENT  {jobId, seq, event}
 //                  event.kind = "state"  {state, stage?, elapsedMs?} (no answer)
 //                             | "result" {result:{state:"complete"|"partial"|
@@ -64,15 +82,20 @@
 // backstops; nothing here polls for completion.
 
 import {
+  APPROVAL_ACTIONS,
   DEFAULT_PREVIEW_BYTES,
   HARD_RESULT_BYTES,
   METHODS,
+  SOFT_RELEASE_REASON,
   STATES,
   TIMEOUTS,
+  WAIT_DEFAULTS,
+  byteLengthUtf8,
   createResultEnvelope,
   isKnownErrorCode,
   isObject,
   makeErrorEnvelope,
+  normalizeApproveParams,
   normalizeAskParams,
   normalizeReplyParams,
   normalizeTaskParams,
@@ -85,6 +108,14 @@ import { createJobStore } from "./lib/store.js";
 import { DEFAULT_BUDGETS, createInitialJob, deadlineFor, isTerminal, reduceJob } from "./lib/jobs.js";
 import { createWatchdog } from "./lib/watchdog.js";
 import { createNativeBridge } from "./lib/bridge.js";
+import {
+  MEDIA_LIMITS,
+  createMediaCapture,
+  isAllowedBlobMime,
+  isAllowedMediaUrl,
+  mediaRelativePath,
+  mimeKind,
+} from "./lib/media.js";
 import {
   GEMINI_APP_URL,
   TabsError,
@@ -126,8 +157,24 @@ const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 60000;
 const TAB_PING_TIMEOUT_MS = 4000;
 const PRE_SUBMIT_TIMEOUT_MS = 120000;
-const RESULT_WAIT_DEFAULT_MS = 30000;
-const RESULT_WAIT_MAX_MS = 300000;
+
+// Shared wait defaults come from lib/protocol.js (WAIT_DEFAULTS): `ask` is the
+// soft wait for prompt calls, `detach` the fast handle wait, `status` the
+// control-plane bound, `result` the bounded gemini_result wait (capped at
+// resultMax), `minimum` the floor and `grace` the extra time an extension
+// terminal gets before an MCP soft release fires.
+
+/** Approval control method. */
+const APPROVAL_METHOD = METHODS.APPROVE;
+const APPROVAL_WAIT_DEFAULT_MS = WAIT_DEFAULTS.ask;
+const APPROVAL_WAIT_MAX_MS = 300000;
+/** Margin kept between the request bound and the host deadline. */
+const APPROVAL_REQUEST_MARGIN_MS = 1000;
+/** How many approval outcomes are kept on a job. */
+const MAX_APPROVAL_HISTORY = 4;
+
+const RESULT_WAIT_DEFAULT_MS = WAIT_DEFAULTS.result;
+const RESULT_WAIT_MAX_MS = WAIT_DEFAULTS.resultMax;
 // Extraction is not the preview: the content driver may return the whole
 // answer (extract.js caps it at 256 KiB), the preview stays capped, and the
 // full text is stored as a durable payload for gemini.result paging.
@@ -147,6 +194,14 @@ const MAX_EVICTED_JOB_REFS = 400;
 const MAX_CONVERSATIONS = 200;
 
 const PROTOCOL_STATES = new Set(STATES);
+
+/** Internal content <-> worker media capture messages (never bridge frames). */
+const MEDIA_MESSAGE_TYPES = new Set([
+  "GA_MEDIA_PREPARE",
+  "GA_MEDIA_BLOB",
+  "GA_MEDIA_WAIT",
+  "GA_MEDIA_RELEASE",
+]);
 
 // jobs.js and protocol.js deliberately use different state vocabularies. Only
 // protocol STATES may cross the native bridge, so every state goes through
@@ -273,6 +328,26 @@ let lastErrorText = null;
 /** Incrementing suffix for internal reducer event ids. */
 let internalEventCounter = 0;
 
+// Media capture state (in-memory, bounded by the capture deadline):
+/** Active capture session from lib/media.js, or null. */
+let mediaCapture = null;
+/** Pending GA_MEDIA_WAIT responder, or null. */
+let mediaWaiter = null;
+/** Cancel handle for the active capture deadline. */
+let mediaDeadlineCancel = null;
+/** Blob object-URL leases keyed by download id: {offscreenId, url, slotIndex}. */
+const blobLeases = new Map();
+/** Offscreen blob metadata keyed by download id: {sha256, width, height, mime, bytes}. */
+const blobMeta = new Map();
+/** Serializes offscreen document create/close. */
+let offscreenChain = Promise.resolve();
+/** Whether the offscreen document is believed to be open. */
+let offscreenOpen = false;
+/** Outstanding blob object URLs; the document closes at zero. */
+let offscreenLeases = 0;
+/** Base64 bytes accepted for blob materialization in the active capture. */
+let mediaBlobBytes = 0;
+
 // ---------------------------------------------------------------------------
 // Synchronous listener registration (MV3 requirement)
 // ---------------------------------------------------------------------------
@@ -301,27 +376,30 @@ tabsApi.onActivated.addListener((info) => {
 });
 
 if (downloadsApi?.onDeterminingFilename) {
-  // Media capture is a later slice. Until a capture is active this listener is
-  // a strict pass-through and never reroutes a user download.
+  // Strict pass-through unless a capture session claims the download. The
+  // browser requires suggest() to be called exactly once, synchronously: an
+  // unmatched user download is never rerouted, renamed or cancelled, and a
+  // capture failure can never swallow it either.
   downloadsApi.onDeterminingFilename.addListener((item, suggest) => {
-    const capture = mediaCaptureState;
-    if (capture === null || capture.tabId !== undefined) {
-      try {
-        suggest();
-      } catch {
-        // The browser may already have finalized this download.
-      }
-      return;
+    let suggestion = null;
+    try {
+      const claimed = mediaCapture?.claim(item) ?? { claimed: false };
+      if (claimed.claimed && claimed.suggestion) suggestion = claimed.suggestion;
+    } catch (error) {
+      recordError(error);
     }
     try {
-      suggest({ filename: capture.filename, conflictAction: capture.conflictAction });
+      if (suggestion) suggest(suggestion);
+      else suggest();
     } catch {
-      try {
-        suggest();
-      } catch {
-        // best effort
-      }
+      // The browser may already have finalized this download.
     }
+  });
+}
+
+if (downloadsApi?.onChanged) {
+  downloadsApi.onChanged.addListener((delta) => {
+    void handleDownloadChanged(delta).catch(recordError);
   });
 }
 
@@ -611,6 +689,10 @@ async function initialize() {
     hostName: NATIVE_HOST_NAME,
     extensionVersion: EXTENSION_VERSION,
     instanceId,
+    // The host has already settled a request when it forwards a cancel; free
+    // the inbound slot before the async cancel handler runs so an immediate
+    // gemini.result is not rejected as busy.
+    releaseOnCancel: true,
     callbacks: {
       onRequest: (frame) => {
         void handleBridgeRequest(frame).catch(recordError);
@@ -686,6 +768,22 @@ async function reconcileFromStorage() {
       if (isTerminal(rt.machine.state)) continue;
       const state = rt.machine.state;
 
+      // A click intent persisted before a worker death may or may not have
+      // landed: it is never retried automatically.
+      if (rt.approval !== null && rt.approval.state === "sending") {
+        rt.approval = { ...rt.approval, state: "uncertain" };
+        if (!rt.machine.flags.includes("approval_uncertain")) rt.machine.flags.push("approval_uncertain");
+        await persistJob(rt);
+      }
+
+      // Attention jobs never hold the execution slot; a lingering content
+      // session for the same job is detached without touching the page.
+      if (state === "parked" || state === "needs_user") {
+        await armPersistedDeadline(rt);
+        void detachStaleContentSession(rt).catch(recordError);
+        continue;
+      }
+
       // A persisted run marker means GA_RUN may already have reached the tab.
       // It is never sent again: reattach only on positive evidence, else fail.
       if (rt.runState === RUN_STATES.SENDING || rt.runState === RUN_STATES.ACCEPTED || rt.contentAccepted === true) {
@@ -716,10 +814,6 @@ async function reconcileFromStorage() {
 
       if (state === "queued" || state === "needs_tab") {
         if (!queue.includes(rt.id)) queue.push(rt.id);
-        continue;
-      }
-      if (state === "parked" || state === "needs_user") {
-        await armPersistedDeadline(rt);
         continue;
       }
       if (state === "ambiguous") {
@@ -868,6 +962,11 @@ function hydrateJob(record) {
     contentError: isObject(record.contentError) ? record.contentError : null,
     contentApproval: isObject(record.contentApproval) ? record.contentApproval : null,
     contentTiming: isObject(record.contentTiming) ? record.contentTiming : null,
+    approval: isObject(record.approval) ? record.approval : null,
+    approvalHistory: Array.isArray(record.approvalHistory)
+      ? record.approvalHistory.filter((entry) => isObject(entry)).slice(-MAX_APPROVAL_HISTORY)
+      : [],
+    approvalRequest: null,
     cancelledSent: false,
     eventCounter: 0,
     journalSeq: 0,
@@ -1131,6 +1230,10 @@ function jobRecord(rt) {
     contentError: rt.contentError ?? null,
     contentApproval: rt.contentApproval ?? null,
     contentTiming: rt.contentTiming ?? null,
+    approval: rt.approval ?? null,
+    approvalHistory: Array.isArray(rt.approvalHistory)
+      ? rt.approvalHistory.slice(-MAX_APPROVAL_HISTORY)
+      : [],
     machine: rt.machine,
   };
 }
@@ -1345,20 +1448,35 @@ async function applyEffects(rt, effects) {
 }
 
 async function sendProgressFor(rt) {
-  if (rt.requestClosed) return;
   const state = mapProtocolState(rt.machine.state);
-  if (state === rt.lastProgressState) return;
-  const sent = safeBridgeSend(() =>
-    bridge.sendProgress({
-      id: rt.requestId,
-      state,
-      seq: rt.lastSeq,
-      detail: { job_state: rt.machine.state, surface: rt.surface },
-    }),
-  );
-  // Only remember the state once the bridge really saw it; a send attempted
-  // before welcome must be retried on the next transition.
-  if (sent) rt.lastProgressState = state;
+  const detail = { job_state: rt.machine.state, surface: rt.surface, job_id: rt.id };
+  if (!rt.requestClosed && state !== rt.lastProgressState) {
+    const sent = safeBridgeSend(() =>
+      bridge.sendProgress({
+        id: rt.requestId,
+        state,
+        seq: rt.lastSeq,
+        detail,
+      }),
+    );
+    // Only remember the state once the bridge really saw it; a send attempted
+    // before welcome must be retried on the next transition.
+    if (sent) rt.lastProgressState = state;
+  }
+  // A second, explicit approval request has its own progress stream and its
+  // own dedupe; the original request may already be closed.
+  const approval = rt.approvalRequest;
+  if (
+    approval &&
+    !approval.responded &&
+    !approval.cancelled &&
+    state !== approval.lastProgressState
+  ) {
+    const sent = safeBridgeSend(() =>
+      bridge.sendProgress({ id: approval.requestId, state, seq: rt.lastSeq, detail }),
+    );
+    if (sent) approval.lastProgressState = state;
+  }
 }
 
 function safeBridgeSend(send) {
@@ -1735,6 +1853,7 @@ function buildRunMessage(rt) {
   }
   if (Array.isArray(rt.rawFiles) && rt.rawFiles.length > 0) params.files = rt.rawFiles;
   if (rt.params.inlineText === true) params.inlineText = true;
+  if (rt.params.captureMedia === true) params.captureMedia = true;
   return {
     type: "GA_RUN",
     jobId: rt.id,
@@ -1857,12 +1976,31 @@ async function dispatchNextInner() {
 
   const jobId = queue.shift();
   const rt = jobs.get(jobId);
-  if (!rt || rt.finalized || isTerminal(rt.machine.state) || ATTENTION_STATES.has(rt.machine.state)) {
+  if (
+    !rt ||
+    rt.finalized ||
+    isTerminal(rt.machine.state) ||
+    (ATTENTION_STATES.has(rt.machine.state) && !rt.approvalRequest)
+  ) {
     return dispatchNextInner();
   }
 
   activeJobId = rt.id;
   rt.startedAt = rt.startedAt ?? now();
+
+  // An approval request reattaches to the existing job: no GA_RUN, no submit
+  // intent, no attempt increment. The reducer state is only advanced after
+  // the page click is acknowledged.
+  if (rt.approvalRequest) {
+    broadcast();
+    try {
+      await runApproval(rt);
+    } catch (error) {
+      await failApprovalRequest(rt, error);
+    }
+    return;
+  }
+
   rt.runState = RUN_STATES.PREPARED;
   await persistJob(rt);
   broadcast();
@@ -2012,6 +2150,11 @@ async function processContentState(rt, event) {
     broadcast();
     return { ok: true };
   }
+  if (stage === "thinking" || stage === "streaming") {
+    // A positive start observed after GA_APPROVE (auto-start, or a Start that
+    // enabled late) records the approval without a second click.
+    await noteObservedApprovalStart(rt);
+  }
   await ensureSubmitIntentRecorded(rt);
   if (stage === "accepted") {
     // The isolated driver already verified positive acceptance evidence; the
@@ -2127,13 +2270,17 @@ async function persistFullAnswer(rt, answer) {
 async function applyRequiresAction(rt, result) {
   const approval = isObject(result.approval) ? result.approval : {};
   const kind = typeof approval.kind === "string" ? approval.kind : "generic";
-  // Typed, page-text-free metadata attached to the bridge result.
+  // Typed, page-text-free metadata attached to the bridge result. The plan is
+  // bounded metadata, never instructions.
   rt.contentApproval = {
     kind,
     action: typeof approval.action === "string" ? approval.action.slice(0, 64) : "review",
     start_enabled: approval.start_enabled === true,
     auto_start: approval.auto_start === true,
   };
+  if (typeof approval.plan === "string" && approval.plan.length > 0) {
+    rt.contentApproval.plan = previewText(approval.plan, 200);
+  }
 
   if (kind === "task_approval" || kind === "task_parked") {
     if (!rt.machine.task.active) {
@@ -2250,6 +2397,16 @@ async function settleIfNeeded(rt) {
 }
 
 async function deliverAttention(rt) {
+  // A parked job is detached from the page: stop any lingering observation
+  // without touching Gemini (no stop click, no terminal event) before the
+  // slot is released for the next job.
+  if (rt.machine.state === "parked" && Number.isInteger(rt.tabId)) {
+    await tabSend(
+      rt.tabId,
+      { type: "GA_DETACH", jobId: rt.id },
+      { name: `detach:${rt.id}`, timeoutMs: 5000 },
+    );
+  }
   if (!rt.requestClosed) {
     const entry = buildOutboxEntry(rt);
     if (entry !== null) {
@@ -2396,6 +2553,7 @@ function buildOutboxEntry(rt) {
       reason === "approval_required" ||
       reason === "task_approval" ||
       reason === "task_parked" ||
+      rt.contentApproval !== null ||
       rt.machine.task?.needsApproval === true ||
       rt.machine.deepResearch?.needsApproval === true ||
       rt.machine.parkedReason !== null
@@ -2458,6 +2616,16 @@ function buildResultEnvelope(rt, overrides = {}) {
         ? result.answer
         : extraction.answer ?? "";
 
+  // The approval metadata is attached after createResultEnvelope, so reserve
+  // its bytes first: an oversized result frame is rejected by the bridge.
+  const approval = isObject(rt.contentApproval) ? { ...rt.contentApproval } : null;
+  const approvalBytes = approval === null ? 0 : byteLengthUtf8(JSON.stringify(approval));
+  const requestedMax = Number.isInteger(over.maxBytes)
+    ? over.maxBytes
+    : Number.isInteger(rt.params.max_chars)
+      ? rt.params.max_chars
+      : DEFAULT_PREVIEW_BYTES;
+
   const options = {
     job_id: rt.id,
     conversation_id: machine.conversationId ?? undefined,
@@ -2468,11 +2636,7 @@ function buildResultEnvelope(rt, overrides = {}) {
     citations: Array.isArray(result.citations) ? result.citations : extraction.citations ?? [],
     media,
     flags,
-    max_bytes: Number.isInteger(over.maxBytes)
-      ? over.maxBytes
-      : Number.isInteger(rt.params.max_chars)
-        ? rt.params.max_chars
-        : DEFAULT_PREVIEW_BYTES,
+    max_bytes: Math.max(256, requestedMax - approvalBytes - 64),
     timing,
   };
   if (rt.surface === "task" && machine.task?.active) {
@@ -2492,7 +2656,7 @@ function buildResultEnvelope(rt, overrides = {}) {
     if (over.paged) {
       envelope.flags = [...new Set([...envelope.flags, "paged"])];
     }
-    if (isObject(rt.contentApproval)) envelope.approval = { ...rt.contentApproval };
+    if (approval !== null) envelope.approval = approval;
     return envelope;
   } catch (error) {
     // Defensive: never let envelope construction swallow a terminal answer.
@@ -2635,6 +2799,59 @@ function resolveResultWaiters(rt) {
   }
 }
 
+function addResultWaiter(jobId, waiter) {
+  let set = resultWaiters.get(jobId);
+  if (!set) {
+    set = new Set();
+    resultWaiters.set(jobId, set);
+  }
+  set.add(waiter);
+}
+
+function removeResultWaiter(jobId, waiter) {
+  const set = resultWaiters.get(jobId);
+  if (!set) return false;
+  const removed = set.delete(waiter);
+  if (set.size === 0) resultWaiters.delete(jobId);
+  return removed;
+}
+
+/**
+ * Close the bridge call that owns `requestId`, if any, without touching the
+ * underlying job. Approvals withdraw an unsent click; result waits just stop.
+ */
+async function closeWaiterForRequest(requestId) {
+  for (const [jobId, set] of [...resultWaiters.entries()]) {
+    for (const waiter of [...set]) {
+      if (waiter.requestId !== requestId) continue;
+      set.delete(waiter);
+      if (set.size === 0) resultWaiters.delete(jobId);
+      waiter.cancel?.();
+      waiter.settled = true;
+      const rt = jobs.get(jobId) ?? null;
+      if (rt !== null && waiter.source === "approve" && rt.approvalRequest?.waiter === waiter) {
+        const ar = rt.approvalRequest;
+        ar.cancelled = true;
+        ar.responded = true;
+        clearApprovalTimers(ar);
+        if (ar.approvalSent !== true) withdrawApproval(rt);
+        rt.approvalRequest = null;
+        if (rt.approval !== null) rt.approval.state = "cancelled";
+        pushApprovalHistory(rt, {
+          kind: rt.approval?.kind ?? "unknown",
+          action: ar.action,
+          outcome: "cancelled",
+        });
+        await persistJob(rt);
+        broadcast();
+        releaseApprovalSlot(rt);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Native bridge handlers
 // ---------------------------------------------------------------------------
@@ -2731,6 +2948,10 @@ async function handleBridgeRequestInner(frame) {
     await handleResultRequest(frame);
     return;
   }
+  if (method === APPROVAL_METHOD || method === METHODS.APPROVE) {
+    await handleApproveRequest(frame);
+    return;
+  }
   if (method !== METHODS.ASK && method !== METHODS.REPLY && method !== METHODS.TASK) {
     safeBridgeSend(() =>
       bridge.sendError({ id: frame.id, code: "bad_request", message: "unsupported method" }),
@@ -2750,6 +2971,11 @@ async function handleBridgeRequestInner(frame) {
   if (existing !== null) {
     if (isTerminal(existing.machine.state) || ATTENTION_STATES.has(existing.machine.state)) {
       await redeliverExisting(existing);
+    } else if (existing.requestClosed) {
+      // Detached or soft-released: progress is suppressed for this request,
+      // so answer the replay with the handle again instead of leaving the
+      // host waiting until its deadline.
+      await resendRequestHandle(existing, frame.id);
     } else {
       // A re-sent request after reconnect: force the current progress out even
       // if it was already sent once.
@@ -2848,9 +3074,15 @@ async function handleBridgeRequestInner(frame) {
 
   const bridgeScopeValue = bridgeScope();
   const requestKey = requestKeyFor(frame.id);
-  // inlineText is a caller option the protocol normalizer does not carry; it
-  // is merged here so the content driver can inline text attachments.
-  const normalizedParams = { ...normalized, inlineText: params.inlineText === true };
+  // inlineText and captureMedia are caller/option values the protocol
+  // normalizer does not carry; they are merged here so the content driver can
+  // inline text attachments and capture media. captureMedia is snapshotted per
+  // request: changing the setting applies to new requests only.
+  const normalizedParams = {
+    ...normalized,
+    inlineText: params.inlineText === true,
+    captureMedia: settings.captureMedia === true,
+  };
 
   const rt = {
     id,
@@ -2868,12 +3100,7 @@ async function handleBridgeRequestInner(frame) {
     createdAt,
     startedAt: null,
     tabId: null,
-    deadlineAt:
-      createdAt +
-      Math.min(
-        Number.isFinite(frame.deadlineMs) ? frame.deadlineMs : DEFAULT_BUDGETS.ceilingHard,
-        surface === "task" ? DEFAULT_BUDGETS.taskCeiling : budgets.chatCeiling,
-      ),
+    deadlineAt: createdAt + (surface === "task" ? budgets.taskCeiling : budgets.chatCeiling),
     lastSeq: 0,
     lastProgressState: null,
     lastContentState: null,
@@ -2886,6 +3113,9 @@ async function handleBridgeRequestInner(frame) {
     contentError: null,
     contentApproval: null,
     contentTiming: null,
+    approval: null,
+    approvalHistory: [],
+    approvalRequest: null,
     cancelledSent: false,
     eventCounter: 0,
     journalSeq: 0,
@@ -2952,24 +3182,49 @@ function normalizeFiles(value) {
   return out;
 }
 
-function budgetsFor(frame, surface) {
-  const waitMs =
-    typeof frame?.params?.wait_s === "number" ? frame.params.wait_s * 1000 : settings.defaultWaitMs;
-  const requested = clampInteger(waitMs, 15000, DEFAULT_BUDGETS.ceilingHard, settings.defaultWaitMs);
-  const deadlineBound = Number.isFinite(frame?.deadlineMs)
-    ? clampInteger(frame.deadlineMs, 1000, DEFAULT_BUDGETS.ceilingHard, requested)
-    : DEFAULT_BUDGETS.ceilingHard;
-  const bound = Math.max(5000, Math.min(requested, deadlineBound, DEFAULT_BUDGETS.ceilingHard));
+// wait_s is a client soft wait, never a job budget: a 30 s detach or a 1 s
+// wait must not shrink the chat/task ceiling or the hard ceiling. The job's
+// deadline comes from the job machine's budgets only.
+function budgetsFor(_frame, _surface) {
+  const configured = clampInteger(
+    settings.defaultWaitMs,
+    15000,
+    DEFAULT_BUDGETS.ceilingHard,
+    DEFAULT_BUDGETS.chatCeiling,
+  );
   return {
-    chatCeiling: bound,
-    ceilingHard: Math.max(bound, 15000),
-    taskCeiling: Math.min(DEFAULT_BUDGETS.taskCeiling, Math.max(bound, 60000)),
+    chatCeiling: configured,
+    ceilingHard: DEFAULT_BUDGETS.ceilingHard,
+    taskCeiling: DEFAULT_BUDGETS.taskCeiling,
     // SUBMIT_INTENT is persisted before GA_RUN, so the acceptance deadline
     // starts during page preparation. Give preparation the same bounded
     // window as the pre-submit watchdog; the content driver enforces its own
     // 15 s acceptance budget and reports the real outcome.
     sendAcceptance: PRE_SUBMIT_TIMEOUT_MS,
   };
+}
+
+/**
+ * Answer a replayed request whose bridge request was already closed (detach
+ * or soft wait) with the same handle again: progress is suppressed for it, and
+ * the host must not wait until its deadline.
+ */
+async function resendRequestHandle(rt, requestId) {
+  const detached = rt.params?.detach === true;
+  const result = createResultEnvelope({
+    job_id: rt.id,
+    conversation_id: rt.machine.conversationId ?? undefined,
+    conversation_url: rt.machine.conversationUrl ?? undefined,
+    state: detached ? "queued" : "generating",
+    surface: rt.surface,
+    answer: "",
+    flags: detached ? ["detached"] : ["soft_wait"],
+    max_bytes: Number.isInteger(rt.params?.max_chars)
+      ? rt.params.max_chars
+      : DEFAULT_PREVIEW_BYTES,
+    timing: { elapsed_ms: Math.max(0, now() - rt.createdAt) },
+  });
+  safeBridgeSend(() => bridge.sendResult({ id: requestId, result }));
 }
 
 async function redeliverExisting(rt) {
@@ -3067,14 +3322,20 @@ async function handleResultRequest(frame) {
     return;
   }
 
-  const waitMs = clampInteger(
+  const deadlineBound = Number.isFinite(frame?.deadlineMs)
+    ? Math.max(0, Math.trunc(frame.deadlineMs) - APPROVAL_REQUEST_MARGIN_MS)
+    : null;
+  let waitMs = clampInteger(
     typeof frame?.params?.wait_s === "number"
       ? frame.params.wait_s * 1000
       : RESULT_WAIT_DEFAULT_MS,
     0,
-    Math.min(RESULT_WAIT_MAX_MS, DEFAULT_BUDGETS.ceilingHard),
+    Math.min(RESULT_WAIT_MAX_MS, TIMEOUTS.hardCeiling),
     RESULT_WAIT_DEFAULT_MS,
   );
+  // The host's request deadline always wins; the extension waiter never
+  // outlives it.
+  if (deadlineBound !== null) waitMs = Math.min(waitMs, deadlineBound);
   if (waitMs === 0) {
     const result = await pagedResultEnvelope(rt, offset, maxBytes);
     safeBridgeSend(() => bridge.sendResult({ id: frame.id, result }));
@@ -3082,21 +3343,28 @@ async function handleResultRequest(frame) {
   }
 
   const waiter = {
+    requestId: frame.id,
+    source: "result",
+    settled: false,
     // The terminal envelope is only a wake-up: paging always reads the full
     // durable answer, never the already-truncated preview.
     respond: () => {
+      if (waiter.settled) return;
+      waiter.settled = true;
       void pagedResultEnvelope(rt, offset, maxBytes)
         .then((result) => respondBridgeResult(frame.id, result))
         .catch(recordError);
     },
     cancel: null,
   };
-  waiter.cancel = scheduleBounded(`result:${frame.id}`, waitMs, () => {
-    const set = resultWaiters.get(rt.id);
-    if (set) {
-      set.delete(waiter);
-      if (set.size === 0) resultWaiters.delete(rt.id);
-    }
+  // A result wait is a soft wait, not a job deadline: a plain timer fires on
+  // time while the worker lives, and worker death is covered by the MCP soft
+  // release and the host transport deadline. An alarms-backed timer would be
+  // 30 s-granular and could double-respond.
+  waiter.cancel = scheduleSoftTimer(waitMs, () => {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    removeResultWaiter(rt.id, waiter);
     void pagedResultEnvelope(rt, offset, maxBytes)
       .then((envelope) => {
         envelope.flags = [...new Set([...(envelope.flags ?? []), "wait_timeout"])];
@@ -3109,12 +3377,7 @@ async function handleResultRequest(frame) {
     safeBridgeSend(() => bridge.sendResult({ id: frame.id, result }));
     return;
   }
-  let set = resultWaiters.get(rt.id);
-  if (!set) {
-    set = new Set();
-    resultWaiters.set(rt.id, set);
-  }
-  set.add(waiter);
+  addResultWaiter(rt.id, waiter);
 }
 
 /**
@@ -3152,6 +3415,29 @@ function scheduleBounded(name, ms, callback) {
 }
 
 /**
+ * Schedule a one-shot soft timer on the worker's own event loop. Returns a
+ * cancel function, or null when timers are unavailable.
+ */
+function scheduleSoftTimer(ms, callback) {
+  if (typeof globalThis.setTimeout !== "function") return null;
+  const delay = Math.max(1, Number.isFinite(ms) ? ms : 1);
+  const timer = globalThis.setTimeout(() => {
+    try {
+      callback();
+    } catch (error) {
+      recordError(error);
+    }
+  }, delay);
+  return () => {
+    try {
+      globalThis.clearTimeout(timer);
+    } catch {
+      // best effort
+    }
+  };
+}
+
+/**
  * Deliver a control-call result now, or durably queue it when the bridge is
  * down so a reconnect still answers the host request.
  */
@@ -3164,6 +3450,24 @@ async function respondBridgeResult(id, result) {
     kind: "result",
     state: typeof result?.state === "string" ? result.state : undefined,
     result,
+    createdAt: now(),
+  });
+  return false;
+}
+
+/** Same durable delivery for a control-call error frame. */
+async function respondBridgeError(id, code, message, detail) {
+  const safeCode = mapErrorCode(code);
+  const safeMessage = previewText(typeof message === "string" ? message : "request failed", 300) || "request failed";
+  if (safeBridgeSend(() => bridge.sendError({ id, code: safeCode, message: safeMessage, detail }))) {
+    return true;
+  }
+  await enqueueOutboxEntry({
+    id: `error:${id}:wait`,
+    requestId: id,
+    bridgeScope: bridgeScope() ?? undefined,
+    kind: "error",
+    error: { code: safeCode, message: safeMessage, detail },
     createdAt: now(),
   });
   return false;
@@ -3203,8 +3507,26 @@ async function readFullAnswer(rt) {
 }
 
 async function handleBridgeCancel(frame) {
+  // The host has already settled this request, so free the inbound slot
+  // before any async work: an immediate gemini.result must not be rejected as
+  // busy while requestClosed is still being persisted.
+  try {
+    bridge?.releaseInflight?.(frame?.id);
+  } catch {
+    // bridge not ready or id already released
+  }
   await ensureReady();
-  const rt = await findJobByRequestIdAsync(frame?.id);
+  const requestId = typeof frame?.id === "string" ? frame.id : undefined;
+
+  // A cancel of an approve/result waiter closes only that call. The job keeps
+  // running and remains collectable with gemini_result.
+  if (requestId !== undefined && (await closeWaiterForRequest(requestId))) {
+    safeBridgeSend(() => bridge.sendAck({ id: requestId, terminal: true }));
+    broadcast();
+    return;
+  }
+
+  const rt = await findJobByRequestIdAsync(requestId);
   if (rt === null) {
     // Unknown request: still close the host's pending id instead of leaving
     // the cancel unanswered.
@@ -3215,6 +3537,24 @@ async function handleBridgeCancel(frame) {
     safeBridgeSend(() => bridge.sendAck({ id: frame.id, terminal: true }));
     return;
   }
+
+  if (frame?.reason === SOFT_RELEASE_REASON) {
+    // The caller stopped waiting; the job must not stop. Close only the bridge
+    // request: progress/terminal delivery for this id ends, the terminal copy
+    // stays in the outbox for gemini.result, and the job keeps its queue slot
+    // and its own deadline.
+    await enqueueJobOp(rt, async () => {
+      if (!rt.requestClosed) {
+        rt.requestClosed = true;
+        rt.deliverToBridge = false;
+        await persistJob(rt);
+      }
+    }).catch(recordError);
+    safeBridgeSend(() => bridge.sendAck({ id: frame.id, terminal: true }));
+    broadcast();
+    return;
+  }
+
   await cancelJobInternal(rt.id, typeof frame.reason === "string" ? frame.reason : "bridge_cancel", {
     silentBridge: true,
   });
@@ -3246,14 +3586,19 @@ async function handleBridgeErrorFrame(frame) {
   const code = mapErrorCode(frame?.code);
   lastErrorText = `${code}: ${typeof frame?.message === "string" ? frame.message : "bridge error"}`;
   uiState.lastError = lastErrorText;
-  const rt = frame?.id !== undefined ? await findJobByRequestIdAsync(frame.id) : null;
-  if (rt !== null && !isTerminal(rt.machine.state)) {
+  const requestId = typeof frame?.id === "string" ? frame.id : undefined;
+  const rt = requestId !== undefined ? await findJobByRequestIdAsync(requestId) : null;
+  if (rt !== null && !rt.requestClosed && !isTerminal(rt.machine.state)) {
     await queueJobEvent(rt, {
       type: "fail",
       code,
       definitive: false,
       reason: "bridge_error",
     });
+  } else if (requestId !== undefined) {
+    // A control call (approve/result waiter) may own this id: the host has
+    // already failed it, so just release the local waiter.
+    await closeWaiterForRequest(requestId);
   }
   broadcast();
 }
@@ -3304,6 +3649,1229 @@ async function reconnectBridge() {
     bridge.connect();
   } catch (error) {
     recordError(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Media capture (downloads interception + offscreen BLOBS document)
+// ---------------------------------------------------------------------------
+
+function offscreenSupported() {
+  return Boolean(api?.offscreen && typeof api.offscreen.createDocument === "function");
+}
+
+function queueOffscreen(task) {
+  const next = offscreenChain.then(task, task);
+  offscreenChain = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
+async function offscreenCall(method, ...args) {
+  const offscreen = api?.offscreen;
+  if (!offscreen || typeof offscreen[method] !== "function") return undefined;
+  const returned = offscreen[method](...args);
+  return returned && typeof returned.then === "function" ? await returned : returned;
+}
+
+/** Open the BLOBS document once; serialized so two blobs cannot race it. */
+async function ensureOffscreenDocument() {
+  if (!offscreenSupported()) {
+    throw new BackgroundError("media_capture_unsupported", "the offscreen API is unavailable");
+  }
+  return queueOffscreen(async () => {
+    let open = offscreenOpen;
+    if (!open) {
+      try {
+        if (typeof api.offscreen.hasDocument === "function") {
+          open = await offscreenCall("hasDocument");
+        } else if (runtime && typeof runtime.getContexts === "function") {
+          const contexts = await runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+          open = Array.isArray(contexts) && contexts.length > 0;
+        }
+      } catch {
+        open = false;
+      }
+    }
+    if (open) {
+      offscreenOpen = true;
+      return true;
+    }
+    await offscreenCall("createDocument", {
+      url: "offscreen.html",
+      reasons: ["BLOBS"],
+      justification: "Materialize generated media blobs for download",
+    });
+    offscreenOpen = true;
+    return true;
+  });
+}
+
+async function closeOffscreenDocument() {
+  if (!offscreenSupported()) return;
+  await queueOffscreen(async () => {
+    if (offscreenLeases > 0) return;
+    try {
+      await offscreenCall("closeDocument");
+    } catch (error) {
+      if (!/No offscreen document/i.test(errorText(error))) recordError(error);
+    }
+    offscreenOpen = false;
+  });
+}
+
+async function sendOffscreenMessage(message, timeoutMs = 10000) {
+  const sending = callApi(runtime, "sendMessage", message);
+  const outcome = await withWatchdogDeadline(sending, `offscreen:${message.type}`, timeoutMs);
+  if (outcome.timedOut) throw new BackgroundError("media_capture_failed", "the offscreen document did not answer");
+  if (outcome.error) throw outcome.error;
+  return isObject(outcome.value) ? outcome.value : { ok: false, error: "bad_offscreen_reply" };
+}
+
+function base64DecodedLength(value) {
+  if (typeof value !== "string" || value.length === 0) return -1;
+  const text = value.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) return -1;
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  return (text.length / 4) * 3 - padding;
+}
+
+/**
+ * Media messages come from the extension's own content script in the Gemini
+ * tab. A page can never forge sender.id; the tab check keeps it scoped.
+ */
+function isTrustedContentSender(sender) {
+  if (!isObject(sender) || runtime === null || sender.id !== runtime.id) return false;
+  const tab = sender.tab;
+  if (!isObject(tab) || !Number.isInteger(tab.id)) return false;
+  if (typeof tab.url === "string" && tab.url.length > 0) return isGeminiUrl(tab.url);
+  // Some engines omit sender.tab.url for content scripts; the owned job tab is
+  // the fallback identity.
+  return [...jobs.values()].some((rt) => rt.tabId === tab.id);
+}
+
+async function handleMediaMessage(message, sender) {
+  await ensureReady();
+  if (!isTrustedContentSender(sender)) return { ok: false, error: "unauthorized" };
+  switch (message.type) {
+    case "GA_MEDIA_PREPARE":
+      return prepareMediaCapture(message, sender);
+    case "GA_MEDIA_BLOB":
+      return addCaptureBlob(message, sender);
+    case "GA_MEDIA_WAIT":
+      return waitForMediaCapture(message);
+    case "GA_MEDIA_RELEASE":
+      return releaseMediaCapture(message);
+    default:
+      return { ok: false, error: "unknown_media_message" };
+  }
+}
+
+async function prepareMediaCapture(message, sender) {
+  const rt = typeof message.jobId === "string" ? jobs.get(message.jobId) ?? null : null;
+  if (rt !== null) {
+    if (rt.tabId !== sender.tab.id) return { ok: false, error: "unauthorized" };
+    if (rt.params?.captureMedia !== true) return { ok: false, error: "capture_unsupported" };
+  }
+  if (!downloadsApi || !downloadsApi.onDeterminingFilename) {
+    return { ok: false, error: "capture_unsupported" };
+  }
+  // A finished or expired session must not block the next capture.
+  if (mediaCapture !== null) {
+    const current = mediaCapture.snapshot();
+    if (mediaCapture.outcome().pending && current !== null && current.deadlineAt > now()) {
+      return { ok: false, error: "capture_busy" };
+    }
+    const finished = mediaCapture.release();
+    mediaCapture = null;
+    if (mediaDeadlineCancel) {
+      try {
+        mediaDeadlineCancel();
+      } catch {
+        // already fired
+      }
+      mediaDeadlineCancel = null;
+    }
+    for (const id of finished.cancelledIds) {
+      void cancelDownload(id);
+      void revokeBlobLease(id);
+    }
+  }
+
+  const canOffscreen = offscreenSupported();
+  const rawSlots = Array.isArray(message.slots) ? message.slots : [];
+  if (rawSlots.length === 0 || rawSlots.length > MEDIA_LIMITS.MAX_ITEMS) {
+    return { ok: false, error: "bad_slots" };
+  }
+  const slots = [];
+  let downgradedBlob = false;
+  for (const raw of rawSlots) {
+    if (!isObject(raw)) continue;
+    let mode = raw.mode === "download" || raw.mode === "blob" ? raw.mode : "skip";
+    // The background may downgrade a hint it cannot serve.
+    if (mode === "blob" && !canOffscreen) {
+      mode = "skip";
+      downgradedBlob = true;
+    }
+    slots.push({
+      i: Number.isInteger(raw.i) ? raw.i : slots.length,
+      url: typeof raw.url === "string" ? raw.url : "",
+      kind: raw.kind === "image" || raw.kind === "video" || raw.kind === "audio" ? raw.kind : "file",
+      mime: typeof raw.mime === "string" ? raw.mime : "",
+      alt: typeof raw.alt === "string" ? raw.alt : "",
+      width: Number.isInteger(raw.width) ? raw.width : undefined,
+      height: Number.isInteger(raw.height) ? raw.height : undefined,
+      mode,
+    });
+  }
+  if (slots.length === 0) return { ok: false, error: "bad_slots" };
+
+  const token = `cap_${randomId(8)}`;
+  const deadlineMs = clampInteger(message.deadlineMs, 5000, MEDIA_LIMITS.TIMEOUT_MS.hard, 30000);
+  let deadlineAt = now() + deadlineMs;
+  if (rt !== null && Number.isFinite(rt.deadlineAt)) {
+    deadlineAt = Math.min(deadlineAt, rt.deadlineAt - MEDIA_LIMITS.DEADLINE_MARGIN_MS);
+  }
+  if (deadlineAt <= now()) return { ok: false, error: "bad_slots" };
+
+  const capture = createMediaCapture({ now });
+  const prepared = capture.prepare({
+    token,
+    jobId: rt?.id ?? (typeof message.jobId === "string" ? message.jobId.slice(0, 128) : "job"),
+    tabId: sender.tab.id,
+    slots,
+    deadlineAt,
+    flags: downgradedBlob ? ["media_capture_unsupported"] : [],
+  });
+  if (prepared.ok !== true) return prepared;
+  mediaCapture = capture;
+  mediaBlobBytes = 0;
+  mediaDeadlineCancel = scheduleBounded(`media:${token}`, Math.max(1, deadlineAt - now()), () => {
+    void expireCapture().catch(recordError);
+  });
+  broadcast();
+  return prepared;
+}
+
+async function addCaptureBlob(message) {
+  const capture = mediaCapture;
+  const snapshot = capture?.snapshot();
+  if (capture === null || snapshot === null || message.token !== snapshot.token) {
+    return { ok: false, error: "unknown_capture" };
+  }
+  const i = Number.isInteger(message.i) ? message.i : -1;
+  const slot = snapshot.slots.find((candidate) => candidate.i === i);
+  if (!slot || slot.mode !== "blob" || slot.terminal) return { ok: false, error: "unknown_capture" };
+
+  const mime =
+    typeof message.mime === "string" && message.mime.length > 0
+      ? message.mime
+      : slot.kind === "image"
+        ? "image/png"
+        : "";
+  if (!isAllowedBlobMime(mime)) {
+    capture.fail(i, "media_mime_rejected");
+    return { ok: false, error: "bad_mime" };
+  }
+  const dataBase64 = typeof message.dataBase64 === "string" ? message.dataBase64 : "";
+  const decoded = base64DecodedLength(dataBase64);
+  if (decoded <= 0 || (Number.isInteger(message.bytes) && message.bytes !== decoded)) {
+    capture.fail(i, "media_capture_failed");
+    return { ok: false, error: "bad_blob" };
+  }
+  const kind = mimeKind(mime) ?? slot.kind;
+  const cap = MEDIA_LIMITS.MAX_BLOB_BYTES[kind] ?? MEDIA_LIMITS.MAX_BLOB_BYTES.image;
+  if (decoded > cap || mediaBlobBytes + decoded > MEDIA_LIMITS.MAX_BLOB_BYTES_PER_JOB) {
+    capture.fail(i, "media_too_large");
+    return { ok: false, error: "too_large" };
+  }
+
+  // Reserve the lease before opening: a concurrent revoke of the last blob
+  // must not close the document between create and use.
+  offscreenLeases += 1;
+  try {
+    await ensureOffscreenDocument();
+  } catch (error) {
+    offscreenLeases = Math.max(0, offscreenLeases - 1);
+    recordError(error);
+    capture.fail(i, "media_capture_unsupported");
+    return { ok: false, error: "capture_unsupported" };
+  }
+  const offscreenId = `b_${randomId(8)}`;
+  let reply;
+  try {
+    reply = await sendOffscreenMessage(
+      { target: "offscreen", type: "GA_BLOB_CREATE", id: offscreenId, mime, dataBase64 },
+      15000,
+    );
+  } catch (error) {
+    recordError(error);
+    await dropOffscreenLease();
+    capture.fail(i, "media_capture_failed");
+    return { ok: false, error: "offscreen_failed" };
+  }
+  if (reply?.ok !== true || typeof reply.url !== "string") {
+    await dropOffscreenLease();
+    capture.fail(
+      i,
+      reply?.error === "bad_mime"
+        ? "media_mime_rejected"
+        : reply?.error === "too_large"
+          ? "media_too_large"
+          : "media_capture_failed",
+    );
+    return { ok: false, error: typeof reply?.error === "string" ? reply.error : "offscreen_failed" };
+  }
+
+  const filename = mediaRelativePath({
+    jobId: snapshot.jobId,
+    index: i,
+    kind: slot.kind,
+    mime: reply.mime ?? mime,
+  });
+  let downloadId;
+  try {
+    downloadId = await callApi(downloadsApi, "download", {
+      url: reply.url,
+      filename,
+      conflictAction: "uniquify",
+      saveAs: false,
+    });
+  } catch (error) {
+    recordError(error);
+    await sendOffscreenMessage({ target: "offscreen", type: "GA_BLOB_REVOKE", id: offscreenId }, 5000).catch(
+      recordError,
+    );
+    await dropOffscreenLease();
+    capture.fail(i, "media_download_failed");
+    return { ok: false, error: "download_failed" };
+  }
+  if (!Number.isInteger(downloadId)) {
+    await sendOffscreenMessage({ target: "offscreen", type: "GA_BLOB_REVOKE", id: offscreenId }, 5000).catch(
+      recordError,
+    );
+    await dropOffscreenLease();
+    capture.fail(i, "media_download_failed");
+    return { ok: false, error: "download_failed" };
+  }
+  blobLeases.set(downloadId, { offscreenId, url: reply.url, slotIndex: i });
+  blobMeta.set(downloadId, {
+    sha256: typeof reply.sha256 === "string" ? reply.sha256 : undefined,
+    width: Number.isInteger(reply.width) ? reply.width : undefined,
+    height: Number.isInteger(reply.height) ? reply.height : undefined,
+    mime: typeof reply.mime === "string" ? reply.mime : mime,
+    bytes: Number.isFinite(reply.bytes) ? reply.bytes : decoded,
+  });
+  mediaBlobBytes += decoded;
+  capture.trackDownload(i, downloadId);
+  return {
+    ok: true,
+    bytes: Number.isFinite(reply.bytes) ? reply.bytes : decoded,
+    sha256: typeof reply.sha256 === "string" ? reply.sha256 : undefined,
+  };
+}
+
+/** Exact GA_MEDIA_WAIT reply shape: the caller only needs media and flags. */
+function mediaOutcomeReply(outcome) {
+  const value = isObject(outcome) ? outcome : {};
+  return {
+    ok: true,
+    media: Array.isArray(value.media) ? value.media : [],
+    flags: Array.isArray(value.flags) ? value.flags : [],
+  };
+}
+
+/**
+ * Last-resort materialization for a download slot whose click produced no
+ * download: only an allowlisted https Gemini/media URL, only once, only after
+ * the fallback window, and only through downloads.download (never fetch).
+ */
+async function maybeStartUrlFallbacks(capture) {
+  const snapshot = capture.snapshot();
+  if (snapshot === null) return;
+  if (now() - snapshot.startedAt < MEDIA_LIMITS.URL_FALLBACK_AFTER_MS) return;
+  for (const slot of snapshot.slots) {
+    if (slot.mode !== "download" || slot.claimed || slot.terminal) continue;
+    if (typeof slot.url !== "string" || !slot.url.startsWith("https:")) continue;
+    if (!isAllowedMediaUrl(slot.url)) continue;
+    try {
+      const downloadId = await callApi(downloadsApi, "download", {
+        url: slot.url,
+        filename: mediaRelativePath({
+          jobId: snapshot.jobId,
+          index: slot.i,
+          kind: slot.kind,
+          mime: slot.mime,
+          url: slot.url,
+        }),
+        conflictAction: "uniquify",
+        saveAs: false,
+      });
+      if (Number.isInteger(downloadId)) capture.trackDownload(slot.i, downloadId);
+    } catch (error) {
+      recordError(error);
+    }
+  }
+}
+
+async function waitForMediaCapture(message) {
+  const capture = mediaCapture;
+  const snapshot = capture?.snapshot();
+  if (capture === null || snapshot === null || message.token !== snapshot.token) {
+    return { ok: false, error: "unknown_capture" };
+  }
+  const current = capture.outcome();
+  if (!current.pending) return mediaOutcomeReply(current);
+  if (mediaWaiter !== null) return { ok: false, error: "capture_busy" };
+
+  await maybeStartUrlFallbacks(capture);
+
+  const timeoutMs = clampInteger(message.timeoutMs, 1000, MEDIA_LIMITS.TIMEOUT_MS.hard + 2000, 31000);
+  return new Promise((resolve) => {
+    const waiter = {
+      token: message.token,
+      settled: false,
+      resolve: (value) => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        resolve(value);
+      },
+      cancel: null,
+    };
+    waiter.cancel = scheduleSoftTimer(timeoutMs, () => {
+      const live = mediaCapture;
+      if (live !== null && live.snapshot()?.token === waiter.token) {
+        const { cancelledIds } = live.expire();
+        for (const id of cancelledIds) {
+          void cancelDownload(id);
+          void revokeBlobLease(id);
+        }
+      }
+      if (mediaWaiter === waiter) mediaWaiter = null;
+      waiter.resolve(
+        live !== null ? mediaOutcomeReply(live.outcome()) : { ok: false, error: "unknown_capture" },
+      );
+    });
+    mediaWaiter = waiter;
+    // A slot may have settled between the first outcome() read and here.
+    const latest = capture.outcome();
+    if (!latest.pending) {
+      mediaWaiter = null;
+      waiter.cancel?.();
+      waiter.resolve(mediaOutcomeReply(latest));
+    }
+  });
+}
+
+async function releaseMediaCapture(message) {
+  const capture = mediaCapture;
+  const snapshot = capture?.snapshot();
+  if (capture === null || snapshot === null || message.token !== snapshot.token) {
+    return { ok: false, error: "unknown_capture" };
+  }
+  const outcome = capture.outcome();
+  if (mediaWaiter !== null && mediaWaiter.token === message.token) {
+    const waiter = mediaWaiter;
+    mediaWaiter = null;
+    waiter.cancel?.();
+    waiter.resolve(mediaOutcomeReply(outcome));
+  }
+  let cancelledIds = [];
+  // A successful capture has no pending slot left, so it can be cleared
+  // immediately. On a timeout without cancel, leave the session to expire so
+  // in-flight downloads can still finish and be reported.
+  if (message.cancel === true || !outcome.pending) {
+    cancelledIds = capture.release().cancelledIds;
+    mediaCapture = null;
+    if (mediaDeadlineCancel) {
+      try {
+        mediaDeadlineCancel();
+      } catch {
+        // already fired
+      }
+      mediaDeadlineCancel = null;
+    }
+    for (const id of cancelledIds) {
+      await cancelDownload(id);
+      await revokeBlobLease(id);
+    }
+  }
+  return { ok: true, cancelled: cancelledIds.length > 0 };
+}
+
+function slotIndexForDownload(downloadId) {
+  const snapshot = mediaCapture?.snapshot();
+  if (!snapshot) return null;
+  const slot = snapshot.slots.find((candidate) => candidate.downloadId === downloadId);
+  return slot ? slot.i : null;
+}
+
+async function cancelDownload(id) {
+  try {
+    await callApi(downloadsApi, "cancel", id);
+  } catch {
+    // already complete, interrupted or gone
+  }
+}
+
+async function removeDownloadArtifacts(id) {
+  await cancelDownload(id);
+  try {
+    await callApi(downloadsApi, "removeFile", id);
+  } catch {
+    // file may not exist yet
+  }
+  try {
+    await callApi(downloadsApi, "erase", { id });
+  } catch {
+    // already erased
+  }
+  await revokeBlobLease(id);
+}
+
+async function revokeBlobLease(downloadId) {
+  const lease = blobLeases.get(downloadId);
+  if (!lease) return;
+  blobLeases.delete(downloadId);
+  offscreenLeases = Math.max(0, offscreenLeases - 1);
+  try {
+    await sendOffscreenMessage(
+      { target: "offscreen", type: "GA_BLOB_REVOKE", id: lease.offscreenId },
+      5000,
+    );
+  } catch (error) {
+    recordError(error);
+  }
+  if (offscreenLeases === 0) await closeOffscreenDocument();
+}
+
+/** Release a reserved lease that never became a blob URL. */
+async function dropOffscreenLease() {
+  offscreenLeases = Math.max(0, offscreenLeases - 1);
+  if (offscreenLeases === 0) await closeOffscreenDocument();
+}
+
+async function finalizeDownloadedMedia(id) {
+  const capture = mediaCapture;
+  if (capture === null) return;
+  let items;
+  try {
+    items = await callApi(downloadsApi, "search", { id });
+  } catch (error) {
+    recordError(error);
+    return;
+  }
+  const item = Array.isArray(items) ? items.find((candidate) => candidate?.id === id) ?? items[0] : null;
+  if (!isObject(item) || mediaCapture !== capture) return;
+  const lease = blobLeases.get(id);
+  const meta = capture.noteMetadata(id, item, { allowedBlobUrl: lease?.url ?? null });
+  if (meta.accepted !== true) {
+    if (meta.remove === true) await removeDownloadArtifacts(id);
+    const index = slotIndexForDownload(id);
+    if (index !== null) capture.fail(index, meta.flag ?? "media_capture_failed");
+  } else {
+    const blob = blobMeta.get(id);
+    const index = slotIndexForDownload(id);
+    if (blob && index !== null) capture.attachBlob(index, { ...blob, path: meta.path });
+    blobMeta.delete(id);
+  }
+  if (blobLeases.has(id)) await revokeBlobLease(id);
+}
+
+async function handleDownloadChanged(delta) {
+  const capture = mediaCapture;
+  if (capture === null || !isObject(delta)) return;
+  const noted = capture.noteDelta(delta);
+  for (const id of noted.overLimit) {
+    const index = slotIndexForDownload(id);
+    await removeDownloadArtifacts(id);
+    if (index !== null) capture.fail(index, "media_too_large");
+  }
+  for (const id of noted.interrupted) {
+    const index = slotIndexForDownload(id);
+    if (index !== null) capture.fail(index, "media_download_failed");
+    await revokeBlobLease(id);
+  }
+  for (const id of noted.needsMetadata) {
+    await finalizeDownloadedMedia(id);
+  }
+  settleMediaCapture();
+}
+
+async function expireCapture() {
+  const capture = mediaCapture;
+  if (capture === null) return;
+  const { cancelledIds } = capture.expire();
+  for (const id of cancelledIds) {
+    await cancelDownload(id);
+    await revokeBlobLease(id);
+  }
+  settleMediaCapture();
+}
+
+function settleMediaCapture() {
+  const capture = mediaCapture;
+  const waiter = mediaWaiter;
+  if (capture === null || waiter === null) return;
+  if (capture.snapshot()?.token !== waiter.token) return;
+  const outcome = capture.outcome();
+  if (outcome.pending) return;
+  mediaWaiter = null;
+  waiter.cancel?.();
+  waiter.resolve(mediaOutcomeReply(outcome));
+}
+
+async function releaseMediaForTab(tabId) {
+  const capture = mediaCapture;
+  const snapshot = capture?.snapshot();
+  if (capture === null || snapshot === null || snapshot.tabId !== tabId) return;
+  const outcome = capture.outcome();
+  if (mediaWaiter !== null && mediaWaiter.token === snapshot.token) {
+    const waiter = mediaWaiter;
+    mediaWaiter = null;
+    waiter.cancel?.();
+    waiter.resolve(mediaOutcomeReply(outcome));
+  }
+  const { cancelledIds } = capture.release();
+  mediaCapture = null;
+  if (mediaDeadlineCancel) {
+    try {
+      mediaDeadlineCancel();
+    } catch {
+      // already fired
+    }
+    mediaDeadlineCancel = null;
+  }
+  for (const id of cancelledIds) {
+    await cancelDownload(id);
+    await revokeBlobLease(id);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Approval control plane (gemini.approve)
+// ---------------------------------------------------------------------------
+
+/**
+ * The pending approval of a job, read from reducer/machine metadata (never
+ * page text), or null when there is nothing this tool can resolve.
+ */
+function pendingApproval(rt) {
+  if (rt === null || !isObject(rt.machine)) return null;
+  const machine = rt.machine;
+  const content = isObject(rt.contentApproval) ? rt.contentApproval : null;
+  if (machine.task?.active && (machine.task.needsApproval === true || machine.task.phase === "needs_approval")) {
+    return { kind: "task_approval", action: "approve_task", reducer: "approve" };
+  }
+  if (
+    machine.deepResearch?.active &&
+    (machine.deepResearch.needsApproval === true || machine.deepResearch.phase === "needs_approval")
+  ) {
+    return { kind: "deep_research_plan", action: "start_research", reducer: "approve" };
+  }
+  if (content !== null) {
+    if (content.kind === "task_parked") return { kind: "task_parked", action: "resume_task", reducer: "resume" };
+    if (content.kind === "task_approval") return { kind: "task_approval", action: "approve_task", reducer: "approve" };
+    if (content.kind === "deep_research_plan") {
+      return { kind: "deep_research_plan", action: "start_research", reducer: "approve" };
+    }
+  }
+  if (machine.deepResearch?.needsApproval === true) {
+    return { kind: "deep_research_plan", action: "start_research", reducer: "approve" };
+  }
+  if (machine.task?.needsApproval === true) {
+    return { kind: "task_approval", action: "approve_task", reducer: "approve" };
+  }
+  return null;
+}
+
+/** True while a running turn owns the slot (as opposed to attention/terminal). */
+function approvalWorkState(state) {
+  return !isTerminal(state) && !ATTENTION_STATES.has(state) && state !== "queued";
+}
+
+function pushApprovalHistory(rt, entry) {
+  const history = Array.isArray(rt.approvalHistory) ? rt.approvalHistory : [];
+  history.push({
+    kind: typeof entry.kind === "string" ? entry.kind.slice(0, 64) : "unknown",
+    action: typeof entry.action === "string" ? entry.action.slice(0, 32) : "approve",
+    at: now(),
+    outcome: typeof entry.outcome === "string" ? entry.outcome.slice(0, 64) : "result",
+  });
+  rt.approvalHistory = history.slice(-MAX_APPROVAL_HISTORY);
+}
+
+function clearApprovalTimers(ar) {
+  if (!isObject(ar)) return;
+  if (typeof ar.outcomeTimer === "function") {
+    try {
+      ar.outcomeTimer();
+    } catch {
+      // already fired
+    }
+    ar.outcomeTimer = null;
+  }
+  if (typeof ar.requestTimer === "function") {
+    try {
+      ar.requestTimer();
+    } catch {
+      // already fired
+    }
+    ar.requestTimer = null;
+  }
+}
+
+/** Withdraw an approval that has not reached the page yet (no click after an answer). */
+function withdrawApproval(rt) {
+  const ar = rt.approvalRequest;
+  if (ar === null) return;
+  ar.cancelled = true;
+  if (activeJobId !== rt.id) {
+    const index = queue.indexOf(rt.id);
+    if (index >= 0) queue.splice(index, 1);
+  }
+}
+
+/** Arm the bounded outcome wait; only called after GA_APPROVE was classified. */
+function armApprovalOutcome(rt) {
+  const ar = rt.approvalRequest;
+  if (ar === null || ar.responded || ar.cancelled || ar.outcomeTimer) return;
+  if (ar.waitMs <= 0) {
+    void onApprovalBound(rt, ar, "outcome_wait").catch(recordError);
+    return;
+  }
+  ar.outcomeTimer = scheduleSoftTimer(ar.waitMs, () => {
+    ar.outcomeTimer = null;
+    void onApprovalBound(rt, ar, "outcome_wait").catch(recordError);
+  });
+}
+
+async function onApprovalBound(rt, ar, reason) {
+  if (ar === null || ar.responded || ar.cancelled || rt.approvalRequest !== ar) return;
+  if (ar.approvalSent !== true) withdrawApproval(rt);
+  let envelope = buildResultEnvelope(rt);
+  envelope.flags = [...new Set([...(envelope.flags ?? []), "wait_timeout"])];
+  if (approvalWorkState(rt.machine.state)) {
+    envelope.state = "generating";
+    envelope.flags = [...new Set([...envelope.flags, "soft_wait"])];
+  }
+  await respondApprovalOutcome(rt, { envelope, reason });
+}
+
+/** Release the execution slot after an approval call has been answered. */
+function releaseApprovalSlot(rt) {
+  if (approvalWorkState(rt.machine.state)) return;
+  if (ATTENTION_STATES.has(rt.machine.state) && Number.isInteger(rt.tabId)) {
+    // Do not leave an observation session behind that would block the next
+    // job: detach it without touching Gemini.
+    void tabSend(
+      rt.tabId,
+      { type: "GA_DETACH", jobId: rt.id },
+      { name: `detach:${rt.id}:approval`, timeoutMs: 5000 },
+    );
+  }
+  if (activeJobId === rt.id) activeJobId = null;
+  dispatchNext();
+}
+
+/**
+ * Single-response guard for an approval call. Either an envelope or a typed
+ * error is sent exactly once, then the slot is released unless the reattached
+ * turn is still running.
+ */
+async function respondApprovalOutcome(rt, { envelope = null, error = null, reason = null } = {}) {
+  const ar = rt.approvalRequest;
+  if (ar === null || ar.responded) return;
+  ar.responded = true;
+  clearApprovalTimers(ar);
+  removeResultWaiter(rt.id, ar.waiter);
+  rt.approvalRequest = null;
+  pushApprovalHistory(rt, {
+    kind: rt.approval?.kind ?? "unknown",
+    action: ar.action,
+    outcome: error !== null ? error.code : envelope?.state ?? reason ?? "result",
+  });
+  if (error !== null) {
+    await respondBridgeError(
+      ar.requestId,
+      error.code,
+      typeof error.message === "string" ? error.message : "approval failed",
+      isObject(error.detail) ? error.detail : undefined,
+    );
+  } else if (envelope !== null) {
+    await respondBridgeResult(ar.requestId, envelope);
+  }
+  await persistJob(rt);
+  broadcast();
+  releaseApprovalSlot(rt);
+}
+
+async function respondApprovalError(rt, error) {
+  await respondApprovalOutcome(rt, { error });
+}
+
+/** A waiter resolved by terminal/attention: keep that state, soften work states. */
+async function respondApprovalFromResolved(rt, ar, envelope) {
+  if (ar === null || ar.responded || rt.approvalRequest !== ar) return;
+  let final;
+  if (isTerminal(rt.machine.state) || ATTENTION_STATES.has(rt.machine.state)) {
+    // Page the full durable answer rather than the preview the resolve path
+    // happened to build.
+    final = await pagedResultEnvelope(
+      rt,
+      0,
+      Number.isInteger(ar.maxBytes) ? ar.maxBytes : DEFAULT_PREVIEW_BYTES,
+    );
+  } else {
+    final = isObject(envelope) ? envelope : buildResultEnvelope(rt);
+    final = { ...final, state: "generating" };
+    final.flags = [...new Set([...(final.flags ?? []), "soft_wait"])];
+  }
+  await respondApprovalOutcome(rt, { envelope: final });
+}
+
+async function failApprovalRequest(rt, error) {
+  if (rt.approvalRequest !== null) {
+    await respondApprovalError(rt, {
+      code: error instanceof BackgroundError ? error.code : "internal_error",
+      message: errorText(error),
+      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+    });
+    return;
+  }
+  releaseApprovalSlot(rt);
+}
+
+function createApprovalRequest(rt, frame, params, pending) {
+  const waitMs = clampInteger(
+    typeof params.wait_s === "number" ? params.wait_s * 1000 : APPROVAL_WAIT_DEFAULT_MS,
+    0,
+    Math.min(APPROVAL_WAIT_MAX_MS, TIMEOUTS.hardCeiling),
+    APPROVAL_WAIT_DEFAULT_MS,
+  );
+  const requestDeadlineAt = Number.isFinite(frame?.deadlineMs)
+    ? now() + Math.max(1, Math.trunc(frame.deadlineMs) - APPROVAL_REQUEST_MARGIN_MS)
+    : now() + Math.min(APPROVAL_WAIT_MAX_MS, TIMEOUTS.hardCeiling);
+  const ar = {
+    requestId: frame.id,
+    action: params.action,
+    waitMs,
+    maxBytes: params.max_chars,
+    intentId: `ai_${randomId(8)}`,
+    deadlineAt: requestDeadlineAt,
+    responded: false,
+    cancelled: false,
+    approvalSent: false,
+    lastProgressState: null,
+    outcomeTimer: null,
+    requestTimer: null,
+    waiter: null,
+    pendingKind: pending.kind,
+  };
+  ar.waiter = {
+    requestId: frame.id,
+    source: "approve",
+    settled: false,
+    respond: (envelope) => {
+      void respondApprovalFromResolved(rt, ar, envelope).catch(recordError);
+    },
+    cancel: () => clearApprovalTimers(ar),
+  };
+  addResultWaiter(rt.id, ar.waiter);
+  ar.requestTimer = scheduleSoftTimer(Math.max(1, requestDeadlineAt - now()), () => {
+    ar.requestTimer = null;
+    void onApprovalBound(rt, ar, "request_deadline").catch(recordError);
+  });
+  return ar;
+}
+
+async function handleApproveRequest(frame) {
+  await ensureReady();
+  const params = isObject(frame?.params) ? frame.params : {};
+  const validation = validateRequestParams(METHODS.APPROVE, params);
+  if (!validation.ok) {
+    safeBridgeSend(() =>
+      bridge.sendError({ id: frame.id, code: validation.error, message: validation.message }),
+    );
+    return;
+  }
+  const normalized = normalizeApproveParams(params);
+  const rt = await findJobByAnyId(normalized.job_id);
+  if (rt === null) {
+    safeBridgeSend(() =>
+      bridge.sendError({
+        id: frame.id,
+        code: "bad_request",
+        message: "unknown job",
+        detail: { job_id: normalized.job_id },
+      }),
+    );
+    return;
+  }
+  if (isTerminal(rt.machine.state)) {
+    const envelope = await pagedResultEnvelope(rt, 0, normalized.max_chars);
+    envelope.flags = [...new Set([...(envelope.flags ?? []), "already_terminal"])];
+    safeBridgeSend(() => bridge.sendResult({ id: frame.id, result: envelope }));
+    return;
+  }
+  if (rt.machine.state === "ambiguous") {
+    safeBridgeSend(() =>
+      bridge.sendError({
+        id: frame.id,
+        code: "ambiguous_submit",
+        message: "the job is ambiguous; reconcile it before approving",
+        detail: { job_id: rt.id, state: "ambiguous" },
+      }),
+    );
+    return;
+  }
+  if (rt.approvalRequest !== null && !rt.approvalRequest.responded) {
+    safeBridgeSend(() =>
+      bridge.sendError({
+        id: frame.id,
+        code: "busy",
+        message: "an approval request is already in flight for this job",
+        detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state) },
+      }),
+    );
+    return;
+  }
+  const pending = pendingApproval(rt);
+  if (pending === null) {
+    const generic = isObject(rt.contentApproval) && rt.contentApproval.kind === "generic";
+    if (generic) {
+      safeBridgeSend(() =>
+        bridge.sendError({
+          id: frame.id,
+          code: "approval_required",
+          message: "this job needs a human decision in Gemini",
+          detail: {
+            job_id: rt.id,
+            state: mapProtocolState(rt.machine.state),
+            reason: "manual_action",
+            retryable: false,
+          },
+        }),
+      );
+      return;
+    }
+    const envelope = buildResultEnvelope(rt);
+    envelope.flags = [...new Set([...(envelope.flags ?? []), "nothing_to_approve"])];
+    safeBridgeSend(() => bridge.sendResult({ id: frame.id, result: envelope }));
+    return;
+  }
+
+  rt.approvalRequest = createApprovalRequest(rt, frame, normalized, pending);
+  if (activeJobId !== rt.id && !queue.includes(rt.id)) queue.push(rt.id);
+  await sendProgressFor(rt);
+  dispatchNext();
+}
+
+function resolveApprovalConversationUrl(rt) {
+  if (isGeminiUrl(rt.machine.conversationUrl)) return rt.machine.conversationUrl;
+  const cached = lookupConversation(rt.machine.conversationId);
+  if (cached !== null) return cached.url;
+  if (typeof rt.machine.conversationId === "string" && rt.machine.conversationId.length > 0) {
+    return `https://gemini.google.com/app/${encodeURIComponent(rt.machine.conversationId)}`;
+  }
+  return null;
+}
+
+/**
+ * Ensure the extension-owned tab and put it on the job's own conversation.
+ * No surface, mode, tool or editor work: approval must never resend a prompt.
+ */
+async function prepareApprovalTab(rt) {
+  const sessionTab = await readSessionTab();
+  if (!stillActive(rt)) return null;
+  let ensured;
+  try {
+    ensured = await ensureGeminiTab({
+      api,
+      tabId: sessionTab?.tabId ?? (Number.isInteger(uiState.tabId) ? uiState.tabId : undefined),
+      groupId: sessionTab?.groupId ?? (Number.isInteger(uiState.groupId) ? uiState.groupId : undefined),
+      createIfMissing: true,
+    });
+  } catch (error) {
+    const code = error instanceof TabsError ? error.code : "tab_missing";
+    throw new BackgroundError(code, errorText(error));
+  }
+  if (!ensured || !isObject(ensured.tab) || !Number.isInteger(ensured.tab.id)) {
+    throw new BackgroundError("tab_missing", "could not open the Gemini tab");
+  }
+  if (!stillActive(rt)) return null;
+
+  let tab = ensured.tab;
+  uiState.tabId = tab.id;
+  uiState.groupId = Number.isInteger(ensured.groupId) ? ensured.groupId : uiState.groupId;
+  uiState.url = typeof tab.url === "string" ? tab.url : uiState.url;
+  updateGeminiStatusFromUrl(uiState.url);
+  await persistSessionTab({ tabId: tab.id, groupId: ensured.groupId, windowId: ensured.windowId });
+  if (!stillActive(rt)) return null;
+
+  const targetUrl = resolveApprovalConversationUrl(rt);
+  if (targetUrl === null) {
+    throw new BackgroundError("conversation_not_found", "the job conversation is not tracked");
+  }
+  if (targetUrl !== tab.url) {
+    try {
+      tab = await navigateTab({ api, tabId: tab.id, url: targetUrl });
+    } catch (error) {
+      throw new BackgroundError("tab_missing", errorText(error));
+    }
+    if (!stillActive(rt)) return null;
+    const error = await waitForTabComplete(tab.id, TIMEOUTS.input);
+    if (error) throw error;
+  } else if (typeof tab.status === "string" && tab.status !== "complete") {
+    const error = await waitForTabComplete(tab.id, TIMEOUTS.input);
+    if (error) throw error;
+  }
+  if (!stillActive(rt)) return null;
+
+  const fresh = (await readTab(tab.id)) ?? tab;
+  updateTabState(fresh);
+  if (!isGeminiUrl(fresh.url)) {
+    updateGeminiStatusFromUrl(fresh.url);
+    const code = uiState.geminiStatus === "captcha_required" ? "captcha_required" : "login_required";
+    throw new BackgroundError(code, `Gemini tab shows ${shortUrl(fresh.url) || "another page"}`);
+  }
+  uiState.geminiStatus = "ready";
+  const health = await tabSend(
+    fresh.id,
+    { type: "GA_PING" },
+    { name: `ping:${rt.id}:approve`, timeoutMs: TAB_PING_TIMEOUT_MS },
+  );
+  if (health?.ok === true) noteTabHealth(health.health);
+  broadcast();
+  return fresh;
+}
+
+/** Exact GA_APPROVE contract: no prompt, no surface/tool/editor fields. */
+function buildApproveMessage(rt, pending, ar) {
+  const message = {
+    type: "GA_APPROVE",
+    jobId: rt.id,
+    intentId: ar.intentId,
+    action: ar.action,
+    approvalKind: pending.kind,
+    surface: rt.surface === "task" ? "task" : "chat",
+    seqBase: rt.lastSeq,
+  };
+  if (Number.isFinite(rt.deadlineAt)) message.deadlineAt = rt.deadlineAt;
+  if (Number.isInteger(ar.maxBytes)) message.maxAnswerBytes = ar.maxBytes;
+  return message;
+}
+
+/**
+ * Click the pending approval at most once, on the job's own conversation,
+ * then resume observation on the same job id and sequence.
+ */
+async function runApproval(rt) {
+  const ar = rt.approvalRequest;
+  if (ar === null || ar.responded || ar.cancelled) {
+    if (activeJobId === rt.id && !approvalWorkState(rt.machine.state)) {
+      activeJobId = null;
+      dispatchNext();
+    }
+    return;
+  }
+  const pending = pendingApproval(rt);
+  if (pending === null) {
+    const envelope = buildResultEnvelope(rt);
+    envelope.flags = [...new Set([...(envelope.flags ?? []), "nothing_to_approve"])];
+    await respondApprovalOutcome(rt, { envelope });
+    return;
+  }
+
+  // A parked job is resumed first; the approval metadata survives the park.
+  if (rt.machine.state === "parked") {
+    await runJobEvent(rt, { type: "resume_parked" });
+    await persistJob(rt);
+    if (isTerminal(rt.machine.state)) {
+      await settleIfNeeded(rt);
+      return;
+    }
+  }
+
+  let tab = null;
+  try {
+    const outcome = await withWatchdogDeadline(
+      serializePrepare(() => prepareApprovalTab(rt)),
+      `job:${rt.id}:approval-tab`,
+      TIMEOUTS.input,
+    );
+    if (outcome.timedOut) throw new BackgroundError("timeout", "approval tab preparation timed out");
+    if (outcome.error) throw outcome.error;
+    tab = outcome.value;
+  } catch (error) {
+    const code = error instanceof BackgroundError ? error.code : "tab_missing";
+    await respondApprovalError(rt, {
+      code: mapErrorCode(code),
+      message: errorText(error),
+      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+    });
+    return;
+  }
+  if (tab === null || !stillActive(rt) || ar.responded || ar.cancelled) {
+    if (ar.responded || ar.cancelled) return;
+    await respondApprovalError(rt, {
+      code: "cancelled",
+      message: "the job was cancelled during approval",
+      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state) },
+    });
+    return;
+  }
+
+  rt.approval = {
+    intentId: ar.intentId,
+    action: ar.action,
+    contentAction: pending.action,
+    kind: pending.kind,
+    state: "sending",
+    at: now(),
+    clickedAt: null,
+    clicked: false,
+  };
+  await persistJob(rt);
+
+  let response = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    if (ar.cancelled || ar.responded) return;
+    response = await tabSend(tab.id, buildApproveMessage(rt, pending, ar), {
+      name: `approve:${rt.id}:${attempt}`,
+      timeoutMs: TIMEOUTS.input,
+    });
+    if (
+      response?.ok === false &&
+      response?.error?.code === "busy" &&
+      response?.error?.activeJobId === rt.id
+    ) {
+      // A stale observation session still owns the driver: detach it once,
+      // then retry the same intent (the content dedupes by intent id).
+      await tabSend(
+        tab.id,
+        { type: "GA_DETACH", jobId: rt.id },
+        { name: `detach:${rt.id}:approve`, timeoutMs: 5000 },
+      );
+      continue;
+    }
+    break;
+  }
+  ar.approvalSent = true;
+  if (ar.responded || ar.cancelled) return;
+
+  if (response?.ok === true) {
+    const clicked = response.clicked === true;
+    const alreadyRunning = response.alreadyRunning === true;
+    const startDisabled = response.startDisabled === true;
+    if (rt.approval !== null) {
+      rt.approval.clicked = clicked;
+      rt.approval.clickedAt = clicked ? now() : null;
+    }
+
+    if (ar.action === "reject" || response.rejected === true) {
+      if (rt.approval !== null) rt.approval.state = "rejected";
+      await persistJob(rt);
+      await runJobEvent(rt, { type: "cancel", reason: "approval_rejected" });
+      await settleIfNeeded(rt);
+      if (rt.approvalRequest !== null) {
+        const envelope = buildResultEnvelope(rt);
+        envelope.flags = [...new Set([...(envelope.flags ?? []), "rejected"])];
+        await respondApprovalOutcome(rt, { envelope });
+      }
+      return;
+    }
+
+    if (clicked || alreadyRunning) {
+      if (rt.approval !== null) rt.approval.state = clicked ? "clicked" : "already_running";
+      await persistJob(rt);
+      if (pending.reducer === "resume") {
+        if (rt.machine.state === "parked") await runJobEvent(rt, { type: "resume_parked" });
+      } else {
+        await runJobEvent(rt, { type: "approve", observed: !clicked });
+      }
+      rt.contentApproval = null;
+      const info = deadlineFor(rt.machine, now());
+      if (info !== null) rt.deadlineAt = info.at;
+      await persistJob(rt);
+      armApprovalOutcome(rt);
+      await settleIfNeeded(rt);
+      return;
+    }
+
+    // Start disabled or no click yet: the content keeps observing and may
+    // click once during its grace. The first positive start event records the
+    // approval (noteObservedApprovalStart), never a second click.
+    if (rt.approval !== null) rt.approval.state = "awaiting_start";
+    await persistJob(rt);
+    armApprovalOutcome(rt);
+    void startDisabled;
+    return;
+  }
+
+  const error = isObject(response?.error) ? response.error : {};
+  if (response?.timedOut === true || error.code === "timeout") {
+    if (rt.approval !== null) rt.approval.state = "uncertain";
+    await persistJob(rt);
+    await respondApprovalError(rt, {
+      code: "timeout",
+      message: "the approval click could not be confirmed",
+      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+    });
+    return;
+  }
+  if (rt.approval !== null) rt.approval.state = "failed";
+  await persistJob(rt);
+  await respondApprovalError(rt, {
+    code: mapErrorCode(typeof error.code === "string" ? error.code : "internal_error"),
+    message: typeof error.message === "string" ? error.message : "approval failed",
+    detail: {
+      job_id: rt.id,
+      state: mapProtocolState(rt.machine.state),
+      retryable: error.retryable === true,
+    },
+  });
+}
+
+/**
+ * A positive thinking/streaming event after GA_APPROVE means Gemini started
+ * the plan/task on its own or after a late click: record the approval without
+ * clicking again.
+ */
+async function noteObservedApprovalStart(rt) {
+  const ar = rt.approvalRequest;
+  if (ar === null || ar.responded || rt.approval === null) return;
+  if (!["sending", "awaiting_start", "clicked", "already_running"].includes(rt.approval.state)) return;
+  const pending = pendingApproval(rt);
+  if (pending === null) return;
+  rt.approval.state = "approved";
+  rt.approval.clickedAt = rt.approval.clickedAt ?? now();
+  await runJobEvent(rt, { type: "approve", observed: true });
+  rt.contentApproval = null;
+  const info = deadlineFor(rt.machine, now());
+  if (info !== null) rt.deadlineAt = info.at;
+  await persistJob(rt);
+}
+
+/** On wake, detach a lingering content session that still reports this job. */
+async function detachStaleContentSession(rt) {
+  if (!Number.isInteger(rt.tabId)) return;
+  const tab = await readTab(rt.tabId);
+  if (tab === null || !isGeminiUrl(tab.url)) return;
+  const response = await tabSend(
+    rt.tabId,
+    { type: "GA_PING" },
+    { name: `ping:${rt.id}:reconcile`, timeoutMs: TAB_PING_TIMEOUT_MS },
+  );
+  const health = isObject(response?.health) ? response.health : null;
+  if (response?.ok === true && health !== null && health.activeJobId === rt.id) {
+    await tabSend(
+      rt.tabId,
+      { type: "GA_DETACH", jobId: rt.id },
+      { name: `detach:${rt.id}:reconcile`, timeoutMs: 5000 },
+    );
   }
 }
 
@@ -3397,8 +4965,24 @@ function handleTabRemoved(tabId, removeInfo) {
   void ensureReady()
     .then(async () => {
       if (wasUiTab) await store.deleteSessionState(SESSION_TAB_KEY).catch(() => {});
+      if (mediaCapture !== null && mediaCapture.snapshot()?.tabId === tabId) {
+        await releaseMediaForTab(tabId);
+      }
       for (const rt of affected) {
         rt.tabId = null;
+        // A server-side Task / Deep Research job continues without the tab:
+        // keep it resumable instead of failing it, and close any approval call.
+        if (rt.approvalRequest !== null) {
+          await respondApprovalError(rt, {
+            code: "tab_missing",
+            message: "the Gemini tab was closed",
+            detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+          });
+        }
+        if (rt.machine.state === "needs_user" || rt.machine.state === "parked") {
+          await persistJob(rt);
+          continue;
+        }
         await queueJobEvent(rt, {
           type: "fail",
           code: "tab_missing",
@@ -3478,6 +5062,33 @@ async function handleTabActivated(info) {
 function handleRuntimeMessage(message, sender, sendResponse) {
   if (isObject(message) && message.type === "GA_EVENT") {
     handleContentEvent(message, sender).then(
+      (result) => {
+        try {
+          sendResponse(result);
+        } catch {
+          // channel already closed
+        }
+      },
+      (error) => {
+        recordError(error);
+        try {
+          sendResponse({ ok: false, error: errorText(error) });
+        } catch {
+          // channel already closed
+        }
+      },
+    );
+    return true;
+  }
+
+  if (isObject(message) && message.target === "offscreen") {
+    // Offscreen replies arrive through sendResponse; never treat them as a UI
+    // command (the worker itself must not answer its own offscreen request).
+    return false;
+  }
+
+  if (isObject(message) && MEDIA_MESSAGE_TYPES.has(message.type)) {
+    handleMediaMessage(message, sender).then(
       (result) => {
         try {
           sendResponse(result);
@@ -3629,6 +5240,7 @@ function buildDiagnostics() {
     // Last GA_PING health, never assumed: the Task toggle only exists in a
     // normal new chat and capabilities change when Gemini rolls its UI.
     taskAvailable: uiState.taskAvailable === true,
+    mediaCaptureActive: mediaCapture !== null && mediaCapture.outcome().pending,
     activeJobs: [...jobs.values()].filter((rt) => !isTerminal(rt.machine.state)).length,
     queuedJobs: queue.length,
     paused: settings.paused,
@@ -3714,10 +5326,6 @@ async function handleStartup() {
   broadcast();
   if (!settings.paused) dispatchNext();
 }
-
-// Media capture is a later slice; the downloads hook above stays a pass-through
-// until a capture session exists. This variable is the only state it consults.
-const mediaCaptureState = null;
 
 // ---------------------------------------------------------------------------
 // Boot

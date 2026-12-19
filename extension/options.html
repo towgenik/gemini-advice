@@ -57,7 +57,7 @@
           <div class="field">
             <label for="default-wait">Default wait timeout (ms)</label>
             <input id="default-wait" name="defaultWaitMs" type="number" min="15000" max="1800000" step="1000" inputmode="numeric" autocomplete="off" aria-describedby="default-wait-hint">
-            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before a bounded timeout or partial response is returned (agents never wait forever). Allowed 15000–1800000 ms; default 180000.</p>
+            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before it returns the current state with a job handle (<code>state: generating</code> plus a <code>job_id</code>) instead of killing the job. Collect it later with <code>gemini_result</code>. This is also the Chat job ceiling; a shorter <code>wait_s</code> on the call wins. Allowed 15000–1800000 ms; default 180000.</p>
           </div>
 
           <div class="field">
@@ -78,7 +78,7 @@
             </label>
             <label class="choice">
               <input type="radio" name="surface" value="auto">
-              <span><strong>Auto</strong> - currently resolves to Chat; use Tasks or an explicit tool label when needed.</span>
+              <span><strong>Auto</strong> - resolves to your configured default surface (Chat unless the default is Tasks); pass an explicit surface or tool label when it matters.</span>
             </label>
           </fieldset>
         </section>
@@ -86,10 +86,10 @@
         <section class="card" aria-labelledby="privacy-title">
           <h2 id="privacy-title">Privacy &amp; media</h2>
           <label class="choice choice--stacked">
-            <input type="checkbox" id="capture-media" name="captureMedia" disabled>
-            <span><strong>Capture generated media (reserved)</strong> - not implemented in this build; generated media is not downloaded or written to disk.</span>
+            <input type="checkbox" id="capture-media" name="captureMedia">
+            <span><strong>Capture generated media</strong> - save generated images, video and audio under <code>Downloads/gemini-advice/&lt;job&gt;/</code> when Gemini offers them for download. Off by default, bounded, and it never overwrites an existing file. Chromium only: Firefox has no offscreen API, so capture stays unavailable there. Video and audio files can be large.</span>
           </label>
-          <p class="hint">The extension reads the Gemini page you are driving, not your cookies or credentials. It never displays or stores the bridge token, and logs keep IDs, stages, durations and error codes rather than prompts or answers.</p>
+          <p class="hint">Captured files stay in your Downloads folder until you delete them. The extension reads the Gemini page you are driving, not your cookies or credentials. It never displays or stores the bridge token, and logs keep IDs, stages, durations and error codes rather than prompts or answers.</p>
         </section>
 
         <div class="form-actions">
@@ -122,7 +122,7 @@
 }</pre>
           <button type="button" class="button button--secondary copy-button" data-copy-target="mcp-config" aria-label="Copy OpenCode MCP configuration">Copy</button>
         </div>
-        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_status</code> and <code>gemini_result</code>.</p>
+        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_task</code>, <code>gemini_approve</code>, <code>gemini_status</code> and <code>gemini_result</code>.</p>
       </section>
 
       <section class="card" aria-labelledby="diagnostics-title">

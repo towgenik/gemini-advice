@@ -12,11 +12,12 @@
  *   notifications/cancelled
  *
  * Tools (names used by Code Mode as `tools.gemini.<name>`):
- *   ask    -> gemini.ask    new conversation, Chat by default
- *   reply  -> gemini.reply  continue a conversation
- *   task   -> gemini.task   Tasks surface (VM/agent, slower)
- *   status -> gemini.status health / cancel
- *   result -> gemini.result bounded wait / paging for a job
+ *   ask     -> gemini.ask    new conversation, Chat by default
+ *   reply   -> gemini.reply  continue a conversation
+ *   task    -> gemini.task   Tasks surface (VM/agent, slower)
+ *   approve -> gemini.approve approve / reject a pending plan or task approval
+ *   status  -> gemini.status health / cancel
+ *   result  -> gemini.result bounded wait / paging for a job
  *
  * UDS line protocol (one JSON object per line)
  * -------------------------------------------
@@ -42,6 +43,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  APPROVAL_ACTIONS,
   DEFAULT_PREVIEW_BYTES,
   HARD_RESULT_BYTES,
   MAX_ATTACHMENT_FILES,
@@ -50,10 +52,14 @@ import {
   MAX_WS_FRAME,
   METHODS,
   PROTOCOL_VERSION,
+  RESULT_SCHEMA,
+  SOFT_RELEASE_REASON,
   TIMEOUTS,
+  WAIT_DEFAULTS,
   byteLengthUtf8,
   isKnownErrorCode,
   isObject,
+  normalizeApproveParams,
   normalizeAskParams,
   normalizeReplyParams,
   normalizeTaskParams,
@@ -81,22 +87,35 @@ export const SERVER_VERSION = "0.2.0";
 export const MCP_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
 /** Default bridge deadline when a caller omits `wait_s` (2 minutes). */
-export const DEFAULT_WAIT_MS = 120000;
+export const DEFAULT_WAIT_MS = WAIT_DEFAULTS.ask;
 
 /** Shorter default for `detach:true`, which should return a job handle fast. */
-export const DETACH_WAIT_MS = 30000;
+export const DETACH_WAIT_MS = WAIT_DEFAULTS.detach;
 
 /** Short bound for control-plane `status` calls. */
-export const STATUS_WAIT_MS = 15000;
+export const STATUS_WAIT_MS = WAIT_DEFAULTS.status;
+
+/** Default soft wait for `result` when the caller omits `wait_s`. */
+export const RESULT_WAIT_MS = WAIT_DEFAULTS.result;
+
+/** Hard cap for a `result` soft wait; paging is the way past it. */
+export const RESULT_WAIT_MAX_MS = WAIT_DEFAULTS.resultMax;
 
 /**
- * Extra time given to the extension past `wait_s` so its own soft-wait result
- * (state `generating`) can arrive before the bridge deadline fires.
+ * Extra time past `wait_s` before the MCP soft release fires, so an extension
+ * terminal at the boundary wins. On soft expiry the call returns state
+ * `generating` with a job_id and the job keeps running.
  */
-export const DEFAULT_WAIT_GRACE_MS = 2000;
+export const DEFAULT_WAIT_GRACE_MS = WAIT_DEFAULTS.grace;
 
 /** A zero or tiny `wait_s` still gets this much time to complete a round trip. */
-export const MIN_WAIT_MS = 1000;
+export const MIN_WAIT_MS = WAIT_DEFAULTS.minimum;
+
+/** Transport hard deadline for job-scoped calls: the job ceiling, not wait_s. */
+export const JOB_TRANSPORT_DEADLINE_MS = TIMEOUTS.hardCeiling;
+
+/** Extra transport time for a result call past its soft release. */
+export const RESULT_TRANSPORT_GRACE_MS = 10000;
 
 /** Bound for establishing one UDS connection. */
 export const CONNECT_TIMEOUT_MS = 3000;
@@ -133,7 +152,7 @@ export class BridgeError extends Error {
    * @param {string} code one of protocol.mjs ERROR_CODES (unknown values
    *   collapse to `internal_error` when serialized)
    * @param {string} [message]
-   * @param {{detail?: unknown, cancelledBy?: "client" | "host" | null}} [options]
+   * @param {{detail?: unknown, cancelledBy?: "client" | "host" | "soft" | null}} [options]
    */
   constructor(code, message, { detail, cancelledBy = null } = {}) {
     const resolved = typeof code === "string" && code.length > 0 ? code : "internal_error";
@@ -294,6 +313,19 @@ function projectDetail(detail) {
   return count > 0 ? out : undefined;
 }
 
+const JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * Pull only a validated job id out of a progress detail. `detail` itself is
+ * never forwarded to the MCP client: answer-like content must not ride a
+ * progress notification, but the job id is the handle a soft wait needs.
+ */
+function progressJobId(detail) {
+  if (!isObject(detail)) return undefined;
+  const value = detail.job_id;
+  return typeof value === "string" && JOB_ID_RE.test(value) ? value : undefined;
+}
+
 /**
  * Accept the historical `data_base64` spelling as an alias for the canonical
  * `dataBase64` field. The schema advertises only `dataBase64`; the alias keeps
@@ -322,7 +354,23 @@ const WAIT_S_PROPERTY = Object.freeze({
   minimum: 0,
   maximum: TIMEOUTS.hardCeiling / 1000,
   description:
-    "Soft wait bound in seconds (not milliseconds), 0-3600; the bridge converts it to a millisecond deadline. Default 120 s. On expiry the call returns state \"generating\" with a job_id - do not resend and do not poll.",
+    "Soft wait bound in seconds (not milliseconds), 0-3600; the bridge converts it to a millisecond deadline. Default 120 s. On expiry the call returns state \"generating\" with a job_id and the job keeps running - collect it once with result; do not resend and do not poll.",
+});
+
+const RESULT_WAIT_S_PROPERTY = Object.freeze({
+  type: "number",
+  minimum: 0,
+  maximum: RESULT_WAIT_MAX_MS / 1000,
+  description:
+    "Soft wait bound in seconds, 0-300 (default 30). On expiry you get the current state with wait_timeout and the job_id; page or collect later with offset/next_offset - do not poll.",
+});
+
+const APPROVE_WAIT_S_PROPERTY = Object.freeze({
+  type: "number",
+  minimum: 0,
+  maximum: TIMEOUTS.hardCeiling / 1000,
+  description:
+    "Soft wait bound in seconds for the next outcome after the approval (default 120). On expiry you get the current state with wait_timeout and the job_id; use result - do not resend approve.",
 });
 
 const MAX_CHARS_PROPERTY = Object.freeze({
@@ -520,6 +568,36 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: "approve",
+    method: METHODS.APPROVE,
+    definition: {
+      name: "approve",
+      title: "Approve a Gemini job",
+      description:
+        "Approve or reject the pending Deep Research plan or Task approval of an existing job. Approve clicks the page's Start research / Approve control at most once, never resends the prompt, resumes observation and bounded-waits for the next outcome. If the wait expires you get the current state with wait_timeout and the job_id: collect it with result. Reject clicks Cancel when available and cancels the job.",
+      inputSchema: objectSchema(
+        {
+          job_id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            pattern: "^[\\x21-\\x7e]+$",
+            description: "Job id from the requires_action result or a previous wait.",
+          },
+          action: {
+            type: "string",
+            enum: [...APPROVAL_ACTIONS],
+            default: "approve",
+            description: "Approve the pending control, or reject/cancel it.",
+          },
+          wait_s: APPROVE_WAIT_S_PROPERTY,
+          max_chars: MAX_CHARS_PROPERTY,
+        },
+        ["job_id"],
+      ),
+    },
+  },
+  {
     name: "status",
     method: METHODS.STATUS,
     definition: {
@@ -547,7 +625,7 @@ const TOOL_SPECS = [
       name: "result",
       title: "Collect a Gemini job",
       description:
-        "Bounded wait or paging for a detached or timed-out job by job_id. offset pages through a long answer. Use at most once after a soft wait; do not poll.",
+        "Bounded wait or paging for a detached, soft-waited or otherwise unfinished job by job_id. offset pages through a long answer. Use at most once after a soft wait; do not poll.",
       inputSchema: objectSchema(
         {
           job_id: {
@@ -556,7 +634,7 @@ const TOOL_SPECS = [
             maxLength: 128,
             description: "Job id from a previous result or progress state.",
           },
-          wait_s: WAIT_S_PROPERTY,
+          wait_s: RESULT_WAIT_S_PROPERTY,
           offset: {
             type: "integer",
             minimum: 0,
@@ -574,11 +652,11 @@ const TOOL_SPECS = [
 /** Tool definitions exactly as returned by `tools/list`. */
 export const TOOL_DEFINITIONS = Object.freeze(TOOL_SPECS.map((spec) => spec.definition));
 
-function waitMsFor(waitSeconds, detach, fallback = DEFAULT_WAIT_MS) {
+function waitMsFor(waitSeconds, detach, { fallback = DEFAULT_WAIT_MS, max = TIMEOUTS.hardCeiling } = {}) {
   if (typeof waitSeconds === "number" && Number.isFinite(waitSeconds)) {
-    return clampDeadline(waitSeconds * 1000);
+    return Math.min(max, clampDeadline(waitSeconds * 1000));
   }
-  return clampDeadline(detach === true ? DETACH_WAIT_MS : fallback);
+  return Math.min(max, clampDeadline(detach === true ? DETACH_WAIT_MS : fallback));
 }
 
 for (const spec of TOOL_SPECS) {
@@ -593,23 +671,65 @@ for (const spec of TOOL_SPECS) {
 
   spec.prepare = (args) => {
     switch (spec.name) {
-      case "ask":
-        return { method: METHODS.ASK, params: normalizeAskParams(args), waitMs: waitMsFor(args.wait_s, args.detach) };
+      case "ask": {
+        const params = normalizeAskParams(args);
+        return {
+          method: METHODS.ASK,
+          params,
+          waitMs: waitMsFor(args.wait_s, args.detach),
+          softWait: true,
+          transportMs: JOB_TRANSPORT_DEADLINE_MS,
+          surface: params.surface === "task" ? "task" : undefined,
+        };
+      }
       case "reply":
-        return { method: METHODS.REPLY, params: normalizeReplyParams(args), waitMs: waitMsFor(args.wait_s, args.detach) };
+        return {
+          method: METHODS.REPLY,
+          params: normalizeReplyParams(args),
+          waitMs: waitMsFor(args.wait_s, args.detach),
+          softWait: true,
+          transportMs: JOB_TRANSPORT_DEADLINE_MS,
+        };
       case "task":
-        return { method: METHODS.TASK, params: normalizeTaskParams(args), waitMs: waitMsFor(args.wait_s, args.detach) };
+        return {
+          method: METHODS.TASK,
+          params: normalizeTaskParams(args),
+          waitMs: waitMsFor(args.wait_s, args.detach),
+          softWait: true,
+          transportMs: JOB_TRANSPORT_DEADLINE_MS,
+          surface: "task",
+        };
+      case "approve": {
+        const params = normalizeApproveParams(args);
+        const waitMs = waitMsFor(args.wait_s, false);
+        return {
+          method: METHODS.APPROVE,
+          params,
+          waitMs,
+          softWait: false,
+          transportMs: clampDeadline(waitMs + DEFAULT_WAIT_GRACE_MS),
+        };
+      }
       case "status": {
         const params = { action: args.action };
         if (args.job_id !== undefined) params.job_id = args.job_id;
-        return { method: METHODS.STATUS, params, waitMs: STATUS_WAIT_MS };
+        return { method: METHODS.STATUS, params, waitMs: STATUS_WAIT_MS, softWait: false, transportMs: STATUS_WAIT_MS };
       }
       case "result": {
-        const params = { job_id: args.job_id };
-        if (args.wait_s !== undefined) params.wait_s = args.wait_s;
+        const waitMs = waitMsFor(args.wait_s, false, { fallback: RESULT_WAIT_MS, max: RESULT_WAIT_MAX_MS });
+        const params = { job_id: args.job_id, wait_s: waitMs / 1000 };
         if (args.offset !== undefined) params.offset = args.offset;
         if (args.max_chars !== undefined) params.max_chars = args.max_chars;
-        return { method: METHODS.RESULT, params, waitMs: waitMsFor(args.wait_s, false) };
+        return {
+          method: METHODS.RESULT,
+          params,
+          waitMs,
+          softWait: true,
+          transportMs: Math.min(
+            TIMEOUTS.hardCeiling,
+            waitMs + DEFAULT_WAIT_GRACE_MS + RESULT_TRANSPORT_GRACE_MS,
+          ),
+        };
       }
       default:
         throw new Error(`unhandled tool: ${spec.name}`);
@@ -829,10 +949,12 @@ export function createUdsClient({
         if (typeof entry.onProgress === "function") {
           // Progress is a state signal only: never forward `detail` (or any
           // other host field) to the MCP client, so answer-like content cannot
-          // ride along with a progress notification.
+          // ride along with a progress notification. Only a validated job id
+          // is kept internally as the soft-wait handle.
           entry.onProgress({
             state: typeof frame.state === "string" ? frame.state : undefined,
             seq: typeof frame.seq === "number" && Number.isFinite(frame.seq) ? frame.seq : undefined,
+            jobId: progressJobId(frame.detail),
           });
         }
         break;
@@ -849,6 +971,13 @@ export function createUdsClient({
       case "cancelled":
         entry.reject(
           new BridgeError("cancelled", typeof frame.reason === "string" ? frame.reason : "cancelled by the bridge", {
+            cancelledBy: "host",
+          }),
+        );
+        break;
+      case "cancel":
+        entry.reject(
+          new BridgeError("cancelled", typeof frame.reason === "string" ? frame.reason : "cancelled by the extension", {
             cancelledBy: "host",
           }),
         );
@@ -973,13 +1102,18 @@ export function createUdsClient({
    *   method: string,
    *   params?: object,
    *   deadlineMs?: number,
-   *   onProgress?: (progress: {state?: string, seq?: number}) => void,
+   *   softDeadlineMs?: number | null,
+   *   onProgress?: (progress: {state?: string, seq?: number, jobId?: string}) => void,
    *   signal?: AbortSignal
    * }} options
    * @returns {Promise<object>} the `result` payload
    */
-  function request({ method, params = {}, deadlineMs = DEFAULT_WAIT_MS, onProgress, signal } = {}) {
+  function request({ method, params = {}, deadlineMs = DEFAULT_WAIT_MS, softDeadlineMs = null, onProgress, signal } = {}) {
     const bounded = clampDeadline(deadlineMs);
+    const softMs =
+      typeof softDeadlineMs === "number" && Number.isFinite(softDeadlineMs) && softDeadlineMs > 0
+        ? Math.min(Math.floor(softDeadlineMs), bounded - 1)
+        : null;
     const id = nextRequestId();
     const frame = { v: PROTOCOL_VERSION, type: "request", id, method, params, deadlineMs: bounded };
     const check = validateBridgeFrame(frame);
@@ -989,12 +1123,17 @@ export function createUdsClient({
       let settled = false;
       let sent = false;
       let timer = null;
+      let softTimer = null;
       const entry = { onProgress };
 
       const cleanup = () => {
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
+        }
+        if (softTimer !== null) {
+          clearTimeout(softTimer);
+          softTimer = null;
         }
         signal?.removeEventListener?.("abort", onAbort);
         if (pending.get(id) === entry) pending.delete(id);
@@ -1037,6 +1176,28 @@ export function createUdsClient({
             return;
           }
           sent = true;
+          if (softMs !== null && softMs > 0) {
+            // The soft timer starts after the request is on the wire, so
+            // connect/auth time is not charged to the caller's wait_s.
+            softTimer = setTimeout(() => {
+              softTimer = null;
+              if (settled) return;
+              if (sent) {
+                sendLine(currentSocket, {
+                  v: PROTOCOL_VERSION,
+                  type: "cancel",
+                  id,
+                  reason: SOFT_RELEASE_REASON,
+                });
+              }
+              settle(
+                reject,
+                new BridgeError("cancelled", `soft wait of ${softMs} ms expired; the job keeps running`, {
+                  cancelledBy: "soft",
+                }),
+              );
+            }, softMs);
+          }
         },
         (error) => settle(reject, error instanceof BridgeError ? error : new BridgeError("bridge_down", String(error?.message ?? error))),
       );
@@ -1081,6 +1242,24 @@ export function createUdsClient({
 const META_BUDGET_BYTES = 1800;
 const ERROR_STATES = new Set(["failed", "cancelled", "timed_out", "ambiguous"]);
 
+/**
+ * Bounded, sanitized approval metadata for the compact result meta. Page text
+ * crosses only as short labels and a capped plan preview.
+ */
+export function formatApprovalMeta(approval) {
+  if (!isObject(approval)) return undefined;
+  const out = {};
+  const kind = shortText(approval.kind, 32);
+  const action = shortText(approval.action, 32);
+  const plan = shortText(approval.plan, 200);
+  if (kind) out.kind = kind;
+  if (action) out.action = action;
+  if (typeof approval.start_enabled === "boolean") out.start_enabled = approval.start_enabled;
+  if (typeof approval.auto_start === "boolean") out.auto_start = approval.auto_start;
+  if (plan) out.plan = plan;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function buildCompactMeta(result, { previewTruncated = false } = {}) {
   const meta = {};
   const trySet = (key, value) => {
@@ -1119,6 +1298,8 @@ function buildCompactMeta(result, { previewTruncated = false } = {}) {
       .filter((flag) => flag.length > 0);
     if (flags.length > 0) trySet("flags", flags);
   }
+  const approval = formatApprovalMeta(result.approval);
+  if (approval !== undefined) trySet("approval", approval);
   if (isObject(result.task)) {
     const task = {};
     for (const key of ["phase", "state", "status", "kind", "requires_approval"]) {
@@ -1189,6 +1370,29 @@ function formatToolResult(result, { maxChars } = {}) {
   const out = { content };
   if (typeof envelope.state === "string" && ERROR_STATES.has(envelope.state)) out.isError = true;
   return out;
+}
+
+/**
+ * Build the normal (non-error) result of a soft-wait expiry: state
+ * `generating` with the job handle and a flag saying the wait, not the job,
+ * ended. `answer` stays empty - the job's answer is collected with result.
+ */
+export function buildSoftWaitResult({ jobId, method, surface, startedAt, maxChars } = {}) {
+  const flags = method === METHODS.RESULT ? ["soft_wait", "wait_timeout"] : ["soft_wait"];
+  const elapsed = Number.isFinite(startedAt) ? Date.now() - startedAt : 0;
+  return formatToolResult(
+    {
+      schema: RESULT_SCHEMA,
+      job_id: jobId,
+      state: "generating",
+      ...(surface === "task" ? { surface: "task" } : {}),
+      answer: "",
+      ok: true,
+      flags,
+      timing: { elapsed_ms: Math.max(0, elapsed) },
+    },
+    { maxChars },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,28 +1568,58 @@ export function createMcpServer({
     inflight.set(key, entry);
     const progressToken = isObject(params._meta) ? params._meta.progressToken : undefined;
     const progressTokenValid = typeof progressToken === "string" || typeof progressToken === "number";
+    const startedAt = Date.now();
+    let prepared = null;
+    let jobId = null;
 
     try {
-      const prepared = spec.prepare(args);
+      prepared = spec.prepare(args);
+      // A result call already knows the job it is waiting on; an ask learns it
+      // from a progress detail once the extension has created the job.
+      if (typeof prepared.params?.job_id === "string") jobId = prepared.params.job_id;
       const uds = await getClient();
-      const deadlineMs = clampDeadline(prepared.waitMs + Math.max(0, waitGraceMs));
+      const softDeadlineMs =
+        prepared.softWait === true
+          ? Math.max(1, Math.min(prepared.waitMs + Math.max(0, waitGraceMs), prepared.transportMs - 1000))
+          : null;
       const result = await uds.request({
         method: prepared.method,
         params: pruneParams(prepared.params),
-        deadlineMs,
+        deadlineMs: prepared.transportMs,
+        softDeadlineMs,
         signal: controller.signal,
-        onProgress:
-          progressTokenValid
-            ? (progress) => {
-                sendProgress(progressToken, progress.state);
-              }
-            : undefined,
+        onProgress: (progress) => {
+          if (typeof progress.jobId === "string") jobId = progress.jobId;
+          if (progressTokenValid) sendProgress(progressToken, progress.state);
+        },
       });
       if (entry.cancelled) return;
       respond(id, formatToolResult(result, { maxChars: args.max_chars }));
     } catch (error) {
       if (entry.cancelled) return;
       if (error instanceof BridgeError && error.cancelledBy === "client") return;
+      if (error instanceof BridgeError && error.cancelledBy === "soft") {
+        if (jobId === null) {
+          respondBridgeError(
+            id,
+            new BridgeError("timeout", "soft wait expired before a job handle was received", {
+              detail: { reason: "job_id_unavailable" },
+            }),
+          );
+          return;
+        }
+        respond(
+          id,
+          buildSoftWaitResult({
+            jobId,
+            method: prepared?.method,
+            surface: prepared?.surface,
+            startedAt,
+            maxChars: args.max_chars,
+          }),
+        );
+        return;
+      }
       if (error instanceof BridgeError) {
         respondBridgeError(id, error);
         return;

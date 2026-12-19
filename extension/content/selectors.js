@@ -140,6 +140,15 @@
     }
   }
 
+  function attrOf(el, name) {
+    if (!el || typeof el.getAttribute !== 'function') return null;
+    try {
+      return el.getAttribute(name);
+    } catch (_) {
+      return null;
+    }
+  }
+
   // Inline style lookup for DOM implementations without getComputedStyle
   // (unit-test fakes). Returns the last declaration of `property`, or null.
   function inlineStyleValue(el, property) {
@@ -504,6 +513,33 @@
     'button[aria-label*="Download" i]'
   ]);
 
+  // Overflow control next to a generated image/video/audio: the real download
+  // is often one menu item deeper. The item label is verified before clicking.
+  const MEDIA_MENU_BUTTON_SELECTORS = freezeList([
+    'button[aria-haspopup="menu"]',
+    'button[aria-label*="More" i]',
+    '[data-test-id*="more-options"]',
+    '[data-test-id*="overflow"]',
+    'mat-icon[fonticon="more_vert"]'
+  ]);
+
+  const MEDIA_CONTAINER_SELECTORS = freezeList([
+    'single-image',
+    'generated-image',
+    '.generated-image',
+    'figure',
+    '.media-container',
+    '.image-container',
+    'video-container',
+    '.video-container',
+    'audio-container',
+    '.audio-container'
+  ]);
+
+  // The downloadable label is checked strictly: "Download app" or
+  // "Download Gemini" must never be clicked from a media overflow menu.
+  const MEDIA_DOWNLOAD_MENU_LABEL_RE = /^download(?:\s+full\s+size\s+image)?$/i;
+
   const MODE_MENU_BUTTON_SELECTORS = freezeList([
     '[data-test-id="mode-menu-button"]',
     'button[aria-label*="mode" i]',
@@ -528,11 +564,22 @@
 
   const TOOL_MENU_BUTTON_SELECTORS = freezeList([
     '[data-test-id="tool-menu-button"]',
+    'button[aria-label*="Upload & tools" i]',
     'button[aria-label*="tool" i]',
     'button[aria-label="Tools"]',
     'button[aria-label*="More" i]',
     '.tool-menu-button',
-    '[role="button"][aria-haspopup="menu"][aria-label*="tool" i]'
+    '[role="button"][aria-haspopup="menu"][aria-label*="tool" i]',
+    'button[aria-haspopup="menu"][aria-label*="add" i]'
+  ]);
+
+  // Icon-only composer buttons: the icon is matched and then resolved to its
+  // closest button, so a label-less "+" still opens the tool menu.
+  const TOOL_MENU_ICON_SELECTORS = freezeList([
+    'mat-icon[fonticon="add"]',
+    'mat-icon[data-mat-icon-name="add"]',
+    'mat-icon[fonticon="add_circle"]',
+    'mat-icon[fonticon="add_circle_outline"]'
   ]);
 
   const MENU_ITEM_SELECTORS = freezeList([
@@ -542,7 +589,11 @@
     '[role="option"]',
     'mat-option',
     '.mat-mdc-menu-item',
-    'gem-menu-item'
+    'gem-menu-item',
+    'button[role="menuitem"]',
+    '[data-test-id*="menu-item"]',
+    'li[jslog]',
+    '[jslog]'
   ]);
 
   // Tool menus ("Upload & tools"): the live menu exposes Search Google,
@@ -551,8 +602,12 @@
   // code from the research; upsell entries are never clicked.
   const TOOL_MENU_CONTAINER_SELECTORS = freezeList([
     '[role="menu"]',
+    '[role="listbox"]',
+    'gem-menu',
+    'gem-menu-panel',
     '.mat-mdc-menu-panel',
     '.cdk-overlay-pane',
+    '.menu-panel',
     '[data-test-id*="tool-menu"]',
     '[data-test-id*="upload-menu"]'
   ]);
@@ -560,19 +615,77 @@
   const TOOL_CHIP_SELECTORS = freezeList([
     '[aria-label^="Deselect" i]',
     'button[aria-label^="Deselect" i]',
-    'gem-chip[aria-label^="Deselect" i]'
+    'gem-chip[aria-label^="Deselect" i]',
+    '[aria-label*="Deselect" i]',
+    '[data-test-id*="tool-chip"]',
+    'gem-chip[data-test-id*="tool"]'
+  ]);
+
+  // Positive "already enabled" evidence inside an open tool menu. Generic
+  // `.active` is deliberately absent: hover also uses it.
+  const TOOL_ITEM_ACTIVE_SELECTORS = freezeList([
+    '[aria-checked="true"]',
+    '[aria-selected="true"]',
+    '[aria-pressed="true"]',
+    '.mdc-menu-item--selected',
+    'mat-icon[fonticon="check"]',
+    'mat-icon[data-mat-icon-name="check"]'
   ]);
 
   const TOOL_UPSELL_RE = /\b(upgrade|upsell|subscribe|subscription|premium|pro plan|ultra|get more|learn more|try pro|try ultra|buy|purchase)\b/i;
 
+  // Identity is layered, never one exact English string: canonical label,
+  // aliases (menu text), chip aliases (the removable chip's "Deselect X" text),
+  // data-test-id fragments and the researched jslog code.
   const TOOL_SPECS = Object.freeze([
-    Object.freeze({ id: 'search', label: 'Search Google', aliases: freezeList(['search google', 'google search']), jslog: null, parent: null, requiresNewChat: false }),
-    Object.freeze({ id: 'deep_research', label: 'Deep research', aliases: freezeList(['deep research', 'deep-research']), jslog: '251250', parent: null, requiresNewChat: true }),
-    Object.freeze({ id: 'canvas', label: 'Canvas', aliases: freezeList(['canvas']), jslog: '251249', parent: 'More tools' }),
-    Object.freeze({ id: 'create_image', label: 'Create image', aliases: freezeList(['create image', 'create image, video or music', 'image']), jslog: '271906', parent: null, requiresNewChat: false }),
-    Object.freeze({ id: 'create_video', label: 'Create video', aliases: freezeList(['create video']), jslog: null, parent: null, requiresNewChat: false }),
-    Object.freeze({ id: 'create_music', label: 'Create music', aliases: freezeList(['create music']), jslog: null, parent: null, requiresNewChat: false }),
-    Object.freeze({ id: 'guided_learning', label: 'Guided learning', aliases: freezeList(['guided learning']), jslog: '272446', parent: null, requiresNewChat: false })
+    Object.freeze({
+      id: 'search', label: 'Search Google',
+      aliases: freezeList(['search google', 'google search', 'search']),
+      chipAliases: freezeList(['search', 'search google']),
+      testIds: freezeList(['search']), jslog: null, parent: null, requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'deep_research', label: 'Deep research',
+      aliases: freezeList(['deep research', 'deep-research']),
+      chipAliases: freezeList(['deep research']),
+      testIds: freezeList(['deep-research', 'deep_research']), jslog: '251250', parent: null, requiresNewChat: true
+    }),
+    Object.freeze({
+      id: 'canvas', label: 'Canvas',
+      aliases: freezeList(['canvas']),
+      chipAliases: freezeList(['canvas']),
+      testIds: freezeList(['canvas']), jslog: '251249', parent: 'More tools', requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'create_image', label: 'Create image',
+      aliases: freezeList(['create image', 'create images', 'image', 'images', 'create image, video or music']),
+      chipAliases: freezeList(['image', 'images', 'create image']),
+      testIds: freezeList(['create-image', 'image']), jslog: '271906', parent: null, requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'create_video', label: 'Create video',
+      aliases: freezeList(['create video', 'video', 'videos']),
+      chipAliases: freezeList(['video', 'videos']),
+      testIds: freezeList(['create-video']), jslog: null, parent: null, requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'create_music', label: 'Create music',
+      aliases: freezeList(['create music', 'music']),
+      chipAliases: freezeList(['music']),
+      testIds: freezeList(['create-music']), jslog: null, parent: null, requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'guided_learning', label: 'Guided learning',
+      aliases: freezeList(['guided learning']),
+      chipAliases: freezeList(['guided learning']),
+      testIds: freezeList(['guided-learning']), jslog: '272446', parent: null, requiresNewChat: false
+    }),
+    Object.freeze({
+      id: 'more_tools', label: 'More tools',
+      aliases: freezeList(['more tools', 'more', 'other tools']),
+      chipAliases: freezeList([]),
+      testIds: freezeList(['more-tools']), jslog: null, parent: null, requiresNewChat: false
+    })
   ]);
 
   // The Deep Research plan card is ordinary chat UI (not Task-only): the live
@@ -602,6 +715,17 @@
   const DEEP_RESEARCH_TRY_AGAIN_SELECTORS = freezeList([
     'button[aria-label*="Try again without" i]',
     'button[aria-label*="Try again" i]'
+  ]);
+
+  // Deep Research report host: the live proof saw a Canvas-style
+  // `immersive-panel` instead of a normal model-response turn, so completion
+  // and extraction need this ladder as a fallback.
+  const DEEP_RESEARCH_REPORT_SELECTORS = freezeList([
+    'immersive-panel',
+    '.immersive-panel',
+    '[data-test-id*="deep-research-report"]',
+    '[data-test-id*="research-report"]',
+    '.deep-research-report'
   ]);
 
   const ALERT_SELECTORS = freezeList([
@@ -734,6 +858,29 @@
     '[class*="temporary-chat"]',
     '[class*="temporary_chat"]',
     'gem-chip[aria-label*="Temporary" i]'
+  ]);
+
+  // Leaving Temporary Chat: New chat first (it discards the temporary
+  // conversation instead of saving it), an explicit exit/toggle control only
+  // after that. Only buttons/switches/chips are ever clicked - an anchor would
+  // unload the content script and orphan the job.
+  const TEMPORARY_CHAT_EXIT_SELECTORS = freezeList([
+    '[data-test-id*="temporary-chat"] button[aria-label*="close" i]',
+    '[data-test-id*="temporary-chat"] button[aria-label*="exit" i]',
+    '[data-test-id*="temporary-chat"] button[aria-label*="turn off" i]',
+    'button[aria-label*="Exit temporary" i]',
+    'button[aria-label*="Turn off temporary" i]',
+    'button[aria-label*="Leave temporary" i]',
+    'button[aria-label*="Temporary chat" i][aria-pressed="true"]',
+    '[role="switch"][aria-label*="Temporary" i][aria-checked="true"]',
+    'gem-chip[aria-label*="Temporary" i] button[aria-label*="close" i]'
+  ]);
+
+  const NEW_CHAT_CONTROL_SELECTORS = freezeList([
+    '[data-test-id="new-chat-button"]',
+    'button[aria-label*="New chat" i]',
+    '[role="button"][aria-label*="New chat" i]',
+    'button[aria-label*="Start a new chat" i]'
   ]);
 
   const TASKS_SIDEBAR_LINK_SELECTORS = freezeList([
@@ -952,9 +1099,14 @@
     fileInputs: FILE_INPUT_SELECTORS,
     filePreviews: FILE_PREVIEW_SELECTORS,
     downloadImageButton: DOWNLOAD_IMAGE_BUTTON_SELECTORS,
+    mediaMenuButton: MEDIA_MENU_BUTTON_SELECTORS,
+    mediaContainer: MEDIA_CONTAINER_SELECTORS,
     modeMenuButton: MODE_MENU_BUTTON_SELECTORS,
     modeMenuItems: MODE_MENU_ITEM_SELECTORS,
     toolMenuButton: TOOL_MENU_BUTTON_SELECTORS,
+    toolMenuIcons: TOOL_MENU_ICON_SELECTORS,
+    toolMenuContainers: TOOL_MENU_CONTAINER_SELECTORS,
+    toolMenuItemActive: TOOL_ITEM_ACTIVE_SELECTORS,
     menuItems: MENU_ITEM_SELECTORS,
     alerts: ALERT_SELECTORS,
     errors: ERROR_SELECTORS,
@@ -967,6 +1119,9 @@
     surfaceSwitchHost: SURFACE_SWITCH_HOST_SELECTORS,
     surfaceOptions: SURFACE_OPTION_SELECTORS,
     temporaryChat: TEMPORARY_CHAT_INDICATORS,
+    temporaryChatExit: TEMPORARY_CHAT_EXIT_SELECTORS,
+    newChatControl: NEW_CHAT_CONTROL_SELECTORS,
+    deepResearchReport: DEEP_RESEARCH_REPORT_SELECTORS,
     tasksSidebarLinks: TASKS_SIDEBAR_LINK_SELECTORS,
     taskSurfaceRoots: TASK_SURFACE_ROOT_SELECTORS,
     taskComposer: TASK_COMPOSER_SELECTORS,
@@ -1377,11 +1532,29 @@
     return { hosts: getFilePreviewHosts(doc), inputs: getFileInputs(doc) };
   }
 
-  function findDownloadImageButton(scope) {
+  function findMediaDownloadButton(scope) {
     const root = scope && typeof scope.querySelectorAll === 'function' ? scope : resolveDoc(scope);
     if (!root) return null;
     const buttons = queryAll(root, DOWNLOAD_IMAGE_BUTTON_SELECTORS);
     return firstVisible(buttons) || (buttons.length ? buttons[0] : null);
+  }
+
+  // Kept as an alias: existing callers and the SELECTORS contract use the
+  // image-specific name even though the ladder also covers video/audio.
+  function findDownloadImageButton(scope) {
+    return findMediaDownloadButton(scope);
+  }
+
+  function findMediaMenuButton(scope) {
+    const root = scope && typeof scope.querySelectorAll === 'function' ? scope : resolveDoc(scope);
+    if (!root) return null;
+    const buttons = queryAll(root, MEDIA_MENU_BUTTON_SELECTORS);
+    for (let i = 0; i < buttons.length; i += 1) {
+      const icon = closestSafe(buttons[i], 'button, [role="button"]');
+      const candidate = icon || buttons[i];
+      if (isVisible(candidate)) return candidate;
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -1407,14 +1580,47 @@
     return items.filter(isVisible);
   }
 
+  // Bounded shadow-DOM query (depth 4): tool chips and menu overlays may live
+  // inside open shadow roots. Only these callers use it.
+  function queryAllDeep(root, selectors, maxDepth) {
+    const out = [];
+    if (!root || typeof root.querySelectorAll !== 'function') return out;
+    const depthLimit = typeof maxDepth === 'number' ? maxDepth : 4;
+    const seen = new Set();
+    const walk = function (scope, depth) {
+      if (!scope || typeof scope.querySelectorAll !== 'function') return;
+      const matches = queryAll(scope, selectors);
+      for (let i = 0; i < matches.length; i++) {
+        if (seen.has(matches[i])) continue;
+        seen.add(matches[i]);
+        out.push(matches[i]);
+      }
+      if (depth >= depthLimit) return;
+      const hosts = queryAll(scope, ['*']);
+      for (let i = 0; i < hosts.length; i++) {
+        const shadow = hosts[i].shadowRoot;
+        if (shadow) walk(shadow, depth + 1);
+      }
+    };
+    walk(root, 0);
+    return out;
+  }
+
   function toolMenuButton(doc) {
     const d = resolveDoc(doc);
     if (!d) return null;
-    return queryFirstVisible(d, TOOL_MENU_BUTTON_SELECTORS) || queryFirst(d, TOOL_MENU_BUTTON_SELECTORS);
+    const direct = queryFirstVisible(d, TOOL_MENU_BUTTON_SELECTORS) || queryFirst(d, TOOL_MENU_BUTTON_SELECTORS);
+    if (direct) return direct;
+    const icons = queryAllDeep(d, TOOL_MENU_ICON_SELECTORS);
+    for (let i = 0; i < icons.length; i++) {
+      const button = closestSafe(icons[i], 'button, [role="button"]');
+      if (button && isVisible(button)) return button;
+    }
+    return null;
   }
 
   function normalizeToolLabel(value) {
-    return normalizeText(value, 200).toLowerCase().replace(/[\s_]+/g, ' ');
+    return normalizeText(value, 200).toLowerCase().replace(/[\s_\-–]+/g, ' ').trim();
   }
 
   // Resolve a caller label ("Search Google", "Deep research", ...) to its
@@ -1426,43 +1632,83 @@
       const spec = TOOL_SPECS[i];
       if (normalizeToolLabel(spec.label) === needle) return spec;
       for (let j = 0; j < spec.aliases.length; j++) {
-        if (spec.aliases[j] === needle) return spec;
+        if (normalizeToolLabel(spec.aliases[j]) === needle) return spec;
       }
     }
     return null;
   }
 
-  // Candidate labels for one menu item: its aria-label and the first line of
-  // its visible text (menu descriptions follow the label on later lines).
+  function toolRequiresNewChat(label) {
+    const spec = resolveToolSpec(label);
+    return !!(spec && spec.requiresNewChat === true);
+  }
+
+  function hasHiddenAncestor(el) {
+    const chain = ancestorChain(el);
+    for (let i = 0; i < chain.length; i++) {
+      if (attributeHides(chain[i])) return true;
+      if (inlineStyleValue(chain[i], 'display') === 'none') return true;
+      if (inlineStyleValue(chain[i], 'visibility') === 'hidden') return true;
+    }
+    return false;
+  }
+
+  // Candidate labels for one menu item: identity attributes, each child's
+  // collapsed text, the whole text and the text before the description.
   function menuItemLabelLines(item) {
     const lines = [];
     if (!isElement(item)) return lines;
+    const push = function (value) {
+      const text = normalizeText(value, 300);
+      if (text && lines.indexOf(text) === -1) lines.push(text);
+    };
     try {
-      const aria = item.getAttribute('aria-label');
-      if (aria) lines.push(normalizeText(aria, 300));
+      push(item.getAttribute('aria-label'));
+      push(item.getAttribute('title'));
+      push(item.getAttribute('data-test-id'));
     } catch (_) {
       // Attribute reads are best effort.
     }
+    const children = item.children ? Array.prototype.slice.call(item.children, 0, 8) : [];
+    for (let i = 0; i < children.length; i++) push(readText(children[i], 300));
     const text = readText(item, 1000);
     if (text) {
-      lines.push(text);
-      const first = normalizeText(text.split(/\s{2,}|[|·•]/)[0], 300);
-      if (first && first !== text) lines.push(first);
+      let raw = '';
+      try {
+        raw = String(item.textContent || '');
+      } catch (_) {
+        raw = '';
+      }
+      const firstBreak = raw.split('\n')[0];
+      push(firstBreak);
+      push(text.split(/\s{2,}|[|·•]/)[0]);
+      push(text);
     }
     return lines;
   }
 
-  function toolMenuItems(doc) {
+  function toolMenuItems(doc, options) {
+    const opts = options && typeof options === 'object' ? options : {};
     const d = resolveDoc(doc);
     if (!d) return [];
-    const containers = queryAll(d, TOOL_MENU_CONTAINER_SELECTORS);
+    // Light DOM first; the bounded shadow walk only runs when nothing matched.
+    let containers = queryAll(d, TOOL_MENU_CONTAINER_SELECTORS);
+    if (!containers.length) containers = queryAllDeep(d, TOOL_MENU_CONTAINER_SELECTORS);
     let items = [];
     for (let i = 0; i < containers.length; i++) {
       items = items.concat(queryAll(containers[i], MENU_ITEM_SELECTORS));
     }
-    items = dedupe(items).filter(isVisible);
-    if (!items.length) items = dedupe(queryAll(d, MENU_ITEM_SELECTORS)).filter(isVisible);
-    return items;
+    items = dedupe(items);
+    const visible = items.filter(isVisible);
+    if (visible.length) return visible;
+    // An animating overlay can have no layout yet: attached items whose
+    // ancestors are not hidden still count. aria-hidden templates never do.
+    const attached = items.filter(function (el) { return !hasHiddenAncestor(el); });
+    if (attached.length) return attached;
+    if (opts.diagnostic === true || opts.strict === false) {
+      return dedupe(queryAll(d, MENU_ITEM_SELECTORS)).filter(isVisible);
+    }
+    return [];
   }
 
   // Active tool chips are removable chips whose aria-label starts with
@@ -1471,7 +1717,9 @@
   function toolChipLabels(doc) {
     const d = resolveDoc(doc);
     if (!d) return [];
-    const chips = dedupe(queryAll(d, TOOL_CHIP_SELECTORS)).filter(isVisible);
+    // Light DOM first; the bounded shadow walk only runs when nothing matched.
+    let chips = dedupe(queryAll(d, TOOL_CHIP_SELECTORS)).filter(isVisible);
+    if (!chips.length) chips = dedupe(queryAllDeep(d, TOOL_CHIP_SELECTORS)).filter(isVisible);
     const labels = [];
     for (let i = 0; i < chips.length; i++) {
       const chip = chips[i];
@@ -1488,17 +1736,26 @@
     return labels;
   }
 
+  // Chip matching is per-tool: "Deselect Videos" must never verify
+  // "Create image". The old /image|video|music/ catch-all did exactly that.
   function toolChipMatches(chipLabel, wanted) {
     const chip = normalizeToolLabel(chipLabel);
     const needle = normalizeToolLabel(wanted);
     if (!chip || !needle) return false;
-    if (chip === needle || chip.indexOf(needle) !== -1) return true;
     const spec = resolveToolSpec(wanted);
-    if (!spec) return false;
-    for (let i = 0; i < spec.aliases.length; i++) {
-      if (chip.indexOf(spec.aliases[i]) !== -1) return true;
+    const aliases = [];
+    if (spec) {
+      aliases.push(normalizeToolLabel(spec.label));
+      for (let i = 0; i < spec.chipAliases.length; i++) aliases.push(normalizeToolLabel(spec.chipAliases[i]));
+    } else {
+      aliases.push(needle);
     }
-    if (spec.id === 'create_image' && /image|video|music/.test(chip)) return true;
+    for (let i = 0; i < aliases.length; i++) {
+      const alias = aliases[i];
+      if (!alias) continue;
+      if (chip === alias) return true;
+      if ((' ' + chip + ' ').indexOf(' ' + alias + ' ') !== -1) return true;
+    }
     return false;
   }
 
@@ -1510,48 +1767,156 @@
     return false;
   }
 
-  // Exact label (or the researched jslog code) only; upsell rows are skipped
-  // even when their label contains the requested words.
-  function findToolMenuItem(doc, label) {
+  function toolItemDisabled(item) {
+    let node = item;
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      if (node.disabled === true) return true;
+      let aria = null;
+      try {
+        aria = node.getAttribute ? node.getAttribute('aria-disabled') : null;
+      } catch (_) {
+        aria = null;
+      }
+      if (aria === 'true') return true;
+      if (classListContains(node, 'disabled')) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function descendantIdentity(item) {
+    if (!isElement(item) || typeof item.querySelectorAll !== 'function') return '';
+    const parts = [];
+    const nodes = queryAll(item, ['[data-test-id]', '[id]', '[jslog]', '[data-jslog]']);
+    for (let i = 0; i < nodes.length && parts.length < 8; i++) {
+      const node = nodes[i];
+      parts.push(
+        (node.getAttribute('data-test-id') || '') + ' ' +
+        (node.getAttribute('id') || '') + ' ' +
+        (node.getAttribute('jslog') || '') + ' ' +
+        (node.getAttribute('data-jslog') || '')
+      );
+    }
+    return parts.join(' ');
+  }
+
+  // Layered resolution: exact label, prefix, all-token, then data-test-id and
+  // jslog. Disabled and upsell rows are reported, never returned as clickable.
+  function resolveToolMenuItem(doc, label, options) {
     const spec = resolveToolSpec(label);
     const wanted = normalizeToolLabel(spec ? spec.label : label);
-    if (!wanted) return null;
-    const items = toolMenuItems(doc);
-    const usable = [];
+    const result = { status: 'missing', item: null, container: null, spec: spec };
+    if (!wanted) return result;
+
+    const entries = [];
+    const items = toolMenuItems(doc, options);
     for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (isDisabledControl(item)) continue;
-      const lines = menuItemLabelLines(item);
-      if (!lines.length) continue;
-      // Judge upsell on the item's own label only: a legitimate tool whose
-      // description mentions "learn more" must still be selectable.
-      const primary = lines[0] || '';
-      if (TOOL_UPSELL_RE.test(primary)) continue;
-      usable.push({ item: item, lines: lines });
+      const lines = menuItemLabelLines(items[i]);
+      if (lines.length) entries.push({ item: items[i], lines: lines });
     }
-    for (let i = 0; i < usable.length; i++) {
-      for (let j = 0; j < usable[i].lines.length; j++) {
-        if (normalizeToolLabel(usable[i].lines[j]) === wanted) return usable[i].item;
+
+    function classify(entry) {
+      if (toolItemDisabled(entry.item)) return 'disabled';
+      const primary = entry.lines[0] || '';
+      if (TOOL_UPSELL_RE.test(primary)) return 'upsell';
+      return 'ok';
+    }
+
+    function settle(entry) {
+      const status = classify(entry);
+      result.status = status;
+      result.item = entry.item;
+      result.container = closestSafe(entry.item, TOOL_MENU_CONTAINER_SELECTORS.join(', ')) || null;
+      return result;
+    }
+
+    function matches(entry, mode) {
+      for (let j = 0; j < entry.lines.length; j++) {
+        const line = normalizeToolLabel(entry.lines[j]);
+        if (!line) continue;
+        if (mode === 'exact' && line === wanted) return true;
+        if (mode === 'prefix' && line.indexOf(wanted) === 0) return true;
+        if (mode === 'tokens') {
+          const tokens = wanted.split(' ').filter(Boolean);
+          if (tokens.length > 1 && tokens.every(function (token) { return (' ' + line + ' ').indexOf(' ' + token + ' ') !== -1; })) return true;
+        }
+      }
+      return false;
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      if (matches(entries[i], 'exact')) return settle(entries[i]);
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (classify(entries[i]) !== 'ok') continue;
+      if (matches(entries[i], 'prefix')) return settle(entries[i]);
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (classify(entries[i]) !== 'ok') continue;
+      if (matches(entries[i], 'tokens')) return settle(entries[i]);
+    }
+    if (spec) {
+      for (let i = 0; i < entries.length; i++) {
+        if (classify(entries[i]) !== 'ok') continue;
+        const hay = (
+          (attrOf(entries[i].item, 'data-test-id') || '') + ' ' +
+          (attrOf(entries[i].item, 'id') || '') + ' ' +
+          descendantIdentity(entries[i].item)
+        ).toLowerCase();
+        let found = false;
+        for (let j = 0; j < spec.testIds.length; j++) {
+          if (hay.indexOf(String(spec.testIds[j]).toLowerCase()) !== -1) { found = true; break; }
+        }
+        if (found) return settle(entries[i]);
+      }
+      if (spec.jslog) {
+        const byJslog = menuItemByJslog(entries.map(function (entry) { return entry.item; }), spec.jslog);
+        if (byJslog) {
+          for (let i = 0; i < entries.length; i++) {
+            if (entries[i].item === byJslog) return settle(entries[i]);
+          }
+        }
       }
     }
-    for (let i = 0; i < usable.length; i++) {
-      for (let j = 0; j < usable[i].lines.length; j++) {
-        if (normalizeToolLabel(usable[i].lines[j]).indexOf(wanted) === 0) return usable[i].item;
-      }
+    return result;
+  }
+
+  function findToolMenuItem(doc, label) {
+    return resolveToolMenuItem(doc, label).item;
+  }
+
+  // Checked state inside an open menu: the fallback for tools that render no
+  // removable chip. Generic `.active` is excluded (hover uses it too).
+  function toolMenuItemState(doc, label) {
+    const resolved = resolveToolMenuItem(doc, label);
+    if (!resolved.item || resolved.status === 'missing') return { found: false, checked: false };
+    const item = resolved.item;
+    const probes = [item];
+    const closest = closestSafe(item, '[role="menuitemradio"], [role="menuitemcheckbox"], [role="menuitem"], [role="option"], button');
+    if (closest && closest !== item) probes.push(closest);
+    let checked = false;
+    for (let i = 0; i < probes.length; i++) {
+      const probe = probes[i];
+      if (attrOf(probe, 'aria-checked') === 'true') checked = true;
+      if (attrOf(probe, 'aria-selected') === 'true') checked = true;
+      if (attrOf(probe, 'aria-pressed') === 'true') checked = true;
     }
-    if (spec && spec.jslog) {
-      const byJslog = menuItemByJslog(usable.map(function (entry) { return entry.item; }), spec.jslog);
-      if (byJslog) return byJslog;
-    }
-    return null;
+    if (!checked) checked = queryAll(item, TOOL_ITEM_ACTIVE_SELECTORS).length > 0;
+    return { found: true, checked: checked };
   }
 
   function clickToolMenuItem(doc, label) {
-    const item = findToolMenuItem(doc, label);
-    if (!item) return { ok: false, reason: 'tool_unavailable' };
+    const resolved = resolveToolMenuItem(doc, label);
+    if (!resolved.item || resolved.status !== 'ok') {
+      return { ok: false, reason: resolved.status === 'disabled' ? 'item_disabled' : resolved.status === 'upsell' ? 'item_upsell' : 'tool_unavailable' };
+    }
+    const interactive = 'button, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], a[href], gem-menu-item, mat-option, .mat-mdc-menu-item';
+    const target = matchesSelector(resolved.item, interactive)
+      ? resolved.item
+      : (closestSafe(resolved.item, interactive) || resolved.item);
     try {
-      item.click();
-      return { ok: true };
+      target.click();
+      return { ok: true, item: target };
     } catch (_) {
       return { ok: false, reason: 'click_failed' };
     }
@@ -1564,7 +1929,18 @@
     if (!d) return { present: false };
     const host = queryFirstVisible(d, DEEP_RESEARCH_PLAN_SELECTORS) || queryFirst(d, DEEP_RESEARCH_PLAN_SELECTORS);
     if (!host) return { present: false };
-    const start = queryFirstVisible(host, DEEP_RESEARCH_START_SELECTORS) || queryFirst(host, DEEP_RESEARCH_START_SELECTORS);
+    // The generic "Start" rung must never select an upsell row or a
+    // cancel/edit control: reject those labels before accepting a candidate.
+    const startCandidates = visibleFirst(queryAll(host, DEEP_RESEARCH_START_SELECTORS));
+    let start = null;
+    for (let i = 0; i < startCandidates.length; i++) {
+      const candidate = startCandidates[i];
+      const label = getElementLabel(candidate);
+      if (label && APPROVAL_DENY_RE.test(label)) continue;
+      if (label && TOOL_UPSELL_RE.test(label)) continue;
+      start = candidate;
+      break;
+    }
     const edit = queryFirstVisible(host, DEEP_RESEARCH_EDIT_SELECTORS);
     const cancel = queryFirstVisible(host, DEEP_RESEARCH_CANCEL_SELECTORS);
     const tryAgain = queryFirstVisible(host, DEEP_RESEARCH_TRY_AGAIN_SELECTORS);
@@ -1578,6 +1954,14 @@
       tryAgainButton: tryAgain,
       planText: readText(host, 600)
     };
+  }
+
+  // The report may be a Canvas-style immersive panel, not a model-response
+  // turn: completion and extraction fall back to this host.
+  function getDeepResearchReport(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    return queryFirstVisible(d, DEEP_RESEARCH_REPORT_SELECTORS);
   }
 
   function toElementArray(input) {
@@ -1658,22 +2042,27 @@
     const varint = encodeVarint(needle);
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      const attributes = ['jslog', 'data-jslog'];
-      for (let j = 0; j < attributes.length; j++) {
-        let raw = null;
-        try {
-          raw = item.getAttribute(attributes[j]);
-        } catch (_) {
-          raw = null;
+      // The jslog code may live on the row or on a descendant (icon/tile).
+      const carriers = [item].concat(queryAll(item, ['[jslog]', '[data-jslog]']));
+      for (let c = 0; c < carriers.length; c++) {
+        const carrier = carriers[c];
+        const attributes = ['jslog', 'data-jslog'];
+        for (let j = 0; j < attributes.length; j++) {
+          let raw = null;
+          try {
+            raw = carrier.getAttribute(attributes[j]);
+          } catch (_) {
+            raw = null;
+          }
+          if (!raw) continue;
+          if (raw.indexOf(needle) !== -1) return item;
+          const bytes = decodeBase64Bytes(raw);
+          if (!bytes) continue;
+          if (varint && containsBytes(bytes, varint)) return item;
+          let text = '';
+          for (let k = 0; k < bytes.length; k++) text += String.fromCharCode(bytes[k]);
+          if (text.indexOf(needle) !== -1) return item;
         }
-        if (!raw) continue;
-        if (raw.indexOf(needle) !== -1) return item;
-        const bytes = decodeBase64Bytes(raw);
-        if (!bytes) continue;
-        if (varint && containsBytes(bytes, varint)) return item;
-        let text = '';
-        for (let k = 0; k < bytes.length; k++) text += String.fromCharCode(bytes[k]);
-        if (text.indexOf(needle) !== -1) return item;
       }
     }
     return null;
@@ -1908,30 +2297,77 @@
     return buttons.active === 'task';
   }
 
-  function isTemporaryChat(doc) {
-    const d = resolveDoc(doc);
-    if (!d) return false;
-    if (queryFirstVisible(d, TEMPORARY_CHAT_INDICATORS)) return true;
-    if (d.location && typeof d.location.search === 'string' && typeof URLSearchParams === 'function') {
-      try {
-        const params = new URLSearchParams(d.location.search);
-        const keys = ['temporary', 'temp', 'temporary_chat'];
-        for (let i = 0; i < keys.length; i++) {
-          const value = params.get(keys[i]);
-          if (value === '' || value === '1' || value === 'true') return true;
-        }
-      } catch (_) {
-        // Ignore malformed query strings.
+  function temporaryChatQueryParam(d) {
+    if (!d || !d.location || typeof d.location.search !== 'string') return false;
+    if (typeof URLSearchParams !== 'function') return false;
+    try {
+      const params = new URLSearchParams(d.location.search);
+      const keys = ['temporary', 'temp', 'temporary_chat'];
+      for (let i = 0; i < keys.length; i++) {
+        const value = params.get(keys[i]);
+        if (value === '' || value === '1' || value === 'true') return true;
       }
+    } catch (_) {
+      // Ignore malformed query strings.
     }
+    return false;
+  }
+
+  // Finer-grained than the boolean: the driver must not act on the heuristic
+  // alone. 'explicit' and 'url' are positive evidence; 'heuristic' is the
+  // documented /app composer shape that is also true while a normal new chat
+  // is still rendering.
+  function temporaryChatEvidence(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return 'none';
+    if (queryFirstVisible(d, TEMPORARY_CHAT_INDICATORS)) return 'explicit';
+    if (temporaryChatQueryParam(d)) return 'url';
     const buttons = getSurfaceButtons(d);
-    if (buttons.chat || buttons.task) return false;
+    if (buttons.chat || buttons.task) return 'none';
     // The toggle only exists in a normal new chat. Toggle absence plus an /app
     // composer is the observed Temporary Chat shape; never extend this guess
     // to conversation URLs or other pages.
     const path = d.location && typeof d.location.pathname === 'string' ? d.location.pathname : '';
-    if (path !== '/app' && path !== '/app/') return false;
-    return !!findEditorInfo(d).el;
+    if (path !== '/app' && path !== '/app/') return 'none';
+    return findEditorInfo(d).el ? 'heuristic' : 'none';
+  }
+
+  function isTemporaryChat(doc) {
+    return temporaryChatEvidence(doc) !== 'none';
+  }
+
+  // Clickable, non-navigating control: buttons, role=button, switches and chips
+  // only. An anchor would unload the content script and orphan the job.
+  function clickableControl(el) {
+    if (!isElement(el) || !isVisible(el)) return null;
+    const control = closestSafe(el, 'button, [role="button"], [role="switch"], gem-chip');
+    const candidate = control || el;
+    const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toLowerCase() : '';
+    if (tag === 'a') return null;
+    if (isDisabledControl(candidate)) return null;
+    return candidate;
+  }
+
+  function findTemporaryChatExit(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    const matches = queryAll(d, TEMPORARY_CHAT_EXIT_SELECTORS);
+    for (let i = 0; i < matches.length; i++) {
+      const control = clickableControl(matches[i]);
+      if (control) return control;
+    }
+    return null;
+  }
+
+  function findNewChatControl(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    const matches = queryAll(d, NEW_CHAT_CONTROL_SELECTORS);
+    for (let i = 0; i < matches.length; i++) {
+      const control = clickableControl(matches[i]);
+      if (control) return control;
+    }
+    return null;
   }
 
   function isScheduledPage(doc) {
@@ -2034,6 +2470,19 @@
     return preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
   }
 
+  // An approval control is a start-like label that is not a deny/edit/retry
+  // control and not an upsell row ("Upgrade to continue" must never be clicked).
+  const APPROVAL_DENY_RE = /cancel|deny|decline|dismiss|not now|edit|try again without|go back|\bback\b/i;
+  const APPROVAL_START_RE = /approve|allow|accept|continue|confirm|start|run|yes|submit|proceed|resume/i;
+
+  function isApprovalCandidateLabel(label) {
+    const text = normalizeText(label, 300);
+    if (!text) return false;
+    if (APPROVAL_DENY_RE.test(text)) return false;
+    if (TOOL_UPSELL_RE.test(text)) return false;
+    return APPROVAL_START_RE.test(text);
+  }
+
   function findApprovalButtonIn(hosts) {
     const candidates = [];
     const list = Array.isArray(hosts) ? hosts : [];
@@ -2041,9 +2490,31 @@
       const buttons = queryAll(list[i], ['button', 'gem-button button', '[role="button"]']);
       for (let j = 0; j < buttons.length; j++) {
         const label = getElementLabel(buttons[j]);
+        if (!isApprovalCandidateLabel(label)) continue;
+        candidates.push(buttons[j]);
+      }
+    }
+    const unique = dedupe(candidates).filter(function (el) { return !isDisabledControl(el); });
+    return firstVisible(unique) || (unique.length ? unique[0] : null);
+  }
+
+  // Reject/deny is its own ladder: the approval ladder includes "start", so it
+  // must never be reused for a deny click.
+  function findTaskDenyButton(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    const hosts = preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
+    const scopes = hosts.length ? hosts : [d];
+    const candidates = [];
+    for (let i = 0; i < scopes.length; i++) {
+      const buttons = queryAll(scopes[i], ['button', 'gem-button button', '[role="button"]']);
+      for (let j = 0; j < buttons.length; j++) {
+        const label = getElementLabel(buttons[j]);
         if (!label) continue;
-        if (/cancel|deny|decline|dismiss|not now|edit|try again without/i.test(label)) continue;
-        if (/approve|allow|accept|continue|confirm|start|run|yes|submit|proceed/i.test(label)) candidates.push(buttons[j]);
+        if (/^(?:cancel|deny|decline|dismiss|reject|not now)\b/i.test(label) ||
+            /\b(?:cancel|deny|decline|reject)\b/i.test(label)) {
+          candidates.push(buttons[j]);
+        }
       }
     }
     const unique = dedupe(candidates).filter(function (el) { return !isDisabledControl(el); });
@@ -2053,11 +2524,17 @@
   function findTaskApprovalButton(doc) {
     const d = resolveDoc(doc);
     if (!d || !isTaskSurfaceActive(d)) return null;
-    const candidates = queryAll(d, TASK_APPROVAL_BUTTON_SELECTORS);
     const hosts = getTaskApprovalHosts(d);
-    const fromHosts = findApprovalButtonIn(hosts);
-    const unique = dedupe(candidates).filter(function (el) { return !isDisabledControl(el); });
-    return fromHosts || firstVisible(unique) || (unique.length ? unique[0] : null);
+    // When an approval host exists it is the authority: no enabled start-like
+    // control inside it means there is no approval button, never a fall-through
+    // to Cancel/Edit/Try again from the broad ladder.
+    if (hosts.length > 0) return findApprovalButtonIn(hosts);
+    const candidates = queryAll(d, TASK_APPROVAL_BUTTON_SELECTORS);
+    const usable = dedupe(candidates).filter(function (el) {
+      if (isDisabledControl(el)) return false;
+      return isApprovalCandidateLabel(getElementLabel(el));
+    });
+    return firstVisible(usable) || (usable.length ? usable[0] : null);
   }
 
   // Task attention evidence that survives the Chat/Task toggle resetting after
@@ -2077,9 +2554,12 @@
     if (!d) return empty;
     const hosts = preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
     const directButtons = dedupe(queryAll(d, TASK_APPROVAL_BUTTON_SELECTORS)).filter(function (el) {
-      return !isDisabledControl(el);
+      if (isDisabledControl(el)) return false;
+      return isApprovalCandidateLabel(getElementLabel(el));
     });
-    const button = findApprovalButtonIn(hosts) || firstVisible(directButtons) || (directButtons.length ? directButtons[0] : null);
+    const button = hosts.length > 0
+      ? findApprovalButtonIn(hosts)
+      : firstVisible(directButtons) || (directButtons.length ? directButtons[0] : null);
     const needsUserSignals = preferVisible(dedupe(queryAll(d, TASK_NEEDS_USER_SELECTORS)));
     const parkedSignals = preferVisible(dedupe(queryAll(d, TASK_PARKED_SELECTORS)));
     const errorSignals = preferVisible(dedupe(queryAll(d, TASK_ERROR_SELECTORS)));
@@ -2226,8 +2706,11 @@
   const api = {
     version: VERSION,
     SELECTORS: SELECTORS,
+    TOOL_SPECS: TOOL_SPECS,
+    MEDIA_DOWNLOAD_MENU_LABEL_RE: MEDIA_DOWNLOAD_MENU_LABEL_RE,
     queryAll: queryAll,
     queryFirst: queryFirst,
+    queryAllDeep: queryAllDeep,
     isVisible: isVisible,
     isEditable: isEditable,
     detectFrontend: detectFrontend,
@@ -2255,16 +2738,22 @@
     getFilePreviewHosts: getFilePreviewHosts,
     getFilePreview: getFilePreview,
     findDownloadImageButton: findDownloadImageButton,
+    findMediaDownloadButton: findMediaDownloadButton,
+    findMediaMenuButton: findMediaMenuButton,
     modeMenuButton: modeMenuButton,
     modeMenuItems: modeMenuItems,
     toolMenuButton: toolMenuButton,
     toolMenuItems: toolMenuItems,
     toolChipLabels: toolChipLabels,
     resolveToolSpec: resolveToolSpec,
+    toolRequiresNewChat: toolRequiresNewChat,
     isToolActive: isToolActive,
+    resolveToolMenuItem: resolveToolMenuItem,
+    toolMenuItemState: toolMenuItemState,
     findToolMenuItem: findToolMenuItem,
     clickToolMenuItem: clickToolMenuItem,
     findDeepResearchPlan: findDeepResearchPlan,
+    getDeepResearchReport: getDeepResearchReport,
     menuItemByText: menuItemByText,
     menuItemByJslog: menuItemByJslog,
     getAlertHosts: getAlertHosts,
@@ -2282,7 +2771,10 @@
     findSurfaceButton: findSurfaceButton,
     selectSurface: selectSurface,
     isTaskSurfaceActive: isTaskSurfaceActive,
+    temporaryChatEvidence: temporaryChatEvidence,
     isTemporaryChat: isTemporaryChat,
+    findTemporaryChatExit: findTemporaryChatExit,
+    findNewChatControl: findNewChatControl,
     isScheduledPage: isScheduledPage,
     getTasksSidebarLinks: getTasksSidebarLinks,
     findTaskComposer: findTaskComposer,
@@ -2295,6 +2787,7 @@
     getTaskVmIndicators: getTaskVmIndicators,
     getTaskApprovalHosts: getTaskApprovalHosts,
     findTaskApprovalButton: findTaskApprovalButton,
+    findTaskDenyButton: findTaskDenyButton,
     getTaskAttention: getTaskAttention,
     getTaskConversationRoot: getTaskConversationRoot,
     getTaskReport: getTaskReport,

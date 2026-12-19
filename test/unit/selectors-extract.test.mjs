@@ -1500,3 +1500,343 @@ test("extract: normalizeWhitespace and toPlainText helpers", () => {
     "Title\n\nSome bold and link.\n\nitem one\nitem two\n\nconst x = 1;",
   );
 });
+
+// ---------------------------------------------------------------------------
+// selectors.js - tool identity, checked state, Temporary Chat and approvals
+// ---------------------------------------------------------------------------
+
+test("selectors: tool menu button resolves by label, data-test-id and icon", () => {
+  const labelled = createDom();
+  const direct = labelled.element("button", { "aria-label": "Upload & tools" });
+  labelled.doc.appendChild(direct);
+  assert.equal(loadSelectors().toolMenuButton(labelled.doc), direct);
+
+  const iconOnly = createDom();
+  const iconButton = iconOnly.element("button", {}, [iconOnly.element("mat-icon", { fonticon: "add" })]);
+  iconOnly.doc.appendChild(iconButton);
+  assert.equal(loadSelectors().toolMenuButton(iconOnly.doc), iconButton, "an icon-only + resolves to its button");
+
+  const testId = createDom();
+  const byTestId = testId.element("button", { "data-test-id": "tool-menu-button" });
+  testId.doc.appendChild(byTestId);
+  assert.equal(loadSelectors().toolMenuButton(testId.doc), byTestId);
+
+  assert.equal(loadSelectors().toolMenuButton(createDom().doc), null);
+});
+
+test("selectors: tool items resolve by label, alias, test id and jslog", () => {
+  const { doc, element, append } = createDom();
+  const menu = element("div", { role: "menu" });
+  append(doc, menu);
+  const deep = element("gem-menu-item", {}, ["Deep research"]);
+  append(menu, deep);
+  const S = loadSelectors();
+
+  assert.equal(S.resolveToolSpec("Deep Research").id, "deep_research");
+  assert.equal(S.resolveToolSpec("deep-research").id, "deep_research");
+  assert.equal(S.resolveToolSpec("DEEP  RESEARCH").id, "deep_research");
+  assert.equal(S.resolveToolSpec("More").id, "more_tools");
+  assert.equal(S.resolveToolSpec("not a tool"), null);
+  assert.equal(S.toolRequiresNewChat("Deep research"), true);
+  assert.equal(S.toolRequiresNewChat("Canvas"), false);
+
+  let resolved = S.resolveToolMenuItem(doc, "Deep research");
+  assert.equal(resolved.status, "ok");
+  assert.equal(resolved.item, deep);
+
+  // An icon ligature before the label must not hide the real label line.
+  const withIcon = element("gem-menu-item", {}, [
+    element("mat-icon", {}, ["science"]),
+    element("span", {}, ["Deep research"]),
+  ]);
+  append(menu, withIcon);
+  deep.setAttribute("hidden", "true");
+  resolved = S.resolveToolMenuItem(doc, "Deep research");
+  assert.equal(resolved.status, "ok");
+  assert.equal(resolved.item, withIcon);
+  withIcon.setAttribute("hidden", "true");
+
+  const byTestId = element("gem-menu-item", { "data-test-id": "guided-learning" });
+  append(menu, byTestId);
+  assert.equal(S.resolveToolMenuItem(doc, "Guided learning").item, byTestId);
+
+  const byJslog = element("gem-menu-item", { jslog: "251250" }, ["Something else"]);
+  append(menu, byJslog);
+  assert.equal(S.resolveToolMenuItem(doc, "Deep research").item, byJslog, "raw jslog code is a last-resort identity");
+
+  const byNestedJslog = element("gem-menu-item", {}, [
+    element("span", {}, ["Another row"]),
+    element("span", { jslog: "271906" }),
+  ]);
+  append(menu, byNestedJslog);
+  assert.equal(S.resolveToolMenuItem(doc, "Create image").item, byNestedJslog, "descendant jslog is read too");
+});
+
+test("selectors: disabled, hidden and upsell tool items are reported, never clickable", () => {
+  const { doc, element, append } = createDom();
+  const menu = element("div", { role: "menu" });
+  append(doc, menu);
+  const disabled = element("gem-menu-item", { "aria-disabled": "true" }, ["Deep research"]);
+  append(menu, disabled);
+  const S = loadSelectors();
+  assert.equal(S.resolveToolMenuItem(doc, "Deep research").status, "disabled");
+  assert.equal(S.clickToolMenuItem(doc, "Deep research").reason, "item_disabled");
+
+  disabled.setAttribute("aria-disabled", "false");
+  const upsell = element("gem-menu-item", { "aria-label": "Upgrade to Deep research Pro" }, ["Deep research"]);
+  append(menu, upsell);
+  disabled.setAttribute("hidden", "true");
+  assert.equal(S.resolveToolMenuItem(doc, "Deep research").status, "upsell");
+  assert.equal(S.clickToolMenuItem(doc, "Deep research").reason, "item_upsell");
+
+  upsell.setAttribute("hidden", "true");
+  const template = element("div", { "aria-hidden": "true" }, [element("gem-menu-item", {}, ["Canvas"])]);
+  append(doc, template);
+  assert.equal(S.resolveToolMenuItem(doc, "Canvas").status, "missing", "aria-hidden templates never count");
+});
+
+test("selectors: tool chips are matched per tool, not by family", () => {
+  const { doc, element, append } = createDom();
+  const chip = element("button", { "aria-label": "Deselect Videos" });
+  append(doc, chip);
+  const S = loadSelectors();
+
+  assert.deepEqual(Array.from(S.toolChipLabels(doc)), ["Videos"]);
+  assert.equal(S.isToolActive(doc, "Create video"), true);
+  assert.equal(S.isToolActive(doc, "Create image"), false, "Deselect Videos must not verify Create image");
+  assert.equal(S.isToolActive(doc, "Create music"), false);
+  assert.equal(S.isToolActive(doc, "Deep research"), false);
+
+  chip.setAttribute("aria-label", "Deselect Images");
+  assert.equal(S.isToolActive(doc, "Create image"), true);
+  assert.equal(S.isToolActive(doc, "Create video"), false, "Deselect Images must not verify Create video");
+
+  const nested = element("gem-chip", { "aria-label": "Deselect Music" });
+  chip.setAttribute("hidden", "true");
+  append(doc, nested);
+  assert.equal(S.isToolActive(doc, "Create music"), true);
+
+  nested.setAttribute("hidden", "true");
+  assert.equal(S.isToolActive(doc, "Create music"), false, "no chip means no chip evidence");
+});
+
+test("selectors: checked menu state is positive evidence only", () => {
+  const { doc, element, append } = createDom();
+  const menu = element("div", { role: "menu" });
+  append(doc, menu);
+  const checkedItem = element("gem-menu-item", { role: "menuitemcheckbox", "aria-checked": "true" }, ["Deep research"]);
+  append(menu, checkedItem);
+  const S = loadSelectors();
+
+  assert.deepEqual({ ...S.toolMenuItemState(doc, "Deep research") }, { found: true, checked: true });
+
+  const nested = element("gem-menu-item", {}, [element("div", { role: "menuitemcheckbox", "aria-checked": "true" }, ["Canvas"])]);
+  append(menu, nested);
+  assert.equal(S.toolMenuItemState(doc, "Canvas").checked, true);
+
+  const byIcon = element("gem-menu-item", {}, ["Guided learning", element("mat-icon", { fonticon: "check" })]);
+  append(menu, byIcon);
+  assert.equal(S.toolMenuItemState(doc, "Guided learning").checked, true);
+
+  const hover = element("gem-menu-item", { class: "active" }, ["Search Google"]);
+  append(menu, hover);
+  assert.deepEqual({ ...S.toolMenuItemState(doc, "Search Google") }, { found: true, checked: false }, ".active is hover, not checked");
+
+  const plain = element("gem-menu-item", {}, ["Create music"]);
+  append(menu, plain);
+  assert.deepEqual({ ...S.toolMenuItemState(doc, "Create music") }, { found: true, checked: false });
+
+  assert.deepEqual({ ...S.toolMenuItemState(doc, "Create video") }, { found: false, checked: false });
+});
+
+test("selectors: Canvas resolves only after the More tools submenu exists", () => {
+  const { doc, element, append } = createDom();
+  const menu = element("div", { role: "menu" });
+  append(doc, menu);
+  const more = element("gem-menu-item", {}, ["More tools"]);
+  append(menu, more);
+  const S = loadSelectors();
+
+  assert.equal(S.resolveToolMenuItem(doc, "Canvas").status, "missing");
+  assert.equal(S.resolveToolMenuItem(doc, "More tools").item, more);
+
+  const canvas = element("gem-menu-item", {}, ["Canvas"]);
+  append(menu, canvas);
+  const resolved = S.resolveToolMenuItem(doc, "Canvas");
+  assert.equal(resolved.status, "ok");
+  assert.equal(resolved.item, canvas);
+
+  const direct = element("gem-menu-item", {}, ["Canvas"]);
+  append(menu, direct);
+  assert.equal(S.resolveToolMenuItem(doc, "Canvas").item, canvas, "document order keeps the first live entry");
+});
+
+test("selectors: Temporary Chat evidence distinguishes explicit, URL, heuristic and none", () => {
+  const S = loadSelectors({ URLSearchParams });
+
+  const explicit = createDom();
+  explicit.doc.appendChild(explicit.element("div", { "data-test-id": "temporary-chat-banner" }));
+  assert.equal(S.temporaryChatEvidence(explicit.doc), "explicit");
+
+  const query = createDom({ location: pageLocation("https://gemini.google.com/app?temporary=1") });
+  assert.equal(S.temporaryChatEvidence(query.doc), "url");
+
+  const heuristic = createDom({ location: pageLocation("https://gemini.google.com/app") });
+  heuristic.doc.appendChild(heuristic.element("div", { contenteditable: "true" }));
+  assert.equal(S.temporaryChatEvidence(heuristic.doc), "heuristic");
+
+  const conversation = createDom({ location: pageLocation("https://gemini.google.com/app/abc123") });
+  conversation.doc.appendChild(conversation.element("div", { contenteditable: "true" }));
+  assert.equal(S.temporaryChatEvidence(conversation.doc), "none");
+
+  const withToggle = createDom({ location: pageLocation("https://gemini.google.com/app") });
+  withToggle.doc.appendChild(withToggle.element("div", { contenteditable: "true" }));
+  withToggle.doc.appendChild(withToggle.element("gem-segmented-button", {}, [
+    withToggle.element("button", {}, ["Chat"]),
+    withToggle.element("button", {}, ["Task"]),
+  ]));
+  assert.equal(S.temporaryChatEvidence(withToggle.doc), "none");
+
+  assert.equal(S.temporaryChatEvidence(createDom({ location: pageLocation("https://gemini.google.com/app") }).doc), "none");
+});
+
+test("selectors: Temporary Chat exit and New chat controls are clickable, non-navigating and enabled", () => {
+  const { doc, element, append } = createDom();
+  const banner = element("div", { "data-test-id": "temporary-chat-banner" });
+  const close = element("button", { "aria-label": "Close" });
+  append(banner, close);
+  append(doc, banner);
+  const S = loadSelectors();
+
+  assert.equal(S.findTemporaryChatExit(doc), close);
+
+  close.disabled = true;
+  assert.equal(S.findTemporaryChatExit(doc), null, "a disabled exit is not clickable");
+  close.disabled = false;
+
+  const anchor = element("a", { "aria-label": "Exit temporary chat", href: "/app" });
+  append(doc, anchor);
+  assert.equal(S.findTemporaryChatExit(doc), close, "an anchor is never returned as the exit");
+
+  close.setAttribute("hidden", "true");
+  const switchControl = element("div", { role: "switch", "aria-label": "Temporary chat", "aria-checked": "true" });
+  append(doc, switchControl);
+  assert.equal(S.findTemporaryChatExit(doc), switchControl);
+
+  switchControl.setAttribute("aria-checked", "false");
+  assert.equal(S.findTemporaryChatExit(doc), null);
+
+  const newChat = element("button", { "aria-label": "New chat" });
+  append(doc, newChat);
+  assert.equal(S.findNewChatControl(doc), newChat);
+
+  newChat.disabled = true;
+  assert.equal(S.findNewChatControl(doc), null);
+  newChat.disabled = false;
+
+  const link = element("a", { role: "button", "aria-label": "New chat", href: "/app" });
+  newChat.setAttribute("hidden", "true");
+  append(doc, link);
+  assert.equal(S.findNewChatControl(doc), null, "a role=button anchor still navigates and is refused");
+});
+
+test("selectors: Deep Research plan exposes start/edit/cancel/try-again and a bounded text", () => {
+  const { doc, element, append } = createDom();
+  const start = element("button", { "aria-label": "Start research" });
+  const edit = element("button", { "aria-label": "Edit plan" });
+  const cancel = element("button", { "aria-label": "Cancel" });
+  const tryAgain = element("button", { "aria-label": "Try again without Deep research" });
+  append(doc, element("deep-research-confirmation-widget", {}, [
+    element("gem-button", { "data-test-id": "confirm-button" }, [start]),
+    edit,
+    cancel,
+    tryAgain,
+    element("p", {}, ["Research plan with many steps ".repeat(80)]),
+  ]));
+  const S = loadSelectors();
+
+  const plan = S.findDeepResearchPlan(doc);
+  assert.equal(plan.present, true);
+  assert.equal(plan.startButton, start);
+  assert.equal(plan.startEnabled, true);
+  assert.equal(plan.editButton, edit);
+  assert.equal(plan.cancelButton, cancel);
+  assert.equal(plan.tryAgainButton, tryAgain);
+  assert.ok(plan.planText.length > 0);
+  assert.ok(plan.planText.length <= 600);
+
+  start.disabled = true;
+  assert.equal(S.findDeepResearchPlan(doc).startEnabled, false);
+
+  assert.equal(S.findDeepResearchPlan(createDom().doc).present, false);
+});
+
+test("selectors: task approval picks the start control, deny its own, and reads attention", () => {
+  const { doc, element, append } = createDom();
+  const chat = element("button", { "aria-pressed": "false" }, ["Chat"]);
+  const task = element("button", { "aria-pressed": "true" }, ["Task"]);
+  append(doc, element("gem-segmented-button", {}, [chat, task]));
+
+  const start = element("button", { "aria-label": "Start research" });
+  const cancel = element("button", { "aria-label": "Cancel" });
+  const edit = element("button", { "aria-label": "Edit plan" });
+  const tryAgain = element("button", { "aria-label": "Try again without Deep research" });
+  const disabledApprove = element("button", { "aria-label": "Approve", disabled: true });
+  const host = element("div", { "data-test-id": "approval-card" }, [
+    start,
+    cancel,
+    edit,
+    tryAgain,
+    disabledApprove,
+  ]);
+  append(doc, host);
+  const S = loadSelectors();
+
+  assert.equal(S.isTaskSurfaceActive(doc), true);
+  assert.equal(S.findTaskApprovalButton(doc), start);
+  assert.equal(S.findTaskDenyButton(doc), cancel, "deny never returns the start control");
+
+  const attention = S.getTaskAttention(doc);
+  assert.equal(attention.approvalHosts, 1);
+  assert.equal(attention.approvalButton, start);
+  assert.equal(attention.needsUser, true);
+  assert.equal(attention.parked, false);
+
+  append(doc, element("div", { "data-test-id": "parked" }));
+  assert.equal(S.getTaskAttention(doc).parked, true);
+
+  append(doc, element("button", { "aria-label": "Stop response" }));
+  assert.equal(S.getTaskAttention(doc).running, true);
+});
+
+test("selectors: a disabled approval start never falls through to Cancel", () => {
+  const { doc, element, append } = createDom();
+  append(doc, element("gem-segmented-button", {}, [
+    element("button", { "aria-pressed": "false" }, ["Chat"]),
+    element("button", { "aria-pressed": "true" }, ["Task"]),
+  ]));
+  const start = element("button", { "aria-label": "Start research" });
+  append(doc, element("div", { "data-test-id": "approval-card" }, [
+    start,
+    element("button", { "aria-label": "Cancel" }),
+    element("button", { "aria-label": "Edit plan" }),
+    element("button", { "aria-label": "Try again without Deep research" }),
+  ]));
+  const S = loadSelectors();
+  assert.equal(S.findTaskApprovalButton(doc), start);
+  start.disabled = true;
+  assert.equal(S.findTaskApprovalButton(doc), null, "no approval button may be replaced by a cancel/edit control");
+});
+
+test("selectors: an upsell row is never chosen as the approval control", () => {
+  const { doc, element, append } = createDom();
+  append(doc, element("gem-segmented-button", {}, [
+    element("button", { "aria-pressed": "false" }, ["Chat"]),
+    element("button", { "aria-pressed": "true" }, ["Task"]),
+  ]));
+  const upsell = element("button", { "aria-label": "Upgrade to continue" });
+  const start = element("button", { "aria-label": "Start research" });
+  append(doc, element("div", { "data-test-id": "approval-card" }, [upsell, start]));
+  const S = loadSelectors();
+  assert.equal(S.findTaskApprovalButton(doc), start, "an upsell row matching 'continue' must be skipped");
+});

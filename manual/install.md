@@ -120,13 +120,13 @@ Add the Gemini server to your OpenCode configuration: the global file at `~/.con
 - Replace the script path with your checkout.
 - `node` must be on the PATH OpenCode uses; use an absolute Node.js path if it is not.
 - `timeout` must stay an object. A scalar timeout can silently shorten execution; `execution` is in milliseconds.
-- `900000` ms (15 minutes) covers normal asks. Deep Research and Tasks can run much longer: raise it to `1800000` or more for those sessions. The platform's default hard limit is 12 hours.
+- `900000` ms (15 minutes) covers normal asks. Deep Research and Tasks can run much longer: raise it to `1800000` or more for those sessions. The platform's default hard limit is 12 hours. Keep `execution` above the `wait_s` you pass plus a few seconds of grace, or OpenCode can cancel the call before it returns the job handle.
 - `pool` keeps the server available between calls; `codemode` exposes the tools in Code Mode.
 - If you installed the host with a custom `--runtime-dir`, add `"environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/your/runtime/dir" }` to the server entry.
 
 The `servers` level is the OpenCode v2 shape used by v2.6.4. Some OpenCode builds expect the server entry directly under `mcp`; the timeout object is the same in both shapes.
 
-The server exposes `gemini_ask`, `gemini_reply`, `gemini_task`, `gemini_status` and `gemini_result`.
+The server exposes `gemini_ask`, `gemini_reply`, `gemini_task`, `gemini_approve`, `gemini_status` and `gemini_result`.
 
 ## 5. Restart and reload
 
@@ -163,7 +163,7 @@ The install command is only needed when the repository moved or the host files c
 
 ## Firefox (experimental)
 
-Firefox support is experimental and not at parity. It uses the `sidebar_action` sidebar instead of a side panel and has no tab-group support.
+Firefox support is experimental and not at parity. It uses the `sidebar_action` sidebar instead of a side panel and has no tab-group support. Generated-media capture is Chromium-only, because Firefox has no offscreen API and no download interception.
 
 ```bash
 npm run stage -- firefox

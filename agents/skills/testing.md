@@ -45,7 +45,7 @@ Unit tests cover pure modules only: no browser globals, no live DOM, no `chrome.
 
 Browser end-to-end tests live in `test/extension.d/` and are deliberately not registered in `./test/all`; run them explicitly, never in CI by default.
 
-- **Real parts, real path:** the real staged extension in a disposable Brave Origin/Chromium profile, with the real native host, UDS broker and MCP stdio server where the test crosses that boundary. Only the remote Gemini page is a local Gemini-shaped mock; never stub the extension, bridge, parser or completion predicate.
+- **Real parts, real path:** the real staged extension in a disposable Brave Origin/Chromium profile, with the real native host, UDS broker and MCP stdio server where the test crosses that boundary. Only the remote Gemini page is a local Gemini-shaped mock; never stub the extension, bridge, parser or completion predicate. Media-capture runs must point browser downloads at a scratch Downloads directory inside the disposable profile, and bridge-level runs derive the socket path and token from the running system.
 - **Negative controls:** removing a content script, breaking a selector, or disabling the MAIN world must make the run fail. A test that passes with the thing under test disabled is not evidence.
 - **Event-driven waits:** wait on events and conditions with bounded deadlines. No fixed sleeps, no retry-until-green, no polling loops, no unbounded `waitFor`.
 - **Runtime-derived identity:** read the extension ID, CDP port, socket path and bridge token from the running system instead of hard-coding them. Port 9222 is refused.

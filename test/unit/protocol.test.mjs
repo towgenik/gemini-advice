@@ -31,11 +31,14 @@ const {
   MAX_TOOL_LABEL_CHARS,
   METHODS,
   SURFACES,
+  APPROVAL_ACTIONS,
   STATES,
   STATE_ALIASES,
   ERROR_CODES,
   FRAME_TYPES,
   TIMEOUTS,
+  WAIT_DEFAULTS,
+  SOFT_RELEASE_REASON,
   ENVELOPE_ERRORS,
   isObject,
   isKnownState,
@@ -53,6 +56,7 @@ const {
   normalizeAskParams,
   normalizeTaskParams,
   normalizeReplyParams,
+  normalizeApproveParams,
   createResultEnvelope,
   makeErrorEnvelope,
 } = protocol;
@@ -113,6 +117,7 @@ describe("wire constants", () => {
   it("declares the method names", () => {
     assert.deepEqual(METHODS, {
       ASK: "gemini.ask",
+      APPROVE: "gemini.approve",
       REPLY: "gemini.reply",
       STATUS: "gemini.status",
       RESULT: "gemini.result",
@@ -124,6 +129,35 @@ describe("wire constants", () => {
   it("declares the surfaces in routing order", () => {
     assert.deepEqual(SURFACES, ["chat", "task", "auto"]);
     assert.ok(Object.isFrozen(SURFACES));
+  });
+
+  it("declares the approval actions", () => {
+    assert.deepEqual(APPROVAL_ACTIONS, ["approve", "reject"]);
+    assert.ok(Object.isFrozen(APPROVAL_ACTIONS));
+    for (const action of APPROVAL_ACTIONS) assert.equal(typeof action, "string");
+  });
+
+  it("declares the shared wait defaults and the soft release reason", () => {
+    assert.deepEqual(WAIT_DEFAULTS, {
+      ask: 120000,
+      detach: 30000,
+      status: 15000,
+      result: 30000,
+      resultMax: 300000,
+      minimum: 1000,
+      grace: 2000,
+    });
+    assert.ok(Object.isFrozen(WAIT_DEFAULTS));
+    for (const value of Object.values(WAIT_DEFAULTS)) {
+      assert.ok(Number.isInteger(value) && value > 0);
+    }
+    // The wait ladder stays coherent: a floor below the shortest real wait,
+    // the default result wait below its cap, and everything under the ceiling.
+    assert.ok(WAIT_DEFAULTS.minimum <= WAIT_DEFAULTS.result);
+    assert.ok(WAIT_DEFAULTS.result <= WAIT_DEFAULTS.resultMax);
+    assert.ok(WAIT_DEFAULTS.resultMax <= TIMEOUTS.hardCeiling);
+    assert.ok(WAIT_DEFAULTS.ask <= TIMEOUTS.hardCeiling);
+    assert.equal(SOFT_RELEASE_REASON, "soft_wait");
   });
 
   it("declares unique, non-empty states", () => {
@@ -1062,9 +1096,18 @@ describe("validateBridgeFrame", () => {
     { v: 1, type: "welcome", bridgeId: "bridge", protocol: 1, maxInflight: 4, resume: ["a"] },
     { v: 1, type: "request", id: "r1", method: "gemini.ask", params: { prompt: "hi" } },
     { v: 1, type: "request", id: "r2", method: "gemini.status", params: { action: "health" }, deadlineMs: 1000 },
+    {
+      v: 1,
+      type: "request",
+      id: "r3",
+      method: "gemini.approve",
+      params: { job_id: "gj_1", action: "reject", wait_s: 5 },
+      deadlineMs: 7000,
+    },
     { v: 1, type: "progress", id: "r1", state: "thinking" },
     { v: 1, type: "progress", id: "r1", state: "streaming", seq: 0, detail: { chars: 10 } },
     { v: 1, type: "result", id: "r1", result: { schema: RESULT_SCHEMA, state: "complete" } },
+    { v: 1, type: "result", id: "r1", result: { schema: RESULT_SCHEMA, state: "generating", job_id: "gj_soft" } },
     { v: 1, type: "progress", id: "r1", state: "needs_user" },
     { v: 1, type: "progress", id: "r1", state: "generating" },
     { v: 1, type: "result", id: "r1", result: { schema: RESULT_SCHEMA, state: "completed" } },
@@ -1368,6 +1411,23 @@ describe("validateRequestParams", () => {
     [METHODS.RESULT, { job_id: "j1", max_chars: HARD_RESULT_BYTES }, null, "result max_chars max"],
     [METHODS.RESULT, { job_id: "j1", max_chars: 0 }, "bad_request", "result max_chars zero"],
     [METHODS.RESULT, { job_id: "j1", max_chars: HARD_RESULT_BYTES + 1 }, "bad_request", "result max_chars too high"],
+    [METHODS.APPROVE, { job_id: "j1" }, null, "approve minimal"],
+    [METHODS.APPROVE, { job_id: "j1", action: "approve" }, null, "approve action approve"],
+    [METHODS.APPROVE, { job_id: "j1", action: "reject" }, null, "approve action reject"],
+    [METHODS.APPROVE, { job_id: "j1", wait_s: 0 }, null, "approve zero wait"],
+    [METHODS.APPROVE, { job_id: "j1", wait_s: 3600 }, null, "approve wait max"],
+    [METHODS.APPROVE, { job_id: "j1", max_chars: HARD_RESULT_BYTES }, null, "approve max_chars max"],
+    [METHODS.APPROVE, {}, "bad_request", "approve missing job_id"],
+    [METHODS.APPROVE, { job_id: "" }, "bad_request", "approve empty job_id"],
+    [METHODS.APPROVE, { job_id: "has space" }, "bad_request", "approve bad job_id"],
+    [METHODS.APPROVE, { job_id: 42 }, "bad_request", "approve non-string job_id"],
+    [METHODS.APPROVE, { job_id: "j1", action: "nope" }, "bad_request", "approve bad action"],
+    [METHODS.APPROVE, { job_id: "j1", action: 42 }, "bad_request", "approve non-string action"],
+    [METHODS.APPROVE, { job_id: "j1", wait_s: -1 }, "bad_request", "approve negative wait"],
+    [METHODS.APPROVE, { job_id: "j1", wait_s: 3601 }, "bad_request", "approve wait too high"],
+    [METHODS.APPROVE, { job_id: "j1", max_chars: 0 }, "bad_request", "approve max_chars zero"],
+    [METHODS.APPROVE, { job_id: "j1", max_chars: 1.5 }, "bad_request", "approve fractional max_chars"],
+    [METHODS.APPROVE, { job_id: "j1", max_chars: HARD_RESULT_BYTES + 1 }, "bad_request", "approve max_chars too high"],
     ["gemini.nope", {}, "bad_request", "unknown method"],
     [null, {}, "bad_request", "null method"],
     [METHODS.ASK, null, "bad_request", "null params"],
@@ -1577,6 +1637,48 @@ describe("normalizeReplyParams", () => {
   });
 });
 
+describe("normalizeApproveParams", () => {
+  const defaults = {
+    job_id: "",
+    action: "approve",
+    wait_s: null,
+    max_chars: DEFAULT_PREVIEW_BYTES,
+  };
+
+  it("applies the defaults", () => {
+    assert.deepEqual(normalizeApproveParams(), defaults);
+    assert.deepEqual(normalizeApproveParams(null), defaults);
+    assert.deepEqual(normalizeApproveParams("nope"), defaults);
+    assert.deepEqual(normalizeApproveParams([]), defaults);
+  });
+
+  it("keeps valid values", () => {
+    assert.deepEqual(normalizeApproveParams({ job_id: "gj_1", action: "reject", wait_s: 12.5, max_chars: 100 }), {
+      job_id: "gj_1",
+      action: "reject",
+      wait_s: 12.5,
+      max_chars: 100,
+    });
+    assert.equal(normalizeApproveParams({ job_id: "gj_1", action: "approve" }).action, "approve");
+  });
+
+  it("falls back for invalid values", () => {
+    assert.equal(normalizeApproveParams({ job_id: 42 }).job_id, "");
+    assert.equal(normalizeApproveParams({ action: "nope" }).action, "approve");
+    assert.equal(normalizeApproveParams({ action: 42 }).action, "approve");
+    assert.equal(normalizeApproveParams({ wait_s: "5" }).wait_s, null);
+    assert.equal(normalizeApproveParams({ max_chars: "9" }).max_chars, DEFAULT_PREVIEW_BYTES);
+  });
+
+  it("clamps numeric options", () => {
+    assert.equal(normalizeApproveParams({ wait_s: -3 }).wait_s, 0);
+    assert.equal(normalizeApproveParams({ wait_s: 1e9 }).wait_s, TIMEOUTS.hardCeiling / 1000);
+    assert.equal(normalizeApproveParams({ max_chars: 0 }).max_chars, 1);
+    assert.equal(normalizeApproveParams({ max_chars: 2.9 }).max_chars, 2);
+    assert.equal(normalizeApproveParams({ max_chars: 1e9 }).max_chars, HARD_RESULT_BYTES);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // createResultEnvelope
 // ---------------------------------------------------------------------------
@@ -1643,6 +1745,9 @@ describe("createResultEnvelope", () => {
     assert.equal(createResultEnvelope({ state: "needs_user" }).state, "requires_action");
     assert.equal(createResultEnvelope({ state: "needs_tab" }).state, "tab_ready");
     assert.equal(createResultEnvelope({ state: "generating" }).state, "generating");
+    const soft = createResultEnvelope({ state: "generating", job_id: "gj_soft" });
+    assert.equal(soft.state, "generating");
+    assert.equal(soft.job_id, "gj_soft");
   });
 
   it("normalizes the surface", () => {
@@ -1832,6 +1937,70 @@ describe("createResultEnvelope", () => {
     assert.equal({}.admin, undefined);
     assert.equal(Object.getPrototypeOf(envelope.task), Object.prototype);
   });
+
+  it("sanitizes and bounds approval metadata", () => {
+    const envelope = createResultEnvelope({
+      state: "requires_action",
+      job_id: "gj_1",
+      approval: {
+        kind: "deep_research_\u001b[31mplan",
+        action: "start_research",
+        start_enabled: true,
+        auto_start: false,
+        plan: `Step 1\u0000\nStep 2 ${"x".repeat(400)}`,
+        secret: "dropped",
+        startDisabled: true,
+      },
+    });
+    assert.equal(envelope.state, "requires_action");
+    assert.equal(envelope.job_id, "gj_1");
+    assert.deepEqual(Object.keys(envelope.approval).sort(), [
+      "action",
+      "auto_start",
+      "kind",
+      "plan",
+      "start_enabled",
+    ]);
+    assert.equal(envelope.approval.kind, "deep_research_plan");
+    assert.equal(envelope.approval.action, "start_research");
+    assert.equal(envelope.approval.start_enabled, true);
+    assert.equal(envelope.approval.auto_start, false);
+    assert.ok(envelope.approval.plan.startsWith("Step 1\nStep 2"));
+    assert.ok(bytesOf(envelope.approval.plan) <= 200);
+    assert.equal("secret" in envelope.approval, false);
+    assert.equal("startDisabled" in envelope.approval, false);
+  });
+
+  it("omits unusable approval metadata", () => {
+    assert.equal("approval" in createResultEnvelope({ approval: "nope" }), false);
+    assert.equal("approval" in createResultEnvelope({ approval: null }), false);
+    assert.equal("approval" in createResultEnvelope({ approval: {} }), false);
+    assert.equal("approval" in createResultEnvelope({ approval: { start_enabled: "yes", plan: 42 } }), false);
+    assert.deepEqual(createResultEnvelope({ approval: { start_enabled: false } }).approval, {
+      start_enabled: false,
+    });
+  });
+
+  it("reserves approval metadata out of the preview budget and keeps the hard cap", () => {
+    const answer = "a".repeat(5000);
+    const plain = createResultEnvelope({ answer, max_bytes: 1000 });
+    const withApproval = createResultEnvelope({
+      answer,
+      max_bytes: 1000,
+      approval: { kind: "deep_research_plan", action: "start_research", plan: "p".repeat(180) },
+    });
+    assert.equal(plain.truncated, true);
+    assert.equal(withApproval.truncated, true);
+    assert.ok(withApproval.answer.length < plain.answer.length, "approval bytes come out of the preview");
+    assert.equal(withApproval.approval.kind, "deep_research_plan");
+
+    const huge = createResultEnvelope({
+      answer: "x".repeat(100000),
+      max_bytes: 1e9,
+      approval: { kind: "task_approval", plan: "q".repeat(500) },
+    });
+    assert.ok(jsonBytes(huge) <= HARD_RESULT_BYTES);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1957,10 +2126,13 @@ describe("protocol-content parity", () => {
     for (const key of [
       "METHODS",
       "SURFACES",
+      "APPROVAL_ACTIONS",
       "STATES",
       "STATE_ALIASES",
       "ERROR_CODES",
       "TIMEOUTS",
+      "WAIT_DEFAULTS",
+      "SOFT_RELEASE_REASON",
       "ENVELOPE_ERRORS",
     ]) {
       assert.deepEqual(toPlain(content[key]), toPlain(protocol[key]), key);
@@ -1983,11 +2155,14 @@ describe("protocol-content parity", () => {
         tools: [" Search Google ", "Search Google", 7],
         files: [{ name: "../a.txt", mime: "TEXT/PLAIN", dataBase64: "aGk=" }],
       },
+      { job_id: "gj_1", action: "reject", wait_s: 1, max_chars: 7 },
+      { job_id: 42, action: "nope", wait_s: "5", max_chars: 0 },
     ];
     for (const input of inputs) {
       assert.deepEqual(toPlain(content.normalizeAskParams(input)), toPlain(normalizeAskParams(input)));
       assert.deepEqual(toPlain(content.normalizeTaskParams(input)), toPlain(normalizeTaskParams(input)));
       assert.deepEqual(toPlain(content.normalizeReplyParams(input)), toPlain(normalizeReplyParams(input)));
+      assert.deepEqual(toPlain(content.normalizeApproveParams(input)), toPlain(normalizeApproveParams(input)));
     }
   });
 

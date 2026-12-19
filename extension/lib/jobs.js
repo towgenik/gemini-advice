@@ -117,7 +117,8 @@
  * Deep Research follows the same shape: `deep_research_plan` ->
  * `needs_approval` (unless auto-start), `approve`, `auto_start` (observed and
  * flagged when not approved), `park` (parked/detached), `resume_parked`, and
- * `complete` when the server-side run finishes.
+ * `complete` when the server-side run finishes. `approve` on a parked job is
+ * rejected (`parked_requires_resume`): resume it first.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -1318,6 +1319,13 @@ function applyDeepResearchPlan(machine, ev, at, effects, kind) {
 }
 
 function applyApprove(machine, ev, at, effects, kind) {
+  // A parked job has lost its observation session and possibly its tab: the
+  // approval must resume it first (resume_parked -> needs_user), otherwise the
+  // plan would be marked approved while the machine stays parked.
+  if (machine.state === 'parked') {
+    effects.push({ type: 'reject', reason: 'parked_requires_resume' });
+    return;
+  }
   if (machine.deepResearch.active && (machine.deepResearch.phase === 'needs_approval' || machine.deepResearch.needsApproval === true)) {
     machine.deepResearch.phase = 'approved';
     machine.deepResearch.needsApproval = false;

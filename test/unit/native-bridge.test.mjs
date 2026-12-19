@@ -506,6 +506,53 @@ describe("request and response routing", () => {
     );
   });
 
+  test("a cancel alone keeps the inbound slot unless releaseOnCancel is set", () => {
+    const h = createHarness();
+    welcome(h.port);
+    h.port.emit(requestFrame("hold-1"));
+    assert.equal(h.bridge.hasInflight("hold-1"), true);
+
+    h.port.emit({ v: V, type: "cancel", id: "hold-1", reason: "soft_wait" });
+    assert.equal(h.events.cancels.length, 1);
+    assert.equal(h.events.cancels[0].reason, "soft_wait");
+    assert.equal(h.bridge.hasInflight("hold-1"), true, "the default keeps the slot");
+
+    h.port.emit(requestFrame("hold-2"));
+    const busy = h.port.sent.at(-1);
+    assert.equal(busy.type, "error");
+    assert.equal(busy.code, "busy");
+    assert.equal(busy.id, "hold-2");
+
+    assert.equal(h.bridge.releaseInflight("hold-1"), true);
+    h.port.emit(requestFrame("hold-3"));
+    assert.equal(h.bridge.hasInflight("hold-3"), true);
+  });
+
+  test("releaseOnCancel frees the inbound slot before onCancel runs", () => {
+    let seenAtCancel = null;
+    const h = createHarness({
+      releaseOnCancel: true,
+      callbacks: {
+        onCancel: (frame) => {
+          seenAtCancel = { frame, inflight: h.bridge.hasInflight(frame.id) };
+        },
+      },
+    });
+    welcome(h.port);
+    h.port.emit(requestFrame("soft-1"));
+    assert.equal(h.bridge.hasInflight("soft-1"), true);
+
+    h.port.emit({ v: V, type: "cancel", id: "soft-1", reason: "soft_wait" });
+    assert.equal(seenAtCancel.frame.reason, "soft_wait");
+    assert.equal(seenAtCancel.inflight, false, "the slot is free before the handler runs");
+    assert.equal(h.bridge.hasInflight("soft-1"), false);
+
+    // An immediate follow-up call (the gemini_result after a soft wait) fits.
+    h.port.emit(requestFrame("next-1"));
+    assert.equal(h.bridge.hasInflight("next-1"), true);
+    assert.equal(h.events.requests.length, 2);
+  });
+
   test("answers host pings with pong and surfaces them", () => {
     const h = createHarness();
     welcome(h.port);
@@ -1219,6 +1266,10 @@ describe("API surface and option validation", () => {
     assert.throws(
       () => createNativeBridge({ runtime: { connectNative() {} }, instanceId: "i", keepalive: 0 }),
       /keepalive/,
+    );
+    assert.throws(
+      () => createNativeBridge({ runtime: { connectNative() {} }, instanceId: "i", releaseOnCancel: "yes" }),
+      /releaseOnCancel/,
     );
   });
 });

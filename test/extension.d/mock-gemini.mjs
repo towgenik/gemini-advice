@@ -833,21 +833,37 @@ function renderAngularPage(config) {
   <link rel="stylesheet" href="/mock.css">
   <script src="/mock-client.js" defer></script>
 </head>
-<body data-frontend="angular" data-scenario="${scenario}" data-framing="${framing}">
+<body data-frontend="angular" data-scenario="${scenario}" data-framing="${framing}" data-mock-mode="normal" data-temporary="false">
   <header class="top-bar">
     <span class="brand">Gemini</span>
     <span class="mock-badge">mock</span>
+    <gem-segmented-button class="surface-toggle" data-test-id="surface-toggle" aria-label="Chat or Task">
+      <button type="button" role="tab" data-surface="chat" aria-pressed="true">Chat</button>
+      <button type="button" role="tab" data-surface="task" aria-pressed="false">Task</button>
+    </gem-segmented-button>
     <nav class="surface-nav" aria-label="Mock surfaces">
       <a href="/app" aria-current="page">Angular</a>
       <a href="/app/react">React</a>
     </nav>
   </header>
   <main class="app-shell">
+    <div class="temporary-banner" data-test-id="temporary-chat-banner" hidden>
+      <span class="temporary-label">Temporary chat</span>
+      <button type="button" data-test-id="temporary-exit" aria-label="Turn off temporary chat">Turn off</button>
+    </div>
+    <div class="mock-toolbar">
+      <button type="button" class="new-chat" data-test-id="new-chat-button" aria-label="New chat" hidden>New chat</button>
+      <span class="mock-mode" data-test-id="mock-mode">normal</span>
+    </div>
     <section class="chat-history" id="chat-history" aria-live="polite" aria-label="Chat history"></section>
+    <div class="tool-chips" data-test-id="tool-chips" aria-label="Active tools"></div>
     <form class="composer" id="composer" autocomplete="off">
       <rich-textarea class="composer-box" aria-label="Enter a prompt here">
         <div class="ql-editor" contenteditable="true" role="textbox" aria-label="Enter a prompt here" data-placeholder="Ask Gemini"></div>
       </rich-textarea>
+      <button class="tool-menu-button" type="button" aria-label="Upload &amp; tools" aria-haspopup="menu" aria-expanded="false">
+        <mat-icon fonticon="add" aria-hidden="true">add</mat-icon>
+      </button>
       <button class="send-button submit" type="button" aria-label="Send message">
         <mat-icon fonticon="send" aria-hidden="true">send</mat-icon>
       </button>
@@ -855,6 +871,17 @@ function renderAngularPage(config) {
         <mat-icon fonticon="stop" aria-hidden="true">stop</mat-icon>
       </button>
     </form>
+    <div class="tool-menu" role="menu" data-test-id="tool-menu" hidden>
+      <button type="button" role="menuitem" data-tool="Search Google">Search Google</button>
+      <button type="button" role="menuitem" data-tool="Deep research">Deep research</button>
+      <button type="button" role="menuitem" data-tool="Create image">Create image</button>
+      <button type="button" role="menuitem" data-tool="More tools" data-submenu="more">More tools</button>
+      <button type="button" role="menuitem" data-tool="Try Ultra" data-upsell="true">Try Ultra</button>
+      <button type="button" role="menuitem" data-tool="Create music" disabled>Create music</button>
+    </div>
+    <div class="tool-menu tool-submenu" role="menu" data-test-id="tool-submenu" hidden>
+      <button type="button" role="menuitem" data-tool="Canvas">Canvas</button>
+    </div>
   </main>
 </body>
 </html>`;
@@ -913,9 +940,33 @@ function clientMain() {
   const stopButton = document.querySelector('button[aria-label="Stop response"]');
   const form = document.querySelector("#composer");
 
+  // Optional Gemini UI fixtures: the Angular page carries the Chat/Task
+  // toggle, the "Upload & tools" menu, removable tool chips, the Temporary
+  // Chat banner, the Deep Research plan card and generated media. The React
+  // page has none of them, so every access below is guarded.
+  const surfaceToggle = document.querySelector("[data-test-id='surface-toggle']");
+  const temporaryBanner = document.querySelector("[data-test-id='temporary-chat-banner']");
+  const temporaryExit = document.querySelector("[data-test-id='temporary-exit']");
+  const newChatButton = document.querySelector("[data-test-id='new-chat-button']");
+  const toolMenuButton = document.querySelector(".tool-menu-button");
+  const toolMenu = document.querySelector("[data-test-id='tool-menu']");
+  const toolSubmenu = document.querySelector("[data-test-id='tool-submenu']");
+  const chipHost = document.querySelector("[data-test-id='tool-chips']");
+  const modeLabel = document.querySelector("[data-test-id='mock-mode']");
+
   let active = null;
   let turnCount = 0;
   const state = { prompts: [], streams: [] };
+  // Page-level fixture switches, independent of the HTTP stream scenario:
+  // mode is normal | approval | approval_disabled | media | media_blob,
+  // temporary is off | on | locked.
+  const pageState = {
+    mode: "normal",
+    temporary: "off",
+    clicks: { tools: {}, approvals: { start: 0, edit: 0, cancel: 0, upsell: 0 }, media: { download: 0 } },
+    approvals: [],
+    mediaUrls: []
+  };
 
   function query(name, fallback) {
     const value = new URLSearchParams(location.search).get(name);
@@ -1003,6 +1054,7 @@ function clientMain() {
     return {
       id,
       response,
+      content,
       body: paragraph,
       footer,
       thinking,
@@ -1095,6 +1147,226 @@ function clientMain() {
     active = null;
     state.streams.push({ id: turn.id, outcome, chunks: turn.chunks });
     scrollToEnd();
+  }
+
+  // -------------------------------------------------------------------------
+  // Optional Gemini UI fixtures (tools, Temporary Chat, approval, media)
+  // -------------------------------------------------------------------------
+
+  function setMode(mode) {
+    pageState.mode = typeof mode === "string" && mode ? mode : "normal";
+    if (modeLabel) modeLabel.textContent = pageState.mode;
+    document.body.setAttribute("data-mock-mode", pageState.mode);
+    return pageState.mode;
+  }
+
+  function setTemporary(mode) {
+    const value = mode === true ? "on" : mode === false ? "off" : String(mode || "off");
+    pageState.temporary = value;
+    const on = value !== "off";
+    if (temporaryBanner) temporaryBanner.hidden = !on;
+    if (surfaceToggle) surfaceToggle.hidden = on;
+    if (newChatButton) newChatButton.hidden = !on || value === "locked";
+    if (temporaryExit) temporaryExit.hidden = !on || value === "locked";
+    if (toolMenu) {
+      const deep = toolMenu.querySelector('[data-tool="Deep research"]');
+      if (deep) deep.hidden = on;
+    }
+    document.body.setAttribute("data-temporary", on ? "true" : "false");
+    return value;
+  }
+
+  // New chat discards the temporary conversation instead of saving it, so the
+  // mock clears the history and restores the normal surface toggle.
+  function leaveTemporary() {
+    if (pageState.temporary === "off") return false;
+    if (active) {
+      try {
+        active.controller.abort();
+      } catch (error) {
+        // Nothing to abort.
+      }
+      finish(active.turn, "stopped");
+      active = null;
+    }
+    if (history) history.textContent = "";
+    setTemporary("off");
+    return true;
+  }
+
+  function chipFor(label) {
+    if (!chipHost) return null;
+    const chips = chipHost.querySelectorAll("[data-tool-chip]");
+    for (let index = 0; index < chips.length; index += 1) {
+      if (chips[index].getAttribute("data-tool-chip") === label) return chips[index];
+    }
+    return null;
+  }
+
+  function setTool(label, on) {
+    const existing = chipFor(label);
+    if (on === Boolean(existing)) return Boolean(existing);
+    if (!on) {
+      if (existing) existing.remove();
+      return false;
+    }
+    if (!chipHost) return false;
+    const chip = element("button", "tool-chip");
+    chip.type = "button";
+    chip.setAttribute("data-tool-chip", label);
+    chip.setAttribute("aria-label", "Deselect " + label);
+    chip.appendChild(element("span", "tool-chip-label", label));
+    chip.appendChild(element("span", "tool-chip-close", "\u00d7"));
+    chip.addEventListener("click", () => setTool(label, false));
+    chipHost.appendChild(chip);
+    return true;
+  }
+
+  function chipLabels() {
+    if (!chipHost) return [];
+    const labels = [];
+    const chips = chipHost.querySelectorAll("[data-tool-chip]");
+    for (let index = 0; index < chips.length; index += 1) labels.push(chips[index].getAttribute("data-tool-chip"));
+    return labels;
+  }
+
+  function closeMenus() {
+    if (toolMenu) toolMenu.hidden = true;
+    if (toolSubmenu) toolSubmenu.hidden = true;
+    if (toolMenuButton) toolMenuButton.setAttribute("aria-expanded", "false");
+  }
+
+  function makeMediaUrl() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#1a73e8";
+    context.fillRect(0, 0, 64, 64);
+    context.fillStyle = "#ffffff";
+    context.fillRect(8, 8, 48, 20);
+    context.fillStyle = "#0b57d0";
+    context.fillRect(8, 36, 48, 20);
+    const dataUrl = canvas.toDataURL("image/png");
+    const base64 = dataUrl.split(",")[1] || "";
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    const blob = new Blob([bytes], { type: "image/png" });
+    const url = URL.createObjectURL(blob);
+    pageState.mediaUrls.push(url);
+    return url;
+  }
+
+  function addMedia(turn, options) {
+    const url = makeMediaUrl();
+    const container = document.createElement("single-image");
+    container.className = "generated-image";
+    const image = document.createElement("img");
+    image.className = "image loaded";
+    image.src = url;
+    image.width = 64;
+    image.height = 64;
+    image.alt = "mock generated image";
+    container.appendChild(image);
+    if (!options || options.withButton !== false) {
+      const download = element("button", "media-download", "Download");
+      download.type = "button";
+      download.setAttribute("aria-label", "Download full size image");
+      download.addEventListener("click", () => {
+        pageState.clicks.media.download += 1;
+        // Defer to a page task: the download is then initiated by the page
+        // itself rather than by the extension world's synthetic click.
+        setTimeout(() => {
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = "mock-generated.png";
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        }, 0);
+      });
+      container.appendChild(download);
+    }
+    turn.content.appendChild(container);
+  }
+
+  function removeWidget(widget) {
+    if (widget && widget.parentNode) widget.parentNode.removeChild(widget);
+  }
+
+  function startResearch(turn) {
+    removeWidget(document.querySelector("deep-research-confirmation-widget"));
+    pageState.approvals.push({ at: Date.now(), started: true });
+    const report = element("div", "deep-research-report");
+    report.setAttribute("data-test-id", "deep-research-report");
+    report.appendChild(element("h3", "", "Deep Research report"));
+    report.appendChild(
+      element("p", "", "Mock report: the plan started, sources were reviewed and this is the bounded mock summary."),
+    );
+    if (history) history.appendChild(report);
+    hideThinking(turn);
+    setStreaming(false);
+    active = null;
+  }
+
+  // A plan card that stays on screen (footer never completes) so the driver
+  // surfaces requires_action after its plan grace window.
+  function addPlanTurn(prompt, options) {
+    const turn = createTurn(prompt);
+    active = { turn, controller: new AbortController() };
+    setStreaming(false);
+    const widget = document.createElement("deep-research-confirmation-widget");
+    widget.className = "plan-widget";
+    widget.appendChild(element("div", "plan-title", "Deep Research plan"));
+    widget.appendChild(
+      element(
+        "div",
+        "plan-text",
+        "Research plan for \u201c" + prompt.slice(0, 80) + "\u201d: compare sources, outline the answer, cite the evidence.",
+      ),
+    );
+    const actions = element("div", "plan-actions");
+    const confirm = document.createElement("gem-button");
+    confirm.setAttribute("data-test-id", "confirm-button");
+    const start = element("button", "start-research", "Start research");
+    start.type = "button";
+    start.setAttribute("aria-label", "Start research");
+    if (options && options.startDisabled) start.disabled = true;
+    start.addEventListener("click", () => {
+      pageState.clicks.approvals.start += 1;
+      if (start.disabled) return;
+      startResearch(turn);
+    });
+    confirm.appendChild(start);
+    actions.appendChild(confirm);
+    const edit = element("button", "plan-edit", "Edit plan");
+    edit.type = "button";
+    edit.setAttribute("aria-label", "Edit plan");
+    edit.addEventListener("click", () => {
+      pageState.clicks.approvals.edit += 1;
+    });
+    actions.appendChild(edit);
+    const cancel = element("button", "plan-cancel", "Cancel");
+    cancel.type = "button";
+    cancel.setAttribute("aria-label", "Cancel research plan");
+    cancel.addEventListener("click", () => {
+      pageState.clicks.approvals.cancel += 1;
+      removeWidget(widget);
+      finish(turn, "stopped");
+      active = null;
+    });
+    actions.appendChild(cancel);
+    const upsell = element("button", "plan-upsell", "Upgrade to Deep Research Pro");
+    upsell.type = "button";
+    upsell.setAttribute("aria-label", "Upgrade to Deep Research Pro");
+    upsell.addEventListener("click", () => {
+      pageState.clicks.approvals.upsell += 1;
+    });
+    actions.appendChild(upsell);
+    widget.appendChild(actions);
+    if (history) history.appendChild(widget);
+    return true;
   }
 
   function valueAt(value, path) {
@@ -1300,8 +1572,13 @@ function clientMain() {
     const prompt = text === null || text === undefined ? readPrompt() : String(text);
     if (!prompt.trim() || active) return false;
     clearComposer();
-    const turn = createTurn(prompt);
     state.prompts.push(prompt);
+    const mode = options && options.mode ? options.mode : pageState.mode;
+    if (mode === "approval" || mode === "approval_disabled") {
+      return addPlanTurn(prompt, { startDisabled: mode === "approval_disabled" });
+    }
+    const turn = createTurn(prompt);
+    if (mode === "media" || mode === "media_blob") addMedia(turn, { withButton: mode === "media" });
     const controller = new AbortController();
     active = { turn, controller };
     setStreaming(true);
@@ -1340,6 +1617,12 @@ function clientMain() {
     state.streams.length = 0;
     turnCount = 0;
     if (history) history.textContent = "";
+    if (chipHost) chipHost.textContent = "";
+    closeMenus();
+    setTemporary("off");
+    setMode("normal");
+    pageState.clicks = { tools: {}, approvals: { start: 0, edit: 0, cancel: 0, upsell: 0 }, media: { download: 0 } };
+    pageState.approvals.length = 0;
     const snackbar = document.querySelector("mat-snack-bar-container");
     if (snackbar) snackbar.remove();
     setStreaming(false);
@@ -1357,15 +1640,63 @@ function clientMain() {
     });
   }
 
+  if (toolMenuButton) {
+    toolMenuButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      const open = Boolean(toolMenu && toolMenu.hidden);
+      if (toolMenu) toolMenu.hidden = !open;
+      toolMenuButton.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!open) closeMenus();
+    });
+  }
+  const menuItems = document.querySelectorAll("[role='menu'] [data-tool]");
+  for (let index = 0; index < menuItems.length; index += 1) {
+    menuItems[index].addEventListener("click", () => {
+      const item = menuItems[index];
+      const label = item.getAttribute("data-tool");
+      pageState.clicks.tools[label] = (pageState.clicks.tools[label] || 0) + 1;
+      if (item.getAttribute("data-submenu")) {
+        if (toolSubmenu) toolSubmenu.hidden = false;
+        return;
+      }
+      if (item.disabled || item.getAttribute("data-upsell") === "true") return;
+      setTool(label, !chipFor(label));
+      closeMenus();
+    });
+  }
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeMenus();
+  });
+  if (temporaryExit) temporaryExit.addEventListener("click", () => leaveTemporary());
+  if (newChatButton) newChatButton.addEventListener("click", () => leaveTemporary());
+  const surfaceButtons = surfaceToggle ? surfaceToggle.querySelectorAll("[data-surface]") : [];
+  for (let index = 0; index < surfaceButtons.length; index += 1) {
+    surfaceButtons[index].addEventListener("click", () => {
+      for (let other = 0; other < surfaceButtons.length; other += 1) {
+        surfaceButtons[other].setAttribute("aria-pressed", other === index ? "true" : "false");
+      }
+    });
+  }
+
   window.__mock = {
     send,
     stop: stopActive,
     reset: resetClient,
+    setMode,
+    setTemporary,
+    leaveTemporary,
+    setTool,
     get prompts() { return state.prompts.slice(); },
     get streams() { return state.streams.slice(); },
     get active() { return active ? active.turn.id : null; },
     get scenario() { return currentScenario(); },
-    get framing() { return currentFraming(); }
+    get framing() { return currentFraming(); },
+    get mode() { return pageState.mode; },
+    get temporary() { return pageState.temporary !== "off"; },
+    get chips() { return chipLabels(); },
+    get clicks() { return JSON.parse(JSON.stringify(pageState.clicks)); },
+    get approvals() { return pageState.approvals.slice(); },
+    get mediaUrls() { return pageState.mediaUrls.slice(); }
   };
 }
 
@@ -1552,6 +1883,72 @@ mat-snack-bar-container {
   padding: 6px 10px;
   background: transparent;
   color: #8ab4f8;
+}
+.mock-toolbar { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.mock-mode { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+.surface-toggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
+.surface-toggle button {
+  font: inherit; font-size: 13px; cursor: pointer; border: 0; border-radius: 999px;
+  padding: 4px 12px; background: transparent; color: var(--muted);
+}
+.surface-toggle button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.temporary-banner {
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+  border: 1px dashed var(--line); border-radius: 10px; background: #fffbea; color: #7a5d00;
+}
+.temporary-banner button, .new-chat {
+  font: inherit; cursor: pointer; border: 1px solid var(--line); border-radius: 999px;
+  padding: 4px 12px; background: var(--panel); color: var(--ink);
+}
+.tool-menu {
+  position: absolute; left: 20px; bottom: 88px; z-index: 20; min-width: 240px;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(60, 64, 67, 0.18);
+}
+.tool-menu [role="menuitem"] {
+  font: inherit; text-align: left; cursor: pointer; border: 0; border-radius: 8px;
+  padding: 8px 12px; background: transparent; color: var(--ink);
+}
+.tool-menu [role="menuitem"]:hover { background: #eef1f5; }
+.tool-menu [role="menuitem"][disabled] { color: var(--muted); cursor: default; }
+.tool-submenu { left: 220px; bottom: 180px; }
+.tool-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.tool-chip {
+  font: inherit; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid #c6dafc; border-radius: 999px; padding: 4px 10px;
+  background: var(--accent-soft); color: var(--accent);
+}
+.tool-chip-close { font-size: 14px; line-height: 1; }
+.tool-menu-button {
+  font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel);
+  color: var(--ink); border-radius: 999px; width: 44px; height: 44px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.plan-widget {
+  display: block; border: 1px solid #c6dafc; border-radius: 14px; padding: 14px 16px;
+  background: #f3f7ff; display: flex; flex-direction: column; gap: 10px;
+}
+.plan-title { font-weight: 600; color: var(--accent); }
+.plan-text { color: var(--ink); line-height: 1.5; }
+.plan-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.plan-actions button {
+  font: inherit; cursor: pointer; border: 1px solid var(--line); border-radius: 999px;
+  padding: 6px 14px; background: var(--panel); color: var(--ink);
+}
+.plan-actions button.start-research { background: var(--accent); border-color: var(--accent); color: #fff; }
+.plan-actions button.start-research[disabled] { opacity: 0.5; cursor: default; }
+.plan-actions button.plan-upsell { color: var(--muted); }
+.deep-research-report {
+  display: block; border: 1px solid var(--line); border-radius: 14px; padding: 16px;
+  background: var(--panel); line-height: 1.5;
+}
+.single-image, .generated-image { display: inline-flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.single-image img, .generated-image img { display: block; border-radius: 10px; border: 1px solid var(--line); }
+.media-download {
+  font: inherit; font-size: 13px; cursor: pointer; align-self: flex-start;
+  border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+  background: var(--panel); color: var(--ink);
 }
 `;
 

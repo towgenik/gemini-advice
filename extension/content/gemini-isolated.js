@@ -29,6 +29,40 @@
  *     every late result is ignored. The terminal GA_EVENT for a cancelled job
  *     is an error event with code "cancelled" - never a result event.
  *
+ *   {type: "GA_APPROVE", jobId, intentId, action, approvalKind, surface,
+ *    seqBase, deadlineAt?, maxAnswerBytes?}
+ *     action: "approve" | "reject"
+ *     Reattaches an observation session to an existing job without touching
+ *     the composer: locate the pending plan / task approval control, click it
+ *     at most once (or record alreadyRunning / startDisabled), reply, then
+ *     observe on the same job id with seq continuing from seqBase.
+ *     Immediate reply:
+ *       {ok: true, accepted: true, clicked, alreadyRunning, startDisabled,
+ *        host, rejected?}
+ *       {ok: false, error: {code, message, retryable, activeJobId?}}
+ *     Intent ids are deduped for the driver lifetime: a repeat never clicks
+ *     again. A reject never clicks a start-like control.
+ *
+ *   {type: "GA_DETACH", jobId}
+ *     Reply: {ok: true, detached: true|false}
+ *     Stops a lingering observation without touching Gemini and without
+ *     emitting a terminal event.
+ *
+ *   Media capture handshake (only when params.captureMedia was true):
+ *   {type: "GA_MEDIA_PREPARE", jobId, deadlineMs, slots:[{i,url,kind,mime?,
+ *      alt?,width?,height?,mode:"download"|"blob"|"skip"}]}
+ *     -> {ok: true, token, deadlineAt, slots: [{i, mode}]} | {ok:false, error}
+ *   {type: "GA_MEDIA_BLOB", token, i, mime, bytes, dataBase64}
+ *     -> {ok: true, bytes, sha256?} | {ok: false, error}
+ *   {type: "GA_MEDIA_WAIT", token, timeoutMs}
+ *     -> {ok: true, media: [{i, ok, kind?, path?, mime?, width?, height?,
+ *                            bytes?, sha256?} | {i, ok:false, flag}],
+ *         flags: [string]}
+ *   {type: "GA_MEDIA_RELEASE", token, cancel}
+ *     -> {ok: true, cancelled?}
+ *     Content only reads same-origin blob bytes and clicks Gemini's own
+ *     download controls; it never reads cookies, tokens or account identity.
+ *
  *   {type: "GA_PING"}
  *     Reply: {ok: true, health: {
  *       url, surface, editorKind, temporaryChat, stopVisible,
@@ -88,6 +122,7 @@
  *   context          string  extra caller context appended to the prompt
  *   tools            [string] tool menu labels (Search Google, Deep research,
  *                             Canvas, Create image/video/music, Guided learning)
+ *   captureMedia     boolean: opt in to materializing generated media
  *   files            [{name, mime, dataBase64}]  attachments
  *   attachments      same shape as files
  *   inlineText       boolean: inline text/* attachments into the prompt instead
@@ -186,8 +221,31 @@
   // Grace given to a Deep Research plan card to auto-start before it is
   // surfaced as requires_action. The live proof saw the card auto-start
   // without a click, so a card that is still there after this window needs a
-  // human (or an explicit approve tool that does not exist yet).
+  // human (or an explicit approve request).
   const PLAN_GRACE_MS = 5000;
+  // A reattached approval observation gets a longer window: the plan may still
+  // be starting after the click, and the agent already decided once.
+  const APPROVAL_START_GRACE_MS = 30000;
+
+  const TOOL_ATTEMPTS = 2;
+  const TOOL_TOTAL_MS = 40000;
+  const TOOL_DEADLINE_RESERVE_MS = 15000;
+
+  const MEDIA_MAX_SLOTS = 8;
+  const MEDIA_BLOB_CAP_BYTES = Object.freeze({
+    image: 8 * 1024 * 1024,
+    video: 16 * 1024 * 1024,
+    audio: 16 * 1024 * 1024
+  });
+  const MEDIA_MAX_PER_JOB_BYTES = 24 * 1024 * 1024;
+  const MEDIA_TIMEOUT_MS = Object.freeze({
+    image: 30000,
+    video: 120000,
+    audio: 60000,
+    hard: 180000
+  });
+  const MEDIA_DEADLINE_MARGIN_MS = 5000;
+  const MEDIA_MENU_WAIT_MS = 1500;
 
   const TIMEOUTS = Object.freeze({
     surfaceMs: 5000,
@@ -199,6 +257,14 @@
     sendAcceptMs: 15000,
     stopClearMs: 15000,
     chipVerifyMs: 10000,
+    toolMenuMs: 5000,
+    toolSubmenuMs: 3000,
+    toolVerifyMs: 10000,
+    temporaryChatSettleMs: 1500,
+    temporaryChatExitMs: 5000,
+    temporaryChatFreshMs: 5000,
+    mediaPrepareMs: 5000,
+    mediaWaitSlackMs: 1000,
     settleBudgetMs: 10000,
     settleWindowMs: 1200,
     hiddenSettleWindowMs: 3000,
@@ -627,6 +693,73 @@
     }
   }
 
+  // Promise wrapper over runtime.sendMessage for request/response messages
+  // (media capture handshake). One-shot timeout and abort, never polling.
+  function requestRuntimeMessage(env, payload, options) {
+    const opts = isObject(options) ? options : {};
+    const timeoutMs = isFiniteNumber(opts.timeoutMs) ? Math.max(0, opts.timeoutMs) : 5000;
+    const signal = opts.signal || null;
+    return new Promise(function (resolve) {
+      const runtime = getRuntime(env);
+      if (!runtime || !isFunction(runtime.sendMessage)) {
+        resolve({ok: false, reason: 'unavailable'});
+        return;
+      }
+      if (signal && signal.aborted) {
+        resolve({ok: false, reason: 'aborted'});
+        return;
+      }
+      let done = false;
+      let timer = null;
+      function onAbort() {
+        settle({ok: false, reason: 'aborted'});
+      }
+      function settle(value) {
+        if (done) return;
+        done = true;
+        if (timer !== null) clearTimer(env, timer);
+        if (signal && isFunction(signal.removeEventListener)) signal.removeEventListener('abort', onAbort);
+        resolve(value === undefined ? null : value);
+      }
+      if (signal && isFunction(signal.addEventListener)) signal.addEventListener('abort', onAbort);
+      const timerFn = getTimer(env, 'setTimeout');
+      if (timerFn) {
+        timer = timerFn(function () {
+          settle({ok: false, reason: 'timeout'});
+        }, timeoutMs);
+      }
+      try {
+        if (isPromiseStyleRuntime(env)) {
+          // Firefox browser.* style: no callback argument.
+          const maybePromise = runtime.sendMessage(payload);
+          if (maybePromise && isFunction(maybePromise.then)) {
+            maybePromise.then(
+              function (response) { settle(response); },
+              function () { settle({ok: false, reason: 'unavailable'}); }
+            );
+          } else {
+            settle(maybePromise);
+          }
+        } else {
+          const maybePromise = runtime.sendMessage(payload, function (response) {
+            // Read lastError so Chrome does not log an unchecked error; a
+            // missing receiver is a terminal "unavailable" for this request.
+            const lastError = runtime.lastError;
+            settle(lastError ? {ok: false, reason: 'unavailable'} : response);
+          });
+          if (maybePromise && isFunction(maybePromise.then)) {
+            maybePromise.then(
+              function (response) { settle(response); },
+              function () { settle({ok: false, reason: 'unavailable'}); }
+            );
+          }
+        }
+      } catch (_) {
+        settle({ok: false, reason: 'unavailable'});
+      }
+    });
+  }
+
   function emitEvent(job, event) {
     if (!job || job.finished || !event) return false;
     job.seq += 1;
@@ -785,7 +918,19 @@
       errorBaseline: [],
       flags: [],
       docListeners: [],
-      requestEvaluate: null
+      requestEvaluate: null,
+      // Reattached approval session (GA_APPROVE): same job id and sequence,
+      // fresh baseline, no composer interaction.
+      reattach: false,
+      approval: null,
+      deepResearchSeen: false,
+      reportFingerprint: null,
+      reportStableSince: null,
+      terminalPending: false,
+      insertStarted: false,
+      captureMedia: false,
+      toolVerified: Object.create(null),
+      tempExitAttempted: false
     };
   }
 
@@ -831,6 +976,9 @@
       !(isFiniteNumber(params.maxAnswerBytes) && params.maxAnswerBytes > 0)
     ) {
       return invalid('maxAnswerBytes must be a positive number');
+    }
+    if (params.captureMedia !== undefined && params.captureMedia !== null && typeof params.captureMedia !== 'boolean') {
+      return invalid('captureMedia must be a boolean');
     }
     const files = normalizeBase64Records(params.files, params.attachments);
     if (!files.ok) return invalid(files.message);
@@ -1129,18 +1277,30 @@
     const out = [];
     if (!Array.isArray(list)) return out;
     const seen = new Set();
-    for (let index = 0; index < list.length; index += 1) {
+    for (let index = 0; index < list.length && out.length < 20; index += 1) {
       const item = list[index];
       if (!isObject(item)) continue;
-      const url = asString(item.url);
       const kind = asString(item.kind) || 'media';
-      if (!url || seen.has(kind + '|' + url)) continue;
-      seen.add(kind + '|' + url);
-      const entry = {kind: kind, url: url};
-      if (typeof item.alt === 'string' && item.alt) entry.alt = item.alt;
-      if (isFiniteNumber(item.width) && item.width > 0) entry.width = item.width;
-      if (isFiniteNumber(item.height) && item.height > 0) entry.height = item.height;
-      if (typeof item.mime === 'string' && item.mime) entry.mime = item.mime;
+      const path = asString(item.path);
+      const url = path ? '' : asString(item.url);
+      if (!path && !url) continue;
+      const key = kind + '|' + (path || url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      // A captured entry is path metadata only: its remote URL is dropped.
+      const entry = path ? {kind: kind, path: path} : {kind: kind, url: url};
+      if (path) {
+        if (typeof item.mime === 'string' && item.mime) entry.mime = item.mime.slice(0, 128);
+        if (isFiniteNumber(item.width) && item.width > 0) entry.width = item.width;
+        if (isFiniteNumber(item.height) && item.height > 0) entry.height = item.height;
+        if (isFiniteNumber(item.bytes) && item.bytes >= 0) entry.bytes = Math.floor(item.bytes);
+        if (typeof item.sha256 === 'string' && /^[0-9a-f]{64}$/.test(item.sha256)) entry.sha256 = item.sha256;
+      } else {
+        if (typeof item.alt === 'string' && item.alt) entry.alt = item.alt;
+        if (isFiniteNumber(item.width) && item.width > 0) entry.width = item.width;
+        if (isFiniteNumber(item.height) && item.height > 0) entry.height = item.height;
+        if (typeof item.mime === 'string' && item.mime) entry.mime = item.mime;
+      }
       out.push(entry);
     }
     return out;
@@ -1151,6 +1311,12 @@
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
     let host = snapshot && snapshot.host ? snapshot.host : null;
+    // A Deep Research report can live in a Canvas-style immersive panel
+    // instead of a normal assistant turn. When completion was decided on the
+    // report, the report is the authoritative host even if an older turn exists.
+    if ((!host || (snapshot && snapshot.reportPreferred === true)) && snapshot && snapshot.reportHost) {
+      host = snapshot.reportHost;
+    }
     if (!host && job.surface === 'task' && selectors && isFunction(selectors.getTaskReport) && doc) {
       try {
         host = selectors.getTaskReport(doc);
@@ -1158,7 +1324,7 @@
         host = null;
       }
     }
-    if (!host) return {answer: '', citations: [], media: [], truncated: false, flags: flags};
+    if (!host) return {answer: '', citations: [], media: [], mediaHandles: [], truncated: false, flags: flags};
 
     const extract = getExtractApi(job.env);
     if (!extract || !isFunction(extract.extractAnswer)) {
@@ -1167,6 +1333,7 @@
         answer: typeof host.textContent === 'string' ? host.textContent.trim() : '',
         citations: [],
         media: [],
+        mediaHandles: [],
         truncated: false,
         flags: flags
       };
@@ -1174,16 +1341,16 @@
 
     let result = null;
     try {
-      const options = isFiniteNumber(job.params && job.params.maxAnswerBytes)
-        ? {maxBytes: job.params.maxAnswerBytes}
-        : undefined;
-      result = extract.extractAnswer(host, options);
+      const options = {};
+      if (isFiniteNumber(job.params && job.params.maxAnswerBytes)) options.maxBytes = job.params.maxAnswerBytes;
+      if (job.captureMedia) options.includeMediaHandles = true;
+      result = extract.extractAnswer(host, Object.keys(options).length ? options : undefined);
     } catch (_) {
       result = null;
     }
     if (!result) {
       uniquePush(flags, 'extract_failed');
-      return {answer: '', citations: [], media: [], truncated: false, flags: flags};
+      return {answer: '', citations: [], media: [], mediaHandles: [], truncated: false, flags: flags};
     }
 
     let answer = typeof result.markdown === 'string' && result.markdown ? result.markdown : '';
@@ -1196,36 +1363,71 @@
       answer: answer,
       citations: sanitizeCitations(result.citations),
       media: sanitizeMedia(result.media),
+      mediaHandles: job.captureMedia && Array.isArray(result.mediaHandles) ? result.mediaHandles : [],
       truncated: result.truncated === true,
       flags: flags
     };
   }
 
-  function finishComplete(job, snapshot) {
-    emitState(job, 'extracting', 'extract');
-    const extracted = extractFromSnapshot(job, snapshot);
-    const flags = job.flags.slice();
-    for (let index = 0; index < extracted.flags.length; index += 1) uniquePush(flags, extracted.flags[index]);
-    if (extracted.truncated) uniquePush(flags, 'truncated');
-    if (!job.mainAdvisory.events && !job.mainAdvisory.ready) uniquePush(flags, 'main_world_unavailable');
-    if (job.mainAdvisory.events) uniquePush(flags, 'stream_advisory');
-    if (extracted.media.length) uniquePush(flags, 'media_url_only');
-    if (snapshot && snapshot.hidden === true && snapshot.mainAdvisoryComplete !== true) {
-      // Hidden tab completed on strong DOM evidence (footer + toolbar + settle),
-      // not on a decoded network terminal marker.
-      uniquePush(flags, 'hidden_settled_by_dom');
+  // Terminal wrapper: extraction + media capture are asynchronous, but only
+  // one terminal may ever start for a job.
+  function beginTerminal(job) {
+    if (!job || job.finished || job.terminalPending) return false;
+    job.terminalPending = true;
+    return true;
+  }
+
+  function endTerminal(job) {
+    if (job) job.terminalPending = false;
+  }
+
+  async function finishComplete(job, snapshot) {
+    if (!beginTerminal(job)) return;
+    try {
+      emitState(job, 'extracting', 'extract');
+      const extracted = extractFromSnapshot(job, snapshot);
+      if (job.captureMedia) {
+        try {
+          await captureGeneratedMedia(job, extracted);
+        } catch (_) {
+          uniquePush(job.flags, 'media_capture_failed');
+        }
+      }
+      if (job.cancelled) {
+        finishCancelled(job);
+        return;
+      }
+      const flags = job.flags.slice();
+      for (let index = 0; index < extracted.flags.length; index += 1) uniquePush(flags, extracted.flags[index]);
+      if (extracted.truncated) uniquePush(flags, 'truncated');
+      if (!job.mainAdvisory.events && !job.mainAdvisory.ready) uniquePush(flags, 'main_world_unavailable');
+      if (job.mainAdvisory.events) uniquePush(flags, 'stream_advisory');
+      // URL-only is honest only for entries that still lack a captured path.
+      const hasUrlOnly = extracted.media.some(function (entry) { return !entry || !entry.path; });
+      if (hasUrlOnly) uniquePush(flags, 'media_url_only');
+      if (snapshot && snapshot.hidden === true && snapshot.mainAdvisoryComplete !== true) {
+        // Hidden tab completed on strong DOM evidence (footer + toolbar + settle),
+        // not on a decoded network terminal marker.
+        uniquePush(flags, 'hidden_settled_by_dom');
+      }
+      const hasContent = !!extracted.answer || extracted.media.length > 0;
+      if (!hasContent) uniquePush(flags, 'empty_answer');
+      finishResult(job, {
+        state: hasContent ? 'complete' : 'partial',
+        answer: extracted.answer,
+        citations: extracted.citations,
+        media: extracted.media,
+        flags: flags,
+        partial: !hasContent,
+        truncated: extracted.truncated
+      });
+    } catch (_) {
+      if (!job.finished) {
+        finishError(job, 'internal_error', 'unexpected failure extracting the answer', {retryable: false});
+      }
+    } finally {
+      endTerminal(job);
     }
-    const hasContent = !!extracted.answer || extracted.media.length > 0;
-    if (!hasContent) uniquePush(flags, 'empty_answer');
-    finishResult(job, {
-      state: hasContent ? 'complete' : 'partial',
-      answer: extracted.answer,
-      citations: extracted.citations,
-      media: extracted.media,
-      flags: flags,
-      partial: !hasContent,
-      truncated: extracted.truncated
-    });
   }
 
   function finishPartial(job, snapshot, reason) {
@@ -1235,6 +1437,7 @@
     uniquePush(flags, 'partial');
     if (reason) uniquePush(flags, reason);
     if (extracted.truncated) uniquePush(flags, 'truncated');
+    if (extracted.media.some(function (entry) { return !entry || !entry.path; })) uniquePush(flags, 'media_url_only');
     finishResult(job, {
       state: 'partial',
       answer: extracted.answer,
@@ -1298,6 +1501,7 @@
       const flags = job.flags.slice();
       uniquePush(flags, 'timed_out');
       uniquePush(flags, 'partial');
+      if (extracted.media.some(function (entry) { return !entry || !entry.path; })) uniquePush(flags, 'media_url_only');
       finishResult(job, {
         state: 'partial',
         answer: extracted.answer,
@@ -1472,6 +1676,23 @@
     // A plan card that was already on screen before this prompt was sent is
     // not this turn's gate.
     const planPresent = !!(plan && plan.present === true) && job.planBaselinePresent !== true;
+    if (planPresent) job.deepResearchSeen = true;
+
+    const reportHost = selectors && isFunction(selectors.getDeepResearchReport)
+      ? safeFind(selectors.getDeepResearchReport, doc)
+      : null;
+    const reportTextLen = reportHost && typeof reportHost.textContent === 'string' ? reportHost.textContent.length : 0;
+    let reportFingerprint = null;
+    if (reportHost) {
+      if (completion && isFunction(completion.fingerprintTurn)) {
+        try {
+          reportFingerprint = completion.fingerprintTurn(reportHost);
+        } catch (_) {
+          reportFingerprint = null;
+        }
+      }
+      if (!reportFingerprint) reportFingerprint = 'ga-report:' + reportTextLen;
+    }
 
     const hidden = doc.visibilityState === 'hidden';
     const footerComplete = !!(footer && selectors && isFunction(selectors.footerIsComplete) && safeBoolean(selectors.footerIsComplete, footer));
@@ -1515,6 +1736,12 @@
       planPresent: planPresent,
       planStartEnabled: !!(plan && plan.startEnabled === true),
       planText: plan && typeof plan.planText === 'string' ? plan.planText : '',
+      planButton: plan && plan.startButton ? plan.startButton : null,
+      planCancelButton: plan && plan.cancelButton ? plan.cancelButton : null,
+      reportHost: reportHost,
+      reportPresent: !!reportHost,
+      reportTextLen: reportTextLen,
+      reportFingerprint: reportFingerprint,
       now: now
     };
   }
@@ -1628,21 +1855,47 @@
     // Deep Research plan gate (ordinary chat UI). A plan that auto-starts
     // keeps running; one that stays on screen past the grace window is a
     // human decision and must be surfaced instead of burning the deadline.
+    // A reattached approval observation gets a longer grace: the click or the
+    // auto-start may still be taking effect.
     if (snapshot.planPresent) {
       if (snapshot.stopVisible || snapshot.textLen > 0) {
         // Research started (auto-start or a human click): keep watching.
         job.planSeenAt = null;
       } else {
         if (!isFiniteNumber(job.planSeenAt)) job.planSeenAt = snapshot.now;
-        if (snapshot.now - job.planSeenAt >= PLAN_GRACE_MS) {
-          finishRequiresAction(job, snapshot, {
-            kind: job.surface === 'task' ? 'task_approval' : 'deep_research_plan',
-            action: 'start_research',
-            startEnabled: snapshot.planStartEnabled === true,
-            autoStart: false,
-            plan: snapshot.planText || null
-          });
-          return true;
+        const graceMs = job.reattach ? APPROVAL_START_GRACE_MS : PLAN_GRACE_MS;
+        if (
+          job.reattach &&
+          job.approval &&
+          job.approval.action === 'approve' &&
+          job.approval.clicked !== true &&
+          snapshot.planStartEnabled &&
+          snapshot.planButton
+        ) {
+          // The Start control became enabled during the grace window: click it
+          // exactly once (the clicked flag is the guard).
+          if (clickElement(snapshot.planButton)) {
+            job.approval.clicked = true;
+            job.approval.clickedAt = snapshot.now;
+            uniquePush(job.flags, 'approval_clicked_late');
+            job.planSeenAt = snapshot.now;
+          }
+        }
+        if (snapshot.now - job.planSeenAt >= graceMs) {
+          if (job.reattach && !snapshot.planStartEnabled) {
+            // Auto-start is Gemini's prerogative: keep observing, never
+            // re-surface every few seconds.
+          } else {
+            if (job.reattach) uniquePush(job.flags, 'approval_not_effective');
+            finishRequiresAction(job, snapshot, {
+              kind: job.surface === 'task' ? 'task_approval' : 'deep_research_plan',
+              action: 'start_research',
+              startEnabled: snapshot.planStartEnabled === true,
+              autoStart: false,
+              plan: snapshot.planText || null
+            });
+            return true;
+          }
         }
       }
     } else if (job.planSeenAt !== null) {
@@ -1690,6 +1943,22 @@
         return true;
       }
     }
+
+    // Deep Research report fallback: a Canvas-style immersive panel is not a
+    // normal assistant turn, so it has no footer/toolbar conjunction. It is
+    // complete when it is present, nothing is running, and its fingerprint has
+    // been stable over the settle window.
+    const researchLikely = job.surface === 'task' || job.deepResearchSeen === true;
+    if (researchLikely && snapshot.reportPresent && !snapshot.stopVisible && !snapshot.progress && snapshot.reportTextLen > 0) {
+      if (job.reportFingerprint !== snapshot.reportFingerprint) {
+        job.reportFingerprint = snapshot.reportFingerprint;
+        job.reportStableSince = snapshot.now;
+      } else if (isFiniteNumber(job.reportStableSince) && snapshot.now - job.reportStableSince >= settleWindowMs(job)) {
+        snapshot.reportPreferred = true;
+        finishComplete(job, snapshot);
+        return true;
+      }
+    }
     return false;
   }
 
@@ -1710,6 +1979,15 @@
       }
     }
     return doc ? doc.documentElement || doc : null;
+  }
+
+  // The report panel may be static (no more mutations), so its stability needs
+  // a one-shot settle timer of its own.
+  function shouldTrackReport(job, snapshot) {
+    if (!snapshot || !snapshot.reportPresent) return false;
+    if (job.surface !== 'task' && job.deepResearchSeen !== true) return false;
+    if (snapshot.stopVisible || snapshot.progress) return false;
+    return snapshot.reportTextLen > 0;
   }
 
   function startCompletionWatch(job) {
@@ -1800,6 +2078,10 @@
 
       // A static plan card may not produce another mutation, so the grace
       // window needs its own one-shot timer (never a repeating poll).
+      function planGraceMs() {
+        return job.reattach ? APPROVAL_START_GRACE_MS : PLAN_GRACE_MS;
+      }
+
       function armPlanCheck(delay) {
         if (!timerFn) return;
         clearPlanTimer();
@@ -1812,9 +2094,13 @@
           const outcome = evaluateNow();
           if (handle(outcome.snapshot, outcome.evaluation)) return;
           if (outcome.snapshot.planPresent && isFiniteNumber(job.planSeenAt)) {
-            armPlanCheck(Math.max(200, PLAN_GRACE_MS - (outcome.snapshot.now - job.planSeenAt)));
+            const grace = planGraceMs();
+            const elapsed = outcome.snapshot.now - job.planSeenAt;
+            // After the grace expired the observation is mutation-driven; a
+            // re-armed 200 ms timer would be a poll loop.
+            if (elapsed < grace) armPlanCheck(Math.max(200, grace - elapsed));
           }
-        }, Math.max(200, isFiniteNumber(delay) ? delay : PLAN_GRACE_MS));
+        }, Math.max(200, isFiniteNumber(delay) ? delay : planGraceMs()));
       }
 
       function evaluateNow() {
@@ -1862,8 +2148,9 @@
           }
           armSettle(settleWindowMs(job));
         }
-        if (outcome.snapshot.planPresent) armPlanCheck(PLAN_GRACE_MS);
+        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs());
         else clearPlanTimer();
+        if (shouldTrackReport(job, outcome.snapshot)) armSettle(settleWindowMs(job));
       }
 
       function retarget() {
@@ -1907,8 +2194,9 @@
           job.settlingSince = null;
           if (outcome.snapshot.footerComplete && outcome.snapshot.toolbarNonEmpty) armSettle(settleWindowMs(job));
         }
-        if (outcome.snapshot.planPresent) armPlanCheck(PLAN_GRACE_MS);
+        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs());
         else clearPlanTimer();
+        if (shouldTrackReport(job, outcome.snapshot)) armSettle(settleWindowMs(job));
       }
 
       // One-shot coalescing: a burst of mutations schedules exactly one
@@ -1972,7 +2260,8 @@
       const initial = evaluateNow();
       if (handle(initial.snapshot, initial.evaluation)) return;
       if (initial.evaluation.state === 'settling') armSettle(settleWindowMs(job));
-      if (initial.snapshot.planPresent) armPlanCheck(PLAN_GRACE_MS);
+      if (initial.snapshot.planPresent) armPlanCheck(planGraceMs());
+      if (shouldTrackReport(job, initial.snapshot)) armSettle(settleWindowMs(job));
     });
   }
 
@@ -2015,12 +2304,25 @@
 
     if (wanted === 'task') {
       if (temporary) {
-        return {
-          ok: false,
-          code: 'temporary_chat_requires_new_chat',
-          message: 'Task mode is not available in Temporary Chat',
-          retryable: false
-        };
+        // The no-toggle heuristic is also true while a normal new chat is
+        // still rendering. Wait once, bounded, for the toggle/indicator to
+        // prove the page normal before trusting the guess.
+        let temporaryConfirmed = true;
+        if (isFunction(selectors.temporaryChatEvidence) && selectors.temporaryChatEvidence(doc) === 'heuristic') {
+          const settled = await waitFor(job, function () {
+            const next = selectors.temporaryChatEvidence(doc);
+            return next === 'none' || next === 'explicit' || next === 'url' ? next : false;
+          }, {timeoutMs: TIMEOUTS.temporaryChatSettleMs});
+          if (settled.ok && settled.value === 'none') temporaryConfirmed = false;
+        }
+        if (temporaryConfirmed) {
+          return {
+            ok: false,
+            code: 'temporary_chat_requires_new_chat',
+            message: 'Task mode is not available in Temporary Chat',
+            retryable: false
+          };
+        }
       }
       if (!isFunction(selectors.findSurfaceSwitch) || !safeFind(selectors.findSurfaceSwitch, doc)) {
         return {ok: false, code: 'task_unsupported', message: 'Task mode toggle is not available on this page', retryable: false};
@@ -2336,40 +2638,332 @@
     return out;
   }
 
-  async function openToolMenu(job) {
+  function toolBudgetMs(job) {
+    return Math.max(0, Math.min(TOOL_TOTAL_MS, remainingHardMs(job) - TOOL_DEADLINE_RESERVE_MS));
+  }
+
+  function ariaExpanded(el) {
+    return getAttribute(el, 'aria-expanded') === 'true';
+  }
+
+  function strictToolMenuItems(selectors, doc) {
+    if (!selectors || !doc || !isFunction(selectors.toolMenuItems)) return [];
+    try {
+      return selectors.toolMenuItems(doc) || [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function waitForToolMenuClosed(job, timeoutMs) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    await waitFor(job, function () {
+      return strictToolMenuItems(selectors, doc).length === 0;
+    }, {timeoutMs: Math.max(200, timeoutMs)});
+  }
+
+  // Evidence-based open: wait for the button, click at most twice, accept a
+  // strict tool-menu overlay or aria-expanded as proof, Escape between tries.
+  async function openToolMenu(job, budgetMs) {
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
     if (!selectors || !doc || !isFunction(selectors.toolMenuButton) || !isFunction(selectors.toolMenuItems)) {
       return {ok: false, reason: 'selector_unavailable'};
     }
-    const button = safeFind(selectors.toolMenuButton, doc);
-    if (!button) return {ok: false, reason: 'menu_button_missing'};
-    if (!clickElement(button)) return {ok: false, reason: 'menu_button_unclickable'};
-    const opened = await waitFor(job, function () {
-      try {
-        return selectors.toolMenuItems(doc).length > 0;
-      } catch (_) {
-        return false;
-      }
-    }, {timeoutMs: TIMEOUTS.modeMs});
-    if (!opened.ok) {
-      pressEscape(job);
-      return {ok: false, reason: opened.reason === 'aborted' ? 'aborted' : 'menu_not_found'};
+    let budget = isFiniteNumber(budgetMs) ? Math.max(0, budgetMs) : toolBudgetMs(job);
+
+    // A stale overlay (mode menu, previous tool menu) would make the first
+    // click close it instead of opening the tool menu.
+    let openItems = [];
+    try {
+      openItems = selectors.toolMenuItems(doc, {diagnostic: true}) || [];
+    } catch (_) {
+      openItems = [];
     }
-    return {ok: true, button: button};
+    if (openItems.length > 0) {
+      pressEscape(job);
+      await waitForToolMenuClosed(job, Math.min(1000, budget));
+    }
+
+    const buttonWait = await waitFor(job, function () {
+      return safeFind(selectors.toolMenuButton, doc) || false;
+    }, {timeoutMs: Math.min(TIMEOUTS.toolMenuMs, budget)});
+    if (!buttonWait.ok) {
+      return {ok: false, reason: buttonWait.reason === 'aborted' ? 'aborted' : 'menu_button_missing'};
+    }
+    const button = buttonWait.value;
+    budget = Math.max(0, budget - TIMEOUTS.toolMenuMs);
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (job.finished || job.signal.aborted) return {ok: false, reason: 'aborted'};
+      if (budget <= 500) return {ok: false, reason: 'deadline'};
+      if (!clickElement(button)) return {ok: false, reason: 'menu_button_unclickable'};
+      const opened = await waitFor(job, function () {
+        return strictToolMenuItems(selectors, doc).length > 0 || ariaExpanded(button);
+      }, {timeoutMs: Math.min(TIMEOUTS.toolMenuMs, budget)});
+      if (opened.ok) return {ok: true, button: button};
+      if (opened.reason === 'aborted') return {ok: false, reason: 'aborted'};
+      pressEscape(job);
+      await waitForToolMenuClosed(job, Math.min(1000, budget));
+      budget = Math.max(0, budget - TIMEOUTS.toolMenuMs);
+    }
+    return {ok: false, reason: 'menu_not_found'};
   }
 
-  function closeToolMenu(job, button) {
+  async function closeToolMenu(job, button) {
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
     if (!selectors || !doc) return;
-    if (button && isConnected(button)) clickElement(button);
+    if (strictToolMenuItems(selectors, doc).length === 0) return;
+    // Only click the toggle when it says it is open; otherwise a click could
+    // reopen the menu. Escape is the safe close.
+    if (button && isConnected(button) && ariaExpanded(button)) clickElement(button);
     else pressEscape(job);
-    try {
-      if (isFunction(selectors.toolMenuItems) && selectors.toolMenuItems(doc).length) pressEscape(job);
-    } catch (_) {
-      // Closing is best effort; the next wait is bounded anyway.
+    await waitForToolMenuClosed(job, 1000);
+    if (strictToolMenuItems(selectors, doc).length > 0) pressEscape(job);
+  }
+
+  // One tool, at most two clicks. A second click is only allowed after a fresh
+  // menu read proves the item is OFF; an unreadable state fails closed.
+  async function activateTool(job, tool, budgetMs) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc) return {ok: false, reason: 'selector_unavailable'};
+    const spec = isFunction(selectors.resolveToolSpec) ? selectors.resolveToolSpec(tool) : null;
+    const deadlineAt = nowOf(job.env) + (isFiniteNumber(budgetMs) ? Math.max(0, budgetMs) : toolBudgetMs(job));
+    const remaining = function () {
+      return Math.max(0, deadlineAt - nowOf(job.env));
+    };
+
+    for (let attempt = 1; attempt <= TOOL_ATTEMPTS; attempt += 1) {
+      if (job.finished || job.signal.aborted) return {ok: false, aborted: true};
+      if (remaining() <= 500) return {ok: false, reason: 'deadline'};
+      if (isFunction(selectors.isToolActive)) {
+        try {
+          if (selectors.isToolActive(doc, tool)) {
+            job.toolVerified[tool] = 'chip';
+            return {ok: true, via: 'chip'};
+          }
+        } catch (_) {
+          // Fall through to the menu.
+        }
+      }
+
+      const opened = await openToolMenu(job, Math.min(remaining(), TIMEOUTS.toolMenuMs * 2));
+      if (!opened.ok) return {ok: false, reason: opened.reason};
+      if (attempt > 1) uniquePush(job.flags, 'tool_retried');
+
+      // Already on? The checked state is positive evidence, never a guess.
+      const before = isFunction(selectors.toolMenuItemState)
+        ? selectors.toolMenuItemState(doc, tool)
+        : {found: false, checked: false};
+      if (before.found && before.checked) {
+        await closeToolMenu(job, opened.button);
+        job.toolVerified[tool] = 'checked';
+        return {ok: true, via: 'checked'};
+      }
+
+      let resolved = isFunction(selectors.resolveToolMenuItem)
+        ? selectors.resolveToolMenuItem(doc, tool)
+        : {status: 'missing', item: null};
+      // Nested entry (Canvas lives under "More tools").
+      if (resolved.status !== 'ok' && spec && spec.parent) {
+        const parent = isFunction(selectors.resolveToolMenuItem)
+          ? selectors.resolveToolMenuItem(doc, spec.parent)
+          : {status: 'missing'};
+        if (parent.status !== 'ok') {
+          await closeToolMenu(job, opened.button);
+          return {ok: false, reason: 'parent_not_found'};
+        }
+        if (isFunction(selectors.clickToolMenuItem)) selectors.clickToolMenuItem(doc, spec.parent);
+        const submenu = await waitFor(job, function () {
+          const current = isFunction(selectors.resolveToolMenuItem) ? selectors.resolveToolMenuItem(doc, tool) : null;
+          return !!(current && current.status === 'ok');
+        }, {timeoutMs: Math.min(TIMEOUTS.toolSubmenuMs, remaining())});
+        if (!submenu.ok) {
+          await closeToolMenu(job, opened.button);
+          return {ok: false, reason: submenu.reason === 'aborted' ? 'aborted' : 'submenu_not_found'};
+        }
+        resolved = selectors.resolveToolMenuItem(doc, tool);
+      }
+      if (resolved.status !== 'ok') {
+        await closeToolMenu(job, opened.button);
+        return {
+          ok: false,
+          reason: resolved.status === 'disabled' ? 'item_disabled' : resolved.status === 'upsell' ? 'item_upsell' : 'item_not_found'
+        };
+      }
+
+      const clicked = isFunction(selectors.clickToolMenuItem)
+        ? selectors.clickToolMenuItem(doc, tool)
+        : {ok: false, reason: 'click_failed'};
+      if (!clicked || clicked.ok !== true) {
+        await closeToolMenu(job, opened.button);
+        return {ok: false, reason: (clicked && clicked.reason) || 'click_failed'};
+      }
+
+      // Close the overlay first: the chip may only render once it closes.
+      await waitForToolMenuClosed(job, Math.min(2000, remaining()));
+      if (strictToolMenuItems(selectors, doc).length > 0) pressEscape(job);
+
+      const verified = await waitFor(job, function () {
+        try {
+          return selectors.isToolActive(doc, tool);
+        } catch (_) {
+          return false;
+        }
+      }, {timeoutMs: Math.min(TIMEOUTS.toolVerifyMs, remaining())});
+      if (verified.ok) {
+        job.toolVerified[tool] = 'chip';
+        return {ok: true, via: 'chip'};
+      }
+      if (verified.reason === 'aborted') return {ok: false, aborted: true};
+      if (remaining() <= 500) return {ok: false, reason: 'deadline'};
+
+      // Safe retry gate: reopen and read the state. Only a positively
+      // unchecked item may be clicked again; checked means the chip was late.
+      const reopened = await openToolMenu(job, Math.min(remaining(), TIMEOUTS.toolMenuMs * 2));
+      if (!reopened.ok) return {ok: false, reason: 'not_verified'};
+      const after = isFunction(selectors.toolMenuItemState)
+        ? selectors.toolMenuItemState(doc, tool)
+        : {found: false, checked: false};
+      await closeToolMenu(job, reopened.button);
+      if (after.found && after.checked) {
+        job.toolVerified[tool] = 'checked';
+        return {ok: true, via: 'checked'};
+      }
+      if (!(after.found && !after.checked)) return {ok: false, reason: 'not_verified'};
     }
+    return {ok: false, reason: 'not_verified'};
+  }
+
+  async function settleTemporaryEvidence(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc) return 'none';
+    const read = function () {
+      if (isFunction(selectors.temporaryChatEvidence)) return selectors.temporaryChatEvidence(doc);
+      return isFunction(selectors.isTemporaryChat) && safeBoolean(selectors.isTemporaryChat, doc) ? 'heuristic' : 'none';
+    };
+    const evidence = read();
+    if (evidence !== 'heuristic') return evidence;
+    // The toggle may render shortly after the composer: give the page one
+    // bounded chance to prove it is a normal chat before trusting the guess.
+    const settled = await waitFor(job, function () {
+      const next = read();
+      return next !== 'heuristic' ? next : false;
+    }, {timeoutMs: TIMEOUTS.temporaryChatSettleMs});
+    return settled.ok ? settled.value : 'heuristic';
+  }
+
+  function countVisibleHosts(getter, doc, selectors) {
+    if (!isFunction(getter)) return 0;
+    let list = [];
+    try {
+      list = getter(doc) || [];
+    } catch (_) {
+      return 0;
+    }
+    let count = 0;
+    for (let index = 0; index < list.length; index += 1) {
+      const el = list[index];
+      const visible = selectors && isFunction(selectors.isVisible) ? selectors.isVisible(el) : true;
+      if (visible) count += 1;
+    }
+    return count;
+  }
+
+  function conversationSnapshot(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    const location = getLocation(job.env);
+    return {
+      conversationId: conversationIdFromUrl(location && location.href),
+      userTurns: countVisibleHosts(selectors && selectors.getUserQueryHosts, doc, selectors),
+      assistantTurns: countVisibleHosts(selectors && selectors.getAssistantResponseHosts, doc, selectors)
+    };
+  }
+
+  function readEditorTextLength(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc || !isFunction(selectors.findEditorInfo)) return null;
+    try {
+      const info = selectors.findEditorInfo(doc);
+      if (!info || !info.el) return null;
+      const text = typeof info.el.textContent === 'string' ? info.el.textContent : '';
+      return text.trim().length;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isFreshNormalConversation(job, before) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc) return false;
+    const evidence = isFunction(selectors.temporaryChatEvidence) ? selectors.temporaryChatEvidence(doc) : 'none';
+    if (evidence === 'explicit' || evidence === 'url') return false;
+    if (evidence === 'heuristic') {
+      // The heuristic cannot distinguish Temporary Chat from a normal chat
+      // still rendering: require positive normal evidence (surface toggle).
+      const buttons = isFunction(selectors.getSurfaceButtons) ? selectors.getSurfaceButtons(doc) : {chat: null, task: null};
+      if (!(buttons.chat || buttons.task)) return false;
+    }
+    const location = getLocation(job.env);
+    const path = location && typeof location.pathname === 'string' ? location.pathname : '';
+    const after = conversationSnapshot(job);
+    const idChanged = !!(after.conversationId && after.conversationId !== (before && before.conversationId));
+    if (!(path === '/app' || path === '/app/' || idChanged)) return false;
+    const editorLength = readEditorTextLength(job);
+    if (editorLength === null || editorLength > 0) return false;
+    return after.userTurns === 0 && after.assistantTurns === 0;
+  }
+
+  // New chat first: it discards the temporary conversation instead of saving
+  // it. Only then an explicit exit/toggle. Guards: never for replies, never
+  // after insertion started, never with a non-empty composer.
+  async function exitTemporaryChat(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc) return {ok: false, reason: 'unavailable'};
+    if (job.method !== 'gemini.ask' || (job.params && job.params.conversation_id)) return {ok: false, reason: 'reply_not_allowed'};
+    if (job.insertStarted === true) return {ok: false, reason: 'insert_started'};
+    const editorLength = readEditorTextLength(job);
+    if (editorLength !== null && editorLength > 0) return {ok: false, reason: 'editor_not_empty'};
+
+    const before = conversationSnapshot(job);
+    const tried = new Set();
+    for (let round = 0; round < 2; round += 1) {
+      if (job.finished || job.signal.aborted) return {ok: false, reason: 'aborted'};
+      let strategy = null;
+      let control = null;
+      if (!tried.has('new_chat')) {
+        control = isFunction(selectors.findNewChatControl) ? safeFind(selectors.findNewChatControl, doc) : null;
+        if (control) {
+          tried.add('new_chat');
+          strategy = 'new_chat';
+        }
+      }
+      if (!control && !tried.has('toggle_off')) {
+        control = isFunction(selectors.findTemporaryChatExit) ? safeFind(selectors.findTemporaryChatExit, doc) : null;
+        if (control) {
+          tried.add('toggle_off');
+          strategy = 'toggle';
+        }
+      }
+      if (!control) return {ok: false, reason: tried.size ? 'not_fresh' : 'exit_not_found'};
+      if (!clickElement(control)) return {ok: false, reason: 'exit_failed'};
+      const fresh = await waitFor(job, function () {
+        return isFreshNormalConversation(job, before);
+      }, {timeoutMs: Math.min(TIMEOUTS.temporaryChatExitMs, Math.max(500, remainingHardMs(job) - 1000))});
+      if (fresh.ok) return {ok: true, strategy: strategy};
+      if (fresh.reason === 'aborted') return {ok: false, reason: 'aborted'};
+      // Still temporary (or not provably normal): re-find controls and retry.
+    }
+    const evidence = isFunction(selectors.temporaryChatEvidence) ? selectors.temporaryChatEvidence(doc) : 'none';
+    return {ok: false, reason: evidence === 'explicit' || evidence === 'url' ? 'still_temporary' : 'not_fresh'};
   }
 
   async function ensureTools(job, tools) {
@@ -2381,81 +2975,87 @@
       !selectors ||
       !doc ||
       !isFunction(selectors.toolMenuButton) ||
-      !isFunction(selectors.findToolMenuItem) ||
-      !isFunction(selectors.isToolActive)
+      !isFunction(selectors.isToolActive) ||
+      !isFunction(selectors.clickToolMenuItem)
     ) {
       return {ok: false, code: 'tool_unavailable', tool: wanted[0], reason: 'selector_unavailable'};
     }
-    if (isFunction(selectors.isTemporaryChat) && safeBoolean(selectors.isTemporaryChat, doc)) {
+
+    // Unknown labels fail before any menu is opened: no silent skip.
+    if (isFunction(selectors.resolveToolSpec)) {
       for (let index = 0; index < wanted.length; index += 1) {
-        const spec = isFunction(selectors.resolveToolSpec) ? selectors.resolveToolSpec(wanted[index]) : null;
-        if (spec && spec.requiresNewChat) {
-          return {ok: false, code: 'temporary_chat_requires_new_chat', tool: wanted[index]};
+        if (!selectors.resolveToolSpec(wanted[index])) {
+          return {ok: false, code: 'tool_unavailable', tool: wanted[index], reason: 'item_not_found'};
         }
       }
     }
+
+    let evidence = await settleTemporaryEvidence(job);
+    if (evidence !== 'none') uniquePush(job.flags, 'temporary_chat');
+    const needsNormal = wanted.filter(function (tool) {
+      return isFunction(selectors.toolRequiresNewChat) && selectors.toolRequiresNewChat(tool);
+    });
+    if (needsNormal.length && evidence !== 'none') {
+      if (job.method === 'gemini.reply' || (job.params && job.params.conversation_id)) {
+        return {ok: false, code: 'temporary_chat_requires_new_chat', tool: needsNormal[0], reason: 'reply_not_allowed'};
+      }
+      const exit = await exitTemporaryChat(job);
+      if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: needsNormal[0]};
+      if (!exit.ok) {
+        uniquePush(job.flags, 'temporary_chat_exit_failed');
+        return {ok: false, code: 'temporary_chat_requires_new_chat', tool: needsNormal[0], reason: exit.reason || 'exit_failed'};
+      }
+      uniquePush(job.flags, 'temporary_chat_exited');
+      uniquePush(job.flags, 'temporary_chat_exit_' + exit.strategy);
+      evidence = 'none';
+    }
+
+    if (toolBudgetMs(job) < 500) return {ok: false, code: 'tool_unavailable', tool: wanted[0], reason: 'deadline'};
 
     const applied = [];
     for (let index = 0; index < wanted.length; index += 1) {
       const tool = wanted[index];
-      if (selectors.isToolActive(doc, tool)) {
-        applied.push(tool);
-        continue;
-      }
-      const opened = await openToolMenu(job);
+      let outcome = await activateTool(job, tool, toolBudgetMs(job));
       if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
-      if (!opened.ok) return {ok: false, code: 'tool_unavailable', tool: tool, reason: opened.reason};
-
-      let clicked = selectors.clickToolMenuItem(doc, tool);
-      const spec = isFunction(selectors.resolveToolSpec) ? selectors.resolveToolSpec(tool) : null;
-      if ((!clicked || clicked.ok !== true) && spec && spec.parent) {
-        // Nested entry (Canvas lives under "More tools").
-        const parentClick = selectors.clickToolMenuItem(doc, spec.parent);
-        if (parentClick && parentClick.ok === true) {
-          const submenu = await waitFor(job, function () {
-            try {
-              return !!selectors.findToolMenuItem(doc, tool);
-            } catch (_) {
-              return false;
-            }
-          }, {timeoutMs: 3000});
-          if (submenu.ok) clicked = selectors.clickToolMenuItem(doc, tool);
+      if (!outcome.ok && !outcome.aborted && evidence === 'heuristic' && !job.tempExitAttempted) {
+        // Reactive fallback for the ambiguous heuristic: one exit attempt,
+        // then one more activation attempt.
+        job.tempExitAttempted = true;
+        const exit = await exitTemporaryChat(job);
+        if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
+        if (exit.ok) {
+          uniquePush(job.flags, 'temporary_chat_exited');
+          uniquePush(job.flags, 'temporary_chat_exit_' + exit.strategy);
+          evidence = 'none';
+          outcome = await activateTool(job, tool, toolBudgetMs(job));
+        } else {
+          uniquePush(job.flags, 'temporary_chat_exit_failed');
         }
       }
-
-      if (!clicked || clicked.ok !== true) {
-        closeToolMenu(job, opened.button);
+      if (!outcome.ok) {
         return {
           ok: false,
           code: 'tool_unavailable',
           tool: tool,
-          reason: clicked && clicked.reason ? clicked.reason : 'not_found'
+          reason: outcome.reason || 'not_verified'
         };
       }
-
-      const verified = await waitFor(job, function () {
-        try {
-          return selectors.isToolActive(doc, tool);
-        } catch (_) {
-          return false;
-        }
-      }, {timeoutMs: TIMEOUTS.chipVerifyMs});
-      // The chip is the authority; close any menu left open either way.
-      try {
-        if (selectors.toolMenuItems(doc).length) pressEscape(job);
-      } catch (_) {
-        // Ignore.
-      }
-      if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
-      if (!verified.ok) {
-        return {
-          ok: false,
-          code: 'tool_unavailable',
-          tool: tool,
-          reason: verified.reason === 'aborted' ? 'aborted' : 'not_verified'
-        };
-      }
+      if (outcome.via === 'checked') uniquePush(job.flags, 'tool_checked_state');
       applied.push(tool);
+    }
+
+    // Final re-check without waiting: a later tool may have reset an earlier
+    // one (mutually exclusive tools). A checked-state verification counts.
+    for (let index = 0; index < wanted.length; index += 1) {
+      const tool = wanted[index];
+      let active = false;
+      try {
+        active = selectors.isToolActive(doc, tool);
+      } catch (_) {
+        active = false;
+      }
+      if (active || job.toolVerified[tool] === 'checked') continue;
+      return {ok: false, code: 'tool_unavailable', tool: tool, reason: 'superseded'};
     }
     return {ok: true, applied: applied};
   }
@@ -2728,6 +3328,9 @@
   }
 
   async function insertAndSend(job, promptText) {
+    // Defensive guard for any future reordering: once insertion starts the
+    // Temporary Chat exit must refuse to switch conversations.
+    job.insertStarted = true;
     const editorApi = getEditorApi(job.env);
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
@@ -2871,6 +3474,373 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Generated media capture (opt-in per request: params.captureMedia)
+  //
+  // Content owns the page DOM: it clicks Gemini's own download controls and
+  // reads same-origin blob bytes. The background owns downloads interception,
+  // path policy and offscreen blob materialization. No cookie, token or
+  // authorization header is ever read here.
+  // ---------------------------------------------------------------------------
+
+  function mediaKindCap(kind) {
+    return MEDIA_BLOB_CAP_BYTES[kind] || MEDIA_BLOB_CAP_BYTES.image;
+  }
+
+  function mediaBudgetMs(job, slots) {
+    let kindBudget = 0;
+    for (let index = 0; index < slots.length; index += 1) {
+      const perKind = MEDIA_TIMEOUT_MS[slots[index].kind] || MEDIA_TIMEOUT_MS.image;
+      if (perKind > kindBudget) kindBudget = perKind;
+    }
+    if (!kindBudget) kindBudget = MEDIA_TIMEOUT_MS.hard;
+    const remaining = remainingHardMs(job) - MEDIA_DEADLINE_MARGIN_MS;
+    return Math.max(0, Math.min(kindBudget, remaining, MEDIA_TIMEOUT_MS.hard));
+  }
+
+  function buildMediaSlots(extracted) {
+    const media = extracted && Array.isArray(extracted.media) ? extracted.media : [];
+    const handles = extracted && Array.isArray(extracted.mediaHandles) ? extracted.mediaHandles : [];
+    // Handles are matched by URL, not by index: sanitization may drop entries
+    // from the media list and shift indices.
+    const byUrl = new Map();
+    for (let index = 0; index < handles.length; index += 1) {
+      const handle = handles[index];
+      if (handle && typeof handle.url === 'string' && !byUrl.has(handle.url)) byUrl.set(handle.url, handle);
+    }
+    const slots = [];
+    for (let index = 0; index < media.length && slots.length < MEDIA_MAX_SLOTS; index += 1) {
+      const entry = media[index];
+      if (!entry || entry.path || typeof entry.url !== 'string') continue;
+      if (!entry.url || entry.url.length > 4096) continue;
+      const handle = byUrl.get(entry.url) || null;
+      const hasControl = !!(handle && handle.control && handle.control.element);
+      let mode = 'skip';
+      if (hasControl) mode = 'download';
+      else if (/^blob:/i.test(entry.url)) mode = 'blob';
+      if (mode === 'skip') continue;
+      slots.push({
+        i: index,
+        url: entry.url,
+        kind: entry.kind === 'video' || entry.kind === 'audio' ? entry.kind : 'image',
+        mime: typeof entry.mime === 'string' ? entry.mime.slice(0, 128) : '',
+        alt: typeof entry.alt === 'string' ? entry.alt.slice(0, 200) : '',
+        width: isFiniteNumber(entry.width) ? entry.width : 0,
+        height: isFiniteNumber(entry.height) ? entry.height : 0,
+        mode: mode
+      });
+    }
+    return slots;
+  }
+
+  function mediaMenuLabelMatches(item, labelRe) {
+    if (!item) return false;
+    const labels = [];
+    const aria = getAttribute(item, 'aria-label');
+    if (aria) labels.push(collapseWhitespace(aria));
+    const text = collapseWhitespace(typeof item.textContent === 'string' ? item.textContent : '');
+    if (text) {
+      labels.push(text);
+      labels.push(collapseWhitespace(text.split(/\s{2,}|[|·•]/)[0]));
+    }
+    for (let index = 0; index < labels.length; index += 1) {
+      if (labels[index] && labelRe.test(labels[index])) return true;
+    }
+    return false;
+  }
+
+  async function clickMediaDownload(job, handle) {
+    const selectors = getSelectors(job.env);
+    if (!handle || !handle.control || !handle.control.element) return {ok: false, reason: 'detached'};
+    const control = handle.control;
+    if (control.element.isConnected === false) return {ok: false, reason: 'detached'};
+    if (control.kind !== 'menu') {
+      return clickElement(control.element) ? {ok: true, via: 'button'} : {ok: false, reason: 'click_failed'};
+    }
+    if (!clickElement(control.element)) return {ok: false, reason: 'click_failed'};
+    const labelRe = selectors && selectors.MEDIA_DOWNLOAD_MENU_LABEL_RE
+      ? selectors.MEDIA_DOWNLOAD_MENU_LABEL_RE
+      : /^download(?:\s+full\s+size\s+image)?$/i;
+    let target = null;
+    const appeared = await waitFor(job, function () {
+      const doc = getDocument(job.env);
+      if (!doc || !selectors) return false;
+      let items = [];
+      if (isFunction(selectors.toolMenuItems)) {
+        try {
+          items = selectors.toolMenuItems(doc, {diagnostic: true}) || [];
+        } catch (_) {
+          items = [];
+        }
+      }
+      if (!items.length && isFunction(selectors.queryAll) && selectors.SELECTORS && Array.isArray(selectors.SELECTORS.menuItems)) {
+        try {
+          items = selectors.queryAll(doc, selectors.SELECTORS.menuItems);
+        } catch (_) {
+          items = [];
+        }
+      }
+      for (let index = 0; index < items.length; index += 1) {
+        const item = items[index];
+        if (isFunction(selectors.isVisible) && !selectors.isVisible(item)) continue;
+        if (mediaMenuLabelMatches(item, labelRe)) {
+          target = item;
+          return true;
+        }
+      }
+      return false;
+    }, {timeoutMs: MEDIA_MENU_WAIT_MS});
+    if (!appeared.ok || !target) {
+      pressEscape(job);
+      return {ok: false, reason: 'menu_item_missing'};
+    }
+    return clickElement(target) ? {ok: true, via: 'menu'} : {ok: false, reason: 'click_failed'};
+  }
+
+  function bytesToBase64Chunks(bytes) {
+    if (!bytes || !bytes.length) return '';
+    const encoder = typeof global.btoa === 'function' ? global.btoa : null;
+    const BufferCtor = typeof global.Buffer === 'function' ? global.Buffer : null;
+    if (!encoder && !BufferCtor) return null;
+    const chunks = [];
+    const step = 3 * 4096;
+    for (let offset = 0; offset < bytes.length; offset += step) {
+      const slice = bytes.subarray(offset, Math.min(bytes.length, offset + step));
+      if (encoder) {
+        let binary = '';
+        for (let index = 0; index < slice.length; index += 1) binary += String.fromCharCode(slice[index]);
+        try {
+          chunks.push(encoder(binary));
+        } catch (_) {
+          return null;
+        }
+      } else {
+        chunks.push(BufferCtor.from(slice).toString('base64'));
+      }
+    }
+    return chunks.join('');
+  }
+
+  async function readBlobBytes(job, url, cap) {
+    const win = getWindow(job.env);
+    const fetchFn = win && typeof win.fetch === 'function'
+      ? win.fetch.bind(win)
+      : (typeof global.fetch === 'function' ? global.fetch.bind(global) : null);
+    if (!fetchFn) return {ok: false, reason: 'fetch_unavailable'};
+    const AbortCtor = (win && win.AbortController) || global.AbortController;
+    const controller = typeof AbortCtor === 'function' ? new AbortCtor() : null;
+    const onAbort = function () {
+      if (!controller) return;
+      try {
+        controller.abort();
+      } catch (_) {
+        // Already aborted.
+      }
+    };
+    if (job.signal && isFunction(job.signal.addEventListener)) job.signal.addEventListener('abort', onAbort);
+    try {
+      const response = await fetchFn(url, controller ? {signal: controller.signal} : undefined);
+      if (!response || response.ok === false) return {ok: false, reason: 'fetch_failed'};
+      let mime = '';
+      try {
+        mime = response.headers && isFunction(response.headers.get)
+          ? String(response.headers.get('content-type') || '').split(';')[0].trim()
+          : '';
+      } catch (_) {
+        mime = '';
+      }
+      if (response.body && isFunction(response.body.getReader)) {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const step = await reader.read();
+          if (!step || step.done) break;
+          const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value);
+          total += chunk.length;
+          if (total > cap) {
+            try {
+              const pending = reader.cancel();
+              if (pending && isFunction(pending.catch)) pending.catch(function () {});
+            } catch (_) {
+              // Already closed.
+            }
+            return {ok: false, reason: 'too_large'};
+          }
+          chunks.push(chunk);
+        }
+        const bytes = new Uint8Array(total);
+        let offset = 0;
+        for (let index = 0; index < chunks.length; index += 1) {
+          bytes.set(chunks[index], offset);
+          offset += chunks[index].length;
+        }
+        return {ok: true, bytes: bytes, mime: mime};
+      }
+      const buffer = await response.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length > cap) return {ok: false, reason: 'too_large'};
+      return {ok: true, bytes: bytes, mime: mime};
+    } catch (_) {
+      return {ok: false, reason: 'fetch_failed'};
+    } finally {
+      if (job.signal && isFunction(job.signal.removeEventListener)) job.signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async function readBlobViaMain(job, url, cap) {
+    const main = await postMainRequest(job, 'FETCH_BLOB', {url: url, maxBytes: cap}, 'BLOB_RESULT', Math.min(TIMEOUTS.mainWorldMs, 20000));
+    if (!main.ok || !main.data || main.data.ok !== true) {
+      return {ok: false, reason: main.ok ? (main.data && main.data.error) || 'main_failed' : main.reason || 'main_unavailable'};
+    }
+    const dataBase64 = typeof main.data.dataBase64 === 'string' ? main.data.dataBase64 : '';
+    if (!dataBase64) return {ok: false, reason: 'empty_blob'};
+    return {
+      ok: true,
+      dataBase64: dataBase64,
+      mime: typeof main.data.mime === 'string' ? main.data.mime : '',
+      bytes: isFiniteNumber(main.data.bytes) ? main.data.bytes : null
+    };
+  }
+
+  // Runs after a complete turn was extracted, before the terminal result is
+  // emitted. Failure never suppresses the answer: it adds a flag and keeps the
+  // URL-only media entry.
+  async function captureGeneratedMedia(job, extracted) {
+    if (!job || !extracted) return;
+    const slots = buildMediaSlots(extracted);
+    if (!slots.length) return;
+    const deadlineMs = mediaBudgetMs(job, slots);
+    if (deadlineMs < 1000) {
+      uniquePush(job.flags, 'media_capture_timeout');
+      return;
+    }
+
+    emitState(job, 'capturing', 'media');
+    const prepared = await requestRuntimeMessage(job.env, {
+      type: 'GA_MEDIA_PREPARE',
+      jobId: job.jobId,
+      deadlineMs: Math.round(deadlineMs),
+      slots: slots
+    }, {timeoutMs: TIMEOUTS.mediaPrepareMs, signal: job.signal});
+    if (!prepared || prepared.ok !== true || typeof prepared.token !== 'string' || !prepared.token) {
+      const reason = prepared && typeof prepared.error === 'string' ? prepared.error : 'unavailable';
+      uniquePush(job.flags, /unsupported/.test(reason) ? 'media_capture_unsupported' : 'media_capture_failed');
+      return;
+    }
+
+    const token = prepared.token;
+    const accepted = Array.isArray(prepared.slots) ? prepared.slots : [];
+    const modeByIndex = new Map();
+    for (let index = 0; index < accepted.length; index += 1) {
+      const entry = accepted[index];
+      if (entry && Number.isInteger(entry.i) && typeof entry.mode === 'string') modeByIndex.set(entry.i, entry.mode);
+    }
+
+    try {
+      let blobBudget = MEDIA_MAX_PER_JOB_BYTES;
+      const handles = Array.isArray(extracted.mediaHandles) ? extracted.mediaHandles : [];
+      const handleByUrl = new Map();
+      for (let index = 0; index < handles.length; index += 1) {
+        const handle = handles[index];
+        if (handle && typeof handle.url === 'string' && !handleByUrl.has(handle.url)) handleByUrl.set(handle.url, handle);
+      }
+      for (let index = 0; index < slots.length; index += 1) {
+        const slot = slots[index];
+        if (job.signal.aborted) break;
+        const mode = modeByIndex.get(slot.i) || slot.mode;
+        if (mode === 'download') {
+          const clicked = await clickMediaDownload(job, handleByUrl.get(slot.url) || null);
+          if (!clicked.ok) uniquePush(job.flags, 'media_download_failed');
+          continue;
+        }
+        if (mode !== 'blob') continue;
+
+        const cap = Math.min(mediaKindCap(slot.kind), blobBudget);
+        if (cap <= 0) {
+          uniquePush(job.flags, 'media_too_large');
+          continue;
+        }
+        const read = await readBlobBytes(job, slot.url, cap);
+        let payload = null;
+        if (read.ok) {
+          const encoded = bytesToBase64Chunks(read.bytes);
+          if (encoded !== null) {
+            payload = {dataBase64: encoded, mime: slot.mime || read.mime || '', bytes: read.bytes.length};
+          }
+        } else {
+          const viaMain = await readBlobViaMain(job, slot.url, cap);
+          if (viaMain.ok) payload = {dataBase64: viaMain.dataBase64, mime: slot.mime || viaMain.mime || '', bytes: viaMain.bytes};
+          else uniquePush(job.flags, read.reason === 'too_large' ? 'media_too_large' : 'media_capture_failed');
+        }
+        if (!payload || !payload.dataBase64) {
+          if (!payload) uniquePush(job.flags, 'media_capture_failed');
+          continue;
+        }
+        if (isFiniteNumber(payload.bytes)) blobBudget -= payload.bytes;
+        const ack = await requestRuntimeMessage(job.env, {
+          type: 'GA_MEDIA_BLOB',
+          token: token,
+          i: slot.i,
+          mime: payload.mime,
+          bytes: payload.bytes,
+          dataBase64: payload.dataBase64
+        }, {timeoutMs: 20000, signal: job.signal});
+        if (!ack || ack.ok !== true) uniquePush(job.flags, 'media_capture_failed');
+      }
+
+      const waitBudget = Math.max(
+        1000,
+        Math.min(deadlineMs, remainingHardMs(job) - MEDIA_DEADLINE_MARGIN_MS)
+      ) + TIMEOUTS.mediaWaitSlackMs;
+      if (!job.signal.aborted) {
+        const outcome = await requestRuntimeMessage(job.env, {
+          type: 'GA_MEDIA_WAIT',
+          token: token,
+          timeoutMs: Math.round(waitBudget)
+        }, {timeoutMs: Math.round(waitBudget) + 2000, signal: job.signal});
+        if (!outcome || outcome.ok !== true) {
+          uniquePush(job.flags, 'media_capture_failed');
+          return;
+        }
+
+        const captured = Array.isArray(outcome.media) ? outcome.media : [];
+        const byIndex = new Map();
+        for (let index = 0; index < captured.length; index += 1) {
+          const entry = captured[index];
+          if (entry && Number.isInteger(entry.i)) byIndex.set(entry.i, entry);
+        }
+        for (let index = 0; index < slots.length; index += 1) {
+          const slot = slots[index];
+          const entry = byIndex.get(slot.i);
+          if (entry && entry.ok === true && typeof entry.path === 'string' && entry.path) {
+            const merged = {
+              kind: typeof entry.kind === 'string' ? entry.kind : slot.kind,
+              path: entry.path,
+              mime: typeof entry.mime === 'string' ? entry.mime : slot.mime || 'application/octet-stream',
+              width: isFiniteNumber(entry.width) ? entry.width : slot.width,
+              height: isFiniteNumber(entry.height) ? entry.height : slot.height
+            };
+            if (isFiniteNumber(entry.bytes)) merged.bytes = entry.bytes;
+            if (typeof entry.sha256 === 'string') merged.sha256 = entry.sha256;
+            extracted.media[slot.i] = merged;
+          } else {
+            uniquePush(job.flags, entry && typeof entry.flag === 'string' ? entry.flag : 'media_capture_failed');
+          }
+        }
+        const outcomeFlags = Array.isArray(outcome.flags) ? outcome.flags : [];
+        for (let index = 0; index < outcomeFlags.length; index += 1) uniquePush(job.flags, outcomeFlags[index]);
+      }
+    } finally {
+      // Release without the job signal: a cancelled job must still release.
+      await requestRuntimeMessage(job.env, {
+        type: 'GA_MEDIA_RELEASE',
+        token: token,
+        cancel: job.cancelled === true
+      }, {timeoutMs: 3000});
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Conversation check
   // ---------------------------------------------------------------------------
 
@@ -2946,9 +3916,10 @@
       }
       job.surface = surface.surface;
       if (job.surface === 'task') uniquePush(job.flags, 'task_surface');
-      if (isFunction(selectors.isTemporaryChat) && safeBoolean(selectors.isTemporaryChat, doc)) {
-        uniquePush(job.flags, 'temporary_chat');
-      }
+      const tempEvidence = isFunction(selectors.temporaryChatEvidence)
+        ? selectors.temporaryChatEvidence(doc)
+        : (isFunction(selectors.isTemporaryChat) && safeBoolean(selectors.isTemporaryChat, doc) ? 'heuristic' : 'none');
+      if (tempEvidence !== 'none') uniquePush(job.flags, 'temporary_chat');
       emitState(job, 'preparing', 'surface');
 
       const mode = await ensureMode(job, job.params.mode);
@@ -2970,7 +3941,11 @@
         if (tools.code === 'temporary_chat_requires_new_chat') {
           finishError(job, 'temporary_chat_requires_new_chat', 'Deep research is not available in Temporary Chat', {
             retryable: false,
-            detail: {tool: tools.tool}
+            detail: {
+              tool: typeof tools.tool === 'string' ? tools.tool.slice(0, MAX_TOOL_LABEL_CHARS) : null,
+              reason: typeof tools.reason === 'string' ? tools.reason : null,
+              flags: job.flags.slice(-10)
+            }
           });
           return;
         }
@@ -2979,7 +3954,8 @@
           detail: {
             tool: typeof tools.tool === 'string' ? tools.tool.slice(0, MAX_TOOL_LABEL_CHARS) : null,
             reason: typeof tools.reason === 'string' ? tools.reason : 'unavailable',
-            surface: job.surface
+            surface: job.surface,
+            flags: job.flags.slice(-10)
           }
         });
         return;
@@ -3025,6 +4001,302 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Approval reattach (GA_APPROVE / GA_DETACH)
+  //
+  // GA_APPROVE never resends the prompt: it creates a fresh observation
+  // session for the same job id and sequence base, clicks the pending control
+  // at most once, and replies before the first observation event.
+  // ---------------------------------------------------------------------------
+
+  const APPROVAL_ACTIONS = Object.freeze(['approve', 'reject']);
+  const MAX_INTENT_CHARS = 128;
+  const APPROVAL_INTENT_MEMORY = 20;
+
+  function validateApprovalMessage(message) {
+    if (!isObject(message)) return invalid('message must be an object');
+    if (typeof message.jobId !== 'string' || !message.jobId || message.jobId.length > MAX_JOB_ID_CHARS) {
+      return invalid('jobId must be a non-empty string');
+    }
+    if (typeof message.intentId !== 'string' || !message.intentId || message.intentId.length > MAX_INTENT_CHARS) {
+      return invalid('intentId must be a non-empty string');
+    }
+    if (message.action !== undefined && APPROVAL_ACTIONS.indexOf(message.action) === -1) {
+      return invalid('unknown approval action');
+    }
+    if (message.seqBase !== undefined && !(Number.isInteger(message.seqBase) && message.seqBase >= 0)) {
+      return invalid('seqBase must be a non-negative integer');
+    }
+    if (message.surface !== undefined && message.surface !== 'chat' && message.surface !== 'task') {
+      return invalid('unknown surface');
+    }
+    if (message.deadlineAt !== undefined && message.deadlineAt !== null && !isFiniteNumber(message.deadlineAt)) {
+      return invalid('deadlineAt must be epoch milliseconds');
+    }
+    if (
+      message.maxAnswerBytes !== undefined &&
+      message.maxAnswerBytes !== null &&
+      !(isFiniteNumber(message.maxAnswerBytes) && message.maxAnswerBytes > 0)
+    ) {
+      return invalid('maxAnswerBytes must be a positive number');
+    }
+    return {ok: true};
+  }
+
+  function approvalIntentMap(driver) {
+    if (!(driver.approvalIntents instanceof Map)) driver.approvalIntents = new Map();
+    return driver.approvalIntents;
+  }
+
+  function recordApprovalIntent(driver, intentId, outcome) {
+    const map = approvalIntentMap(driver);
+    map.set(intentId, outcome);
+    while (map.size > APPROVAL_INTENT_MEMORY) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
+  function approvalReply(fields) {
+    const meta = isObject(fields) ? fields : {};
+    const reply = {
+      ok: true,
+      accepted: true,
+      clicked: meta.clicked === true,
+      alreadyRunning: meta.alreadyRunning === true,
+      startDisabled: meta.startDisabled === true,
+      host: typeof meta.host === 'string' ? meta.host : 'none'
+    };
+    if (meta.rejected === true) reply.rejected = true;
+    return reply;
+  }
+
+  function markApprovalClick(job, outcome) {
+    if (!job.approval) return;
+    job.approval.clicked = outcome.clicked === true;
+    job.approval.clickedAt = outcome.clicked ? nowOf(job.env) : null;
+    if (outcome.clicked) uniquePush(job.flags, 'approval_clicked');
+  }
+
+  // Locate the pending control on the live DOM and act at most once. No
+  // composer, surface, mode or tool work happens here.
+  function locateApproval(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    const outcome = {clicked: false, alreadyRunning: false, startDisabled: false, host: 'none'};
+    if (!selectors || !doc) {
+      outcome.host = 'unavailable';
+      outcome.startDisabled = true;
+      return outcome;
+    }
+    const action = job.approval ? job.approval.action : 'approve';
+    const attention = job.surface === 'task' && isFunction(selectors.getTaskAttention)
+      ? safeFind(selectors.getTaskAttention, doc)
+      : null;
+
+    if (action === 'reject') {
+      outcome.rejected = true;
+      // Deny is its own ladder; a plan's Cancel is the only other reject
+      // control. A start-like button is never clicked for a reject.
+      let deny = job.surface === 'task' && isFunction(selectors.findTaskDenyButton)
+        ? safeFind(selectors.findTaskDenyButton, doc)
+        : null;
+      if (!deny && isFunction(selectors.findDeepResearchPlan)) {
+        const plan = safeFind(selectors.findDeepResearchPlan, doc);
+        if (plan && plan.present && plan.cancelButton) deny = plan.cancelButton;
+      }
+      if (deny && clickElement(deny)) {
+        outcome.clicked = true;
+        outcome.host = 'cancel';
+        markApprovalClick(job, outcome);
+      } else {
+        outcome.host = attention && attention.approvalButton ? 'task_approval' : 'none';
+      }
+      return outcome;
+    }
+
+    if (attention && attention.approvalButton) {
+      outcome.host = 'task_approval';
+      if (clickElement(attention.approvalButton)) {
+        outcome.clicked = true;
+        markApprovalClick(job, outcome);
+      } else {
+        outcome.startDisabled = true;
+      }
+      return outcome;
+    }
+
+    // The plan card is ordinary chat UI even when the job was started on the
+    // task surface, so it is checked after task attention for both surfaces.
+    const plan = isFunction(selectors.findDeepResearchPlan) ? safeFind(selectors.findDeepResearchPlan, doc) : null;
+    if (plan && plan.present) {
+      outcome.host = 'deep_research_plan';
+      if (plan.startEnabled && plan.startButton) {
+        if (clickElement(plan.startButton)) {
+          outcome.clicked = true;
+          markApprovalClick(job, outcome);
+        } else {
+          outcome.startDisabled = true;
+        }
+      } else {
+        outcome.startDisabled = true;
+      }
+      return outcome;
+    }
+
+    if (attention && attention.parked) {
+      outcome.host = 'task_parked';
+      return outcome;
+    }
+    if (attention && attention.running) {
+      outcome.host = 'task_running';
+      outcome.alreadyRunning = true;
+      return outcome;
+    }
+    if (attention && attention.needsUser) {
+      outcome.host = 'task_attention';
+      outcome.startDisabled = true;
+      return outcome;
+    }
+
+    // No plan card: a run is already visible (stop control or answer text).
+    let textLen = 0;
+    const assistants = isFunction(selectors.getAssistantResponseHosts)
+      ? safeFind(selectors.getAssistantResponseHosts, doc) || []
+      : [];
+    const last = assistants.length ? assistants[assistants.length - 1] : null;
+    const body = last && isFunction(selectors.getAssistantBody) ? safeFind(selectors.getAssistantBody, last) : null;
+    if (body && typeof body.textContent === 'string') textLen = body.textContent.length;
+    if ((isFunction(selectors.findStopButton) && safeFind(selectors.findStopButton, doc)) || textLen > 0) {
+      outcome.host = 'already_running';
+      outcome.alreadyRunning = true;
+      return outcome;
+    }
+    outcome.host = 'none';
+    return outcome;
+  }
+
+  function observeApproval(job) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    // Fresh baseline: the pre-send baseline belongs to the original turn.
+    job.baseline = selectors && doc && isFunction(selectors.captureBaseline)
+      ? safeFind(selectors.captureBaseline, doc)
+      : null;
+    job.errorBaseline = collectErrorTexts(job);
+    const plan = selectors && doc && isFunction(selectors.findDeepResearchPlan)
+      ? safeFind(selectors.findDeepResearchPlan, doc)
+      : null;
+    job.deepResearchSeen = !!(job.approval && job.approval.kind === 'deep_research_plan') || !!(plan && plan.present);
+    observeCompletion(job).catch(function () {
+      if (!job.finished) {
+        finishError(job, 'internal_error', 'approval observation failed', {retryable: false});
+      }
+    });
+  }
+
+  function startApproval(driver, message) {
+    const validation = validateApprovalMessage(message);
+    if (!validation.ok) return validation;
+    const location = getLocation(driver.env);
+    if (!location || location.hostname !== 'gemini.google.com') {
+      return {ok: false, error: {code: 'bad_request', message: 'not on gemini.google.com', retryable: false}};
+    }
+
+    const intentId = message.intentId;
+    const recorded = approvalIntentMap(driver).get(intentId);
+    if (recorded) {
+      // Same intent, same page session: never click twice.
+      return approvalReply({
+        clicked: false,
+        alreadyRunning: recorded.alreadyRunning === true || recorded.clicked === true,
+        startDisabled: recorded.startDisabled,
+        host: recorded.host,
+        rejected: recorded.rejected === true
+      });
+    }
+
+    if (driver.activeJob && !driver.activeJob.finished) {
+      return {
+        ok: false,
+        error: {
+          code: 'busy',
+          message: 'another job is already active in this tab',
+          retryable: true,
+          activeJobId: driver.activeJob.jobId
+        }
+      };
+    }
+
+    const surface = message.surface === 'task' || message.approvalKind === 'task_approval' || message.approvalKind === 'task_parked'
+      ? 'task'
+      : 'chat';
+    const pseudo = {jobId: message.jobId, method: 'gemini.approve', params: {}};
+    if (isFiniteNumber(message.deadlineAt)) pseudo.params.deadlineAt = message.deadlineAt;
+    if (isFiniteNumber(message.maxAnswerBytes)) pseudo.params.maxAnswerBytes = message.maxAnswerBytes;
+    const job = createJob(pseudo, driver.env, driver);
+    job.reattach = true;
+    job.seq = Number.isInteger(message.seqBase) && message.seqBase >= 0 ? message.seqBase : 0;
+    job.surface = surface;
+    job.acceptedAt = nowOf(driver.env);
+    job.approval = {
+      intentId: intentId,
+      action: message.action === 'reject' ? 'reject' : 'approve',
+      kind: typeof message.approvalKind === 'string' && message.approvalKind ? message.approvalKind : 'generic',
+      clicked: false,
+      clickedAt: null
+    };
+    driver.activeJob = job;
+
+    let outcome;
+    try {
+      outcome = locateApproval(job);
+    } catch (_) {
+      outcome = {clicked: false, alreadyRunning: false, startDisabled: true, host: 'error'};
+    }
+    recordApprovalIntent(driver, intentId, {
+      clicked: outcome.clicked,
+      alreadyRunning: outcome.alreadyRunning,
+      startDisabled: outcome.startDisabled,
+      host: outcome.host,
+      rejected: outcome.rejected === true
+    });
+
+    if (outcome.rejected === true) {
+      // Reject: no observation. The background reduces the monotonic cancel.
+      job.finished = true;
+      driver.activeJob = null;
+      return approvalReply(outcome);
+    }
+
+    // Reply first: the observation starts in a later microtask so no GA_EVENT
+    // can precede the GA_APPROVE ack.
+    Promise.resolve()
+      .then(function () {
+        if (job.finished || job.detached) return;
+        observeApproval(job);
+      })
+      .catch(function () {
+        if (!job.finished) finishError(job, 'internal_error', 'approval observation failed', {retryable: false});
+      });
+    return approvalReply(outcome);
+  }
+
+  function detachJob(driver, jobId) {
+    const job = driver.activeJob;
+    if (!job || job.finished) return {ok: true, detached: false};
+    if (typeof jobId === 'string' && jobId && job.jobId !== jobId) return {ok: true, detached: false};
+    job.detached = true;
+    job.finished = true;
+    try {
+      cleanupJob(job);
+    } catch (_) {
+      // Detach is best effort; the session is dropped either way.
+    }
+    driver.activeJob = null;
+    return {ok: true, detached: true};
+  }
+
+  // ---------------------------------------------------------------------------
   // Driver and message entry points
   // ---------------------------------------------------------------------------
 
@@ -3034,6 +4306,7 @@
       env: env,
       runtime: getRuntime(env),
       activeJob: null,
+      approvalIntents: new Map(),
       getActiveJob() {
         return driver.activeJob;
       },
@@ -3061,6 +4334,8 @@
     if (!isObject(message) || typeof message.type !== 'string') return false;
     let reply = null;
     if (message.type === 'GA_RUN') reply = startJob(driver, message);
+    else if (message.type === 'GA_APPROVE') reply = startApproval(driver, message);
+    else if (message.type === 'GA_DETACH') reply = detachJob(driver, message.jobId);
     else if (message.type === 'GA_CANCEL') reply = cancelJob(driver, message.jobId);
     else if (message.type === 'GA_PING') reply = ping(driver);
     else return false;
@@ -3094,6 +4369,7 @@
       };
     }
     const job = createJob(message, driver.env, driver);
+    job.captureMedia = !!(job.params && job.params.captureMedia === true);
     driver.activeJob = job;
     // Run after the current task so the GA_RUN reply is delivered first.
     Promise.resolve()
@@ -3124,6 +4400,16 @@
       }
     } catch (_) {
       // Cancellation must never throw.
+    }
+    if (job.terminalPending) {
+      // A terminal (extraction/media capture) is in flight: abort it and let
+      // that path emit the cancelled event, so exactly one terminal is sent.
+      try {
+        job.signal.abort();
+      } catch (_) {
+        // The pending terminal still checks job.cancelled.
+      }
+      return {ok: true, cancelled: true};
     }
     finishCancelled(job);
     return {ok: true, cancelled: true};

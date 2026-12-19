@@ -248,6 +248,7 @@ export function createScratchLayout(label = "run") {
     profile: path.join(root, "profile"),
     home: path.join(root, "home"),
     tmp: path.join(root, "tmp"),
+    downloads: path.join(root, "downloads"),
     logs: path.join(root, "logs"),
     xdg: path.join(root, "xdg"),
     runtime: path.join(root, "xdg", "runtime"),
@@ -1254,6 +1255,7 @@ export class BrowserSession {
     this.cdp = null;
     this.wsUrl = null;
     this.debugPort = null;
+    this.downloadsDir = layout.downloads;
     this.worker = null;
     this.page = null;
     this.pages = new Set();
@@ -1619,6 +1621,16 @@ export async function launchBrowser(options = {}) {
     });
     session.attachCdp(cdp);
     await cdp.send("Target.setDiscoverTargets", { discover: true });
+    // Real downloads (media capture e2e) land inside the scratch layout. The
+    // command is best-effort: a browser without the Browser domain still runs
+    // every test that does not download.
+    await cdp
+      .send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        downloadPath: layout.downloads,
+        eventsEnabled: true,
+      })
+      .catch(() => {});
     return session;
   } catch (error) {
     if (session) {
@@ -2063,6 +2075,10 @@ async function runSelfCheck() {
       assert.equal(env.XDG_RUNTIME_DIR, layout.runtime);
       assert.notEqual(env.XDG_CONFIG_HOME, "/home/user/.config");
       assert.equal(env.DISPLAY, undefined);
+      // Real downloads (media capture e2e) must land inside the same scratch
+      // root that cleanup removes.
+      assertInside(layout.root, layout.downloads, "downloads directory");
+      assert.equal(fs.statSync(layout.downloads).isDirectory(), true);
     } finally {
       removeScratch(layout.root);
     }

@@ -847,6 +847,7 @@ test('deadlineFor maps each live state to a bounded budget', () => {
 
   assert.equal(deadlineFor({ ...base, state: 'streaming', budgets: { streamingStall: 5_000 } }, 0).budgetMs, 5_000);
   assert.equal(deadlineFor({ ...base, state: 'streaming', budgets: { ceilingHard: 50_000 } }, 0).budgetMs, 50_000);
+  assert.equal(deadlineFor({ ...base, state: 'accepted', budgets: { chatCeiling: 5_000 } }, 0).budgetMs, 5_000);
   assert.equal(deadlineFor({ ...base, state: 'queued', budgets: { queue: 0 } }, 0).budgetMs, 1);
 
   const taskInfo = deadlineFor({ ...base, surface: 'task', state: 'streaming' }, 0);
@@ -1179,6 +1180,68 @@ test('Deep Research parks for approval, approves, auto-starts and resumes', () =
   const autoPlan = reduceJob(acceptedJob(), { type: 'deep_research_plan', eventId: 'dr6', autoStart: true }, 1400);
   assert.equal(autoPlan.job.deepResearch.phase, 'auto_started');
   assert.ok(autoPlan.effects.some((e) => e.type === 'note_auto_start'));
+});
+
+test('approval on a parked job is rejected until resume_parked, then approves', () => {
+  let machine = job();
+  machine = reduceJob(machine, { type: 'enqueue', eventId: 'pa1' }, 1000).job;
+  machine = reduceJob(machine, { type: 'deep_research_plan', eventId: 'pa2' }, 1100).job;
+  machine = reduceJob(machine, { type: 'park', eventId: 'pa3', reason: 'approval_timeout' }, 1200).job;
+  assert.equal(machine.state, 'parked');
+  assert.equal(machine.deepResearch.phase, 'parked');
+  assert.equal(machine.deepResearch.needsApproval, true);
+
+  // A parked job has no observation session: approve must not mark the plan
+  // approved while the machine stays parked (it would lose the resume target).
+  const rejected = reduceJob(machine, { type: 'approve', eventId: 'pa4' }, 1300);
+  assert.equal(rejected.job.state, 'parked');
+  assert.equal(rejected.job.deepResearch.phase, 'parked');
+  assert.equal(rejected.job.deepResearch.needsApproval, true);
+  assert.equal(rejected.job.deepResearch.approvedAt, null);
+  assert.ok(rejected.effects.some((e) => e.type === 'reject' && e.reason === 'parked_requires_resume'));
+  assert.ok(!hasEffect(rejected.effects, 'click_start_research'));
+
+  const resumed = reduceJob(machine, { type: 'resume_parked', eventId: 'pa5' }, 1400);
+  assert.equal(resumed.job.state, 'needs_user');
+  assert.equal(resumed.job.parkedReason, null);
+  assert.equal(resumed.job.resumeState, null);
+  assert.ok(hasEffect(resumed.effects, 'reconcile_parked'));
+  assert.ok(hasEffect(resumed.effects, 'arm_watchdog'));
+
+  const approved = reduceJob(resumed.job, { type: 'approve', eventId: 'pa6' }, 1500);
+  assert.equal(approved.job.state, 'thinking');
+  assert.equal(approved.job.deepResearch.phase, 'approved');
+  assert.equal(approved.job.deepResearch.needsApproval, false);
+  assert.equal(approved.job.deepResearch.approvedAt, 1500);
+  assert.ok(approved.effects.some((e) => e.type === 'click_start_research'));
+  assert.ok(hasEffect(approved.effects, 'arm_watchdog'));
+
+  const duplicate = reduceJob(approved.job, { type: 'approve', eventId: 'pa7' }, 1600);
+  assert.equal(duplicate.job.state, 'thinking');
+  assert.ok(duplicate.effects.some((e) => e.type === 'reject' && e.reason === 'nothing_to_approve'));
+  assert.ok(!hasEffect(duplicate.effects, 'click_start_research'));
+});
+
+test('an observed task start records the approval metadata', () => {
+  let machine = job({ surface: 'task' });
+  machine = reduceJob(machine, { type: 'enqueue', eventId: 'ob1' }, 1000).job;
+  machine = reduceJob(machine, { type: 'task_started', eventId: 'ob2', taskId: 'task-1' }, 1100).job;
+  machine = reduceJob(machine, { type: 'task_running', eventId: 'ob3' }, 1200).job;
+  machine = reduceJob(machine, { type: 'task_needs_approval', eventId: 'ob4' }, 1300).job;
+
+  // Gemini started the run itself while the content session was observing it:
+  // the approve event is recorded but the page click was not ours.
+  const observedMachine = {
+    ...machine,
+    state: 'thinking',
+    task: { ...machine.task, phase: 'running' },
+  };
+  const observed = reduceJob(observedMachine, { type: 'approve', eventId: 'ob5', observed: true }, 1400);
+  assert.equal(observed.job.state, 'thinking');
+  assert.equal(observed.job.task.phase, 'running');
+  assert.equal(observed.job.task.needsApproval, false);
+  assert.equal(observed.job.task.approvedAt, 1400);
+  assert.ok(observed.effects.some((e) => e.type === 'approve_task' && e.taskId === 'task-1'));
 });
 
 /* -------------------------------------------------------------------------- */

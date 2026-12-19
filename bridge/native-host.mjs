@@ -53,7 +53,8 @@
  *   Otherwise the client gets an immediate typed error; nothing waits.
  * - Each request owns one deadline timer. Expiry sends `cancel` to the
  *   extension and `timeout` to the client. Client disconnect sends `cancel`
- *   with reason `client_disconnected`.
+ *   with reason `client_disconnected`. A client `cancel` with reason
+ *   `soft_wait` closes the request but the extension keeps the job running.
  * - Nothing is buffered across extension disconnects: pending requests fail
  *   with `extension_state_lost` (or `extension_disconnected` when the port was
  *   never ready). On a re-`hello`, requests the extension still reports in
@@ -100,6 +101,7 @@ import {
 import {
   MAX_WS_FRAME,
   PROTOCOL_VERSION,
+  SOFT_RELEASE_REASON,
   TIMEOUTS,
   isObject,
   validateBridgeFrame,
@@ -866,14 +868,18 @@ export async function startHost(options = {}) {
         }
         const record = client.requests.get(frame.id);
         if (record) {
+          // `soft_wait` is a reserved reason: the caller stopped waiting, so
+          // close this request but let the extension keep the job running.
+          const requestedReason = typeof frame.reason === "string" ? frame.reason : "client_cancel";
+          const cancelReason = requestedReason === SOFT_RELEASE_REASON ? SOFT_RELEASE_REASON : "client_cancel";
           settleRecord(record, {
-            reason: "client_cancel",
+            reason: cancelReason,
             cancelExtension: true,
             clientFrame: {
               v: 1,
               type: "cancelled",
               id: record.localId,
-              reason: typeof frame.reason === "string" ? frame.reason : "client_cancel",
+              reason: requestedReason,
             },
           });
         }

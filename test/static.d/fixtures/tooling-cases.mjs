@@ -219,6 +219,30 @@ function testValidator(scratch) {
   expectManifestFail(
     chromeManifest,
     (data) => {
+      data.permissions = data.permissions.filter((permission) => permission !== "offscreen");
+    },
+    "permissions must be exactly",
+    "missing required Chrome offscreen permission",
+  );
+  expectManifestFail(
+    firefoxManifest,
+    (data) => {
+      data.permissions.push("offscreen");
+    },
+    "does not support the offscreen permission",
+    "Firefox offscreen permission",
+  );
+  expectManifestFail(
+    chromeManifest,
+    (data) => {
+      data.permissions = data.permissions.filter((permission) => permission !== "offscreen");
+    },
+    "extension/offscreen.html is not referenced",
+    "offscreen page without the permission",
+  );
+  expectManifestFail(
+    chromeManifest,
+    (data) => {
       data.permissions.push("<all_urls>");
     },
     "host access must use host_permissions",
@@ -594,6 +618,54 @@ function testValidator(scratch) {
     "javascript: URLs are not allowed",
     "javascript URL in popup",
   );
+
+  // The offscreen document is rooted by the Chrome permission, not by a
+  // manifest key: it must stay reachable, and its script must stay referenced.
+  const offscreen = path.join(extension, "offscreen.html");
+  assert.equal(
+    fs.existsSync(offscreen),
+    true,
+    "extension copy must contain offscreen.html for the offscreen validator cases",
+  );
+  const originalOffscreen = fs.readFileSync(offscreen, "utf8");
+  const offscreenScriptTag = originalOffscreen.match(/<script\b[^>]*\bsrc="([^"]+)"[^>]*>/i);
+  assert.ok(offscreenScriptTag, "offscreen.html must reference an external script");
+  const offscreenScriptPath = offscreenScriptTag[1];
+  const offscreenScriptFile = path.join(extension, offscreenScriptPath);
+  assert.equal(
+    fs.existsSync(offscreenScriptFile),
+    true,
+    `offscreen.html script ${offscreenScriptPath} must exist`,
+  );
+  const originalOffscreenScript = fs.readFileSync(offscreenScriptFile);
+  expectFileFail(
+    offscreen,
+    replaceOnce(originalOffscreen, "</body>", "<script>alert(1)</script></body>"),
+    "inline <script>",
+    "inline script in offscreen page",
+  );
+  expectFileFail(
+    offscreen,
+    originalOffscreen.replace(offscreenScriptTag[0], ""),
+    "is not referenced",
+    "offscreen page without its script",
+  );
+  fs.rmSync(offscreenScriptFile);
+  try {
+    expectCheckFail(repo, "references missing file", "missing offscreen script");
+  } finally {
+    fs.writeFileSync(offscreenScriptFile, originalOffscreenScript);
+  }
+  fs.rmSync(offscreen);
+  try {
+    expectCheckFail(
+      repo,
+      "offscreen permission requires extension/offscreen.html",
+      "missing offscreen page",
+    );
+  } finally {
+    fs.writeFileSync(offscreen, originalOffscreen);
+  }
 
   // PNG structure and symlinks.
   expectFileFail(icon, originalIcon.subarray(0, 24), "icon16.png", "truncated PNG");

@@ -8,7 +8,7 @@ How `gemini-advice/` is organized. The layout follows Omarchy's split between in
 | --- | --- |
 | `AGENTS.md`, `CLAUDE.md` | Canonical agent contract; `CLAUDE.md` is only `@AGENTS.md` |
 | `agents/skills/` | Task procedures read before working in an area |
-| `docs/` | Reference on repository shape, extension boilerplate, and testing |
+| `docs/` | Reference on repository shape, the extension contract, the bridge, and testing |
 | `manual/` | End-user manual, authoritative for installing and using the extension |
 | `plans/` | Substantial design proposals, copied from `plans/0000-template.md` |
 | `manifests/` | Un-staged MV3 manifest templates, one per browser target |
@@ -35,38 +35,40 @@ The manifest templates register content scripts as classic scripts (no static `i
 
 ## Extension runtime
 
-- `extension/background.js` - ES module entry Chrome loads as the MV3 service worker and Firefox loads as the event page.
-- `extension/lib/protocol.js` - canonical wire protocol: constants, frame validators, limits, and result-envelope helpers shared by extension and bridge.
+- `extension/background.js` - ES module entry Chrome loads as the MV3 service worker and Firefox loads as the event page; owns request routing, soft-wait release, media-capture coordination, and durable job state.
+- `extension/lib/protocol.js` - canonical wire protocol: constants (including shared wait defaults and the soft-release reason), frame validators, limits, and result-envelope helpers (approval and media sanitization included) shared by extension and bridge.
 - `extension/lib/framing.js` - native-messaging length framing, chunking/reassembly, and WebSocket text-frame helpers; the bridge re-exports it.
-- `extension/lib/bridge.js` - native-messaging port client for the service worker: connect/reconnect, hello/welcome, outbox, and chunk reassembly.
-- `extension/lib/jobs.js` - pure durable job reducer and turn state machine; no DOM, browser APIs, I/O, or timers.
+- `extension/lib/bridge.js` - native-messaging port client for the service worker: connect and handshake (hello/welcome), frame routing, outbox, inbound slot release on cancel, and chunk reassembly; no reconnect loop.
+- `extension/lib/jobs.js` - pure durable job reducer and turn state machine, including approval, parking/resume, and cancellation transitions; no DOM, browser APIs, I/O, or timers.
 - `extension/lib/store.js` - durable storage: `storage.local` job snapshots/index/outbox, `storage.session` leases, `storage.sync` settings, and the IndexedDB journal/payloads.
 - `extension/lib/watchdog.js` - one-shot failure deadlines backed by alarms or an injectable clock; it never reports completion success.
 - `extension/lib/tabs.js` - owns the dedicated Gemini tab, its unfocused window, and the `gemini-advice` tab group.
+- `extension/lib/media.js` - pure media-capture planner: sanitized `gemini-advice/<job>/<index>-<kind>.<ext>` names, media-URL allowlist, download claim and metadata tracking, size caps, and fixed capture flags; no browser APIs or timers.
+- `extension/offscreen.html`, `extension/offscreen.js` - Chrome-only offscreen BLOBS document that sniffs and hashes blob-backed generated media and creates/revokes the object URLs the service worker downloads; it never touches downloads itself.
 
 ### Content scripts
 
-- `extension/content/selectors.js` - runtime selectors and DOM helpers for the Angular/Quill and React/Lexical frontends; loaded in both worlds.
+- `extension/content/selectors.js` - runtime selectors and DOM helpers for the Angular/Quill and React/Lexical frontends, including tool-menu/chip identity, approval controls, Temporary Chat evidence, and media controls; loaded in both worlds.
 - `extension/content/gemini-parser.js` - StreamGenerate/WebChannel frame parser with both length conventions.
 - `extension/content/gemini-main.js` - MAIN-world passive `fetch`/XHR observer and page-world bridge; never drives the UI or replays requests.
 - `extension/content/protocol-content.js` - classic-script subset of the protocol, parity-tested against `extension/lib/protocol.js`.
 - `extension/content/editor.js` - composer insertion ladder, block-aware readback, and the single send click in the ISOLATED world.
 - `extension/content/completion.js` - turn-scoped completion predicate over positive DOM evidence and settle windows.
-- `extension/content/extract.js` - cloned assistant DOM to Markdown, citations, and media metadata.
+- `extension/content/extract.js` - cloned assistant DOM to Markdown, citations, and media metadata (with optional live download handles for capture).
 - `extension/content/attachments.js` - file attachment plumbing through the hidden file input and MAIN-world paste.
-- `extension/content/gemini-isolated.js` - ISOLATED-world coordinator that owns live turn state and talks to the background worker.
+- `extension/content/gemini-isolated.js` - ISOLATED-world coordinator that owns live turn state, tool activation and Temporary Chat exit, approval reattachment, the media-capture handshake, and the conversation with the background worker.
 
 ### UI pages
 
 - `extension/popup.html`, `extension/popup.css`, `extension/popup.js` - toolbar popup: bridge status, active job, stop/kill, and open-Gemini.
 - `extension/sidepanel.html`, `extension/sidepanel.css`, `extension/sidepanel.js` - operator console in Chrome's side panel or Firefox's sidebar.
-- `extension/options.html`, `extension/options.css`, `extension/options.js` - full-tab options: bridge/install diagnostics, pairing, and settings.
+- `extension/options.html`, `extension/options.css`, `extension/options.js` - full-tab options: connection and bridge/install diagnostics plus settings (default wait, settle window, default surface, opt-in media capture), with capture disabled and explained when the browser lacks the APIs.
 - `extension/icons/icon{16,32,48,128}.png` - extension icons referenced by both templates.
 
 ## Bridge
 
-- `bridge/native-host.mjs` - native-messaging host and Unix-domain-socket broker launched by the browser; routes requests between MCP proxies and the extension.
-- `bridge/mcp-server.mjs` - zero-dependency MCP stdio server that OpenCode spawns; exposes the `gemini_*` tools and forwards calls over the broker socket.
+- `bridge/native-host.mjs` - native-messaging host and Unix-domain-socket broker launched by the browser; routes requests between MCP proxies and the extension, forwards soft-wait releases, and owns per-request deadlines.
+- `bridge/mcp-server.mjs` - zero-dependency MCP stdio server that OpenCode spawns; exposes the six `gemini_*` tools (`ask`, `reply`, `task`, `approve`, `status`, `result`), plans the soft wait separately from the transport deadline, and forwards calls over the broker socket.
 - `bridge/install.mjs` - install, uninstall, doctor, and print-id for the native host manifest, launcher, and runtime token.
 - `bridge/config.mjs` - runtime directories, caps, secure path helpers, and token handling.
 - `bridge/log.mjs` - structured, redacted, metadata-only logging.
@@ -75,13 +77,13 @@ The manifest templates register content scripts as classic scripts (no static `i
 
 ## Skills
 
-- `skills/gemini-advice/SKILL.md` - when and how OpenCode agents consult Gemini: tool surface, Chat versus Tasks, soft-wait rules, budgets, the skeptical workflow, and treating every answer as untrusted advisory output.
+- `skills/gemini-advice/SKILL.md` - when and how OpenCode agents consult Gemini: the six-tool surface, Chat versus Tasks, soft-wait and approval rules, media notes, budgets, the skeptical workflow, and treating every answer as untrusted advisory output.
 
 ## Tests
 
 - `test/all` - aggregate runner for `test/static` and `test/unit/run`.
-- `test/static`, `test/static.d/*-test.sh` - Bash static suite: layout, structural validation, Markdown links, shell syntax/lint, and tooling regressions.
-- `test/unit/run`, `test/unit/*.test.mjs` - Node `--test` unit suite for the pure modules.
-- `test/extension.d/` - separate, explicitly gated browser end-to-end harness; it is not registered in `test/all` and never runs in an everyday profile.
+- `test/static`, `test/static.d/*-test.sh` - Bash static suite: layout, structural validation (including the Chrome-only offscreen permission/page pairing), Markdown links, shell syntax/lint, and tooling regressions.
+- `test/unit/run`, `test/unit/*.test.mjs` - Node `--test` unit suite for the pure modules: protocol/envelope and classic-subset parity (including media sanitization), framing, parser, completion/editor, selectors/extraction (including media metadata), watchdog/job reducer (approval, auto-start rejection, parking/resume, cancellation), store, tabs, native bridge client, host/MCP routing and bounded waits, installer, and attachments.
+- `test/extension.d/` - separate, explicitly gated browser end-to-end harness against a mock Gemini page in a disposable profile; it is not registered in `test/all` and never runs in an everyday profile. Media-capture runs must keep browser downloads inside the disposable profile.
 
 See [extension.md](extension.md) for the manifest and browser contract, and [testing.md](testing.md) for how the tree is verified.

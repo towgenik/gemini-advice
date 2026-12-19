@@ -21,17 +21,21 @@ const GEMINI_MATCH_PREFIX = "https://gemini.google.com/";
 
 // Brave Origin/Chromium keeps the Gemini work in its own tab group, so the
 // extension needs the tabs and tabGroups APIs in addition to the bridge set.
+// Chrome also gets the offscreen permission for the BLOBS document that
+// materializes generated media without a downloadable URL.
 const CHROME_PERMISSIONS = [
   "storage",
   "alarms",
   "nativeMessaging",
   "sidePanel",
   "downloads",
+  "offscreen",
   "tabs",
   "tabGroups",
 ];
 
 // Firefox has no tabGroups API and uses sidebar_action instead of sidePanel.
+// It also has no offscreen API, so media capture stays Chromium-only there.
 const FIREFOX_PERMISSIONS = ["storage", "alarms", "nativeMessaging", "downloads", "tabs"];
 
 const FORBIDDEN_PERMISSIONS = new Set([
@@ -651,6 +655,13 @@ function validatePermissionsAndSecurity(label, manifest, browser) {
 
     if (browser === "firefox" && permissions.includes("sidePanel")) {
       fail(`${label}: Firefox uses sidebar_action instead of the sidePanel permission`);
+    }
+
+    if (browser === "firefox" && permissions.includes("offscreen")) {
+      fail(
+        `${label}: Firefox does not support the offscreen permission; ` +
+          `media capture is Chromium-only. Keep ${JSON.stringify(FIREFOX_PERMISSIONS)}`,
+      );
     }
 
     if (!isDeepStrictEqual(permissions, expected)) {
@@ -1766,6 +1777,23 @@ for (const manifest of [chromeManifest, firefoxManifest]) {
     }
   }
 }
+
+// An offscreen document has no manifest key: the permission is its only
+// manifest evidence. Keep the two together - a permission without the page is
+// dead, and the page without the permission is an unreachable runtime file.
+const OFFSCREEN_PAGE = "offscreen.html";
+if (
+  isObject(chromeManifest) &&
+  Array.isArray(chromeManifest.permissions) &&
+  chromeManifest.permissions.includes("offscreen")
+) {
+  if (fs.existsSync(path.join(EXTENSION_DIR, OFFSCREEN_PAGE))) {
+    references.add(OFFSCREEN_PAGE);
+  } else {
+    fail(`manifests/chrome.json: the offscreen permission requires extension/${OFFSCREEN_PAGE}`);
+  }
+}
+
 for (const reference of [...references].sort()) {
   checkReference("manifests", reference);
 }

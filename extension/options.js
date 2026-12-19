@@ -65,6 +65,26 @@ const elements = {
 const surfaceRadios = [...document.querySelectorAll('input[name="surface"]')];
 const copyButtons = [...document.querySelectorAll("[data-copy-target]")];
 
+/**
+ * Media capture needs Chrome's downloads interception for native downloads and
+ * the offscreen API for blob materialization. Firefox has neither offscreen nor
+ * `downloads.onDeterminingFilename`, so the setting stays disabled there with
+ * an explanation instead of pretending to save media.
+ */
+function captureMediaSupport() {
+  const downloads = globalThis.browser?.downloads ?? globalThis.chrome?.downloads ?? null;
+  const offscreen = globalThis.browser?.offscreen ?? globalThis.chrome?.offscreen ?? null;
+  if (downloads === null || downloads.onDeterminingFilename === undefined) {
+    return { supported: false, reason: "this browser does not support download interception" };
+  }
+  if (offscreen === null) {
+    return { supported: false, reason: "this browser does not support offscreen documents" };
+  }
+  return { supported: true, reason: "" };
+}
+
+const captureSupport = captureMediaSupport();
+
 /** Last settings applied from the background (paused may be null when unknown). */
 let currentSettings = { ...DEFAULTS, paused: null };
 /** True while the user has unsaved edits, so pushed state never clobbers the form. */
@@ -335,7 +355,7 @@ function populateForm(settings) {
   elements.defaultWait.value = String(settings.defaultWaitMs);
   elements.settle.value = String(settings.settleMs);
   for (const radio of surfaceRadios) radio.checked = radio.value === settings.surface;
-  elements.captureMedia.checked = settings.captureMedia === true;
+  elements.captureMedia.checked = captureSupport.supported && settings.captureMedia === true;
 }
 
 function readFormSettings() {
@@ -347,7 +367,7 @@ function readFormSettings() {
       defaultWaitMs: wait.value,
       settleMs: settle.value,
       surface: SURFACES.has(surface) ? surface : DEFAULTS.surface,
-      captureMedia: elements.captureMedia.checked,
+      captureMedia: captureSupport.supported && elements.captureMedia.checked,
     },
     adjusted: wait.adjusted || settle.adjusted,
   };
@@ -578,22 +598,14 @@ async function onReset() {
 // Wiring
 // ---------------------------------------------------------------------------
 
-/**
- * The MCP snippet hint in the static page lists the exposed tools. gemini_task
- * is part of the shipped surface, so complete the hint here instead of editing
- * the markup (this page owns only its script). Idempotent.
- */
-function mentionTaskTool() {
-  const snippet = document.getElementById("mcp-config");
-  const hint = snippet?.closest(".code-block")?.nextElementSibling ?? null;
-  if (!hint || !hint.classList || !hint.classList.contains("hint")) return;
-  const text = hint.textContent ?? "";
-  if (!text.includes("gemini_ask") || text.includes("gemini_task")) return;
-  hint.textContent = text.replace("gemini_ask", "gemini_ask, gemini_task");
-}
-
 function init() {
   populateForm(DEFAULTS);
+
+  if (!captureSupport.supported) {
+    elements.captureMedia.checked = false;
+    elements.captureMedia.disabled = true;
+    elements.captureMedia.title = `Generated media capture is unavailable: ${captureSupport.reason}.`;
+  }
 
   elements.refreshState.addEventListener("click", () => {
     void refreshState();
@@ -641,7 +653,6 @@ function init() {
     });
   }
 
-  mentionTaskTool();
   void refreshState({ quiet: true });
 }
 

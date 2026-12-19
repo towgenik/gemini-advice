@@ -29,6 +29,7 @@
  *     {channel:"gemini-advice", type:"ATTACH_FILES", requestId,
  *      files:[{name, mime, dataBase64}]}
  *     {channel:"gemini-advice", type:"INSERT_PROMPT", requestId, text}
+ *     {channel:"gemini-advice", type:"FETCH_BLOB", requestId, url, maxBytes}
  *
  *   Outbound (MAIN -> ISOLATED), envelope
  *     {channel:"gemini-advice", source:"main", nonce?, type}:
@@ -37,6 +38,7 @@
  *     PONG         {requestId?}
  *     ATTACH_RESULT{requestId?, ok, count, error?}
  *     INSERT_RESULT{requestId, ok, method?, readback?, error?}
+ *     BLOB_RESULT  {requestId, ok, mime?, bytes?, dataBase64?, error?}
  *     STREAM_START {transport, host, path, method, status?}
  *     STREAM_SNAPSHOT
  *                  {transport, host, path, textLength, thoughtsLength,
@@ -95,7 +97,9 @@
     MAX_FILE_BYTES: 100 * 1024 * 1024,
     MAX_TOTAL_BYTES: 200 * 1024 * 1024,
     MAX_FILENAME_CHARS: 200,
-    MAX_MIME_CHARS: 120
+    MAX_MIME_CHARS: 120,
+    MAX_BLOB_URL_CHARS: 4096,
+    MAX_BLOB_BYTES: 16 * 1024 * 1024
   });
 
   const TRANSPORTS = Object.freeze({
@@ -120,11 +124,13 @@
     PING: "PING",
     ATTACH_FILES: "ATTACH_FILES",
     INSERT_PROMPT: "INSERT_PROMPT",
+    FETCH_BLOB: "FETCH_BLOB",
     INIT_ACK: "INIT_ACK",
     MAIN_READY: "MAIN_READY",
     PONG: "PONG",
     ATTACH_RESULT: "ATTACH_RESULT",
     INSERT_RESULT: "INSERT_RESULT",
+    BLOB_RESULT: "BLOB_RESULT",
     STREAM_START: "STREAM_START",
     STREAM_SNAPSHOT: "STREAM_SNAPSHOT",
     STREAM_END: "STREAM_END"
@@ -160,6 +166,9 @@
       attachRequests: 0,
       attachSuccesses: 0,
       attachFailures: 0,
+      blobRequests: 0,
+      blobSuccesses: 0,
+      blobFailures: 0,
       ignoredMessages: 0,
       lastTransport: null,
       lastPath: null
@@ -958,6 +967,13 @@
           }
           handleInsertPrompt(data);
           break;
+        case MESSAGE.FETCH_BLOB:
+          if (!nonceMatches(data)) {
+            state.counters.ignoredMessages += 1;
+            break;
+          }
+          handleFetchBlob(data);
+          break;
         default:
           state.counters.ignoredMessages += 1;
           break;
@@ -1423,6 +1439,159 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Blob read fallback: the ISOLATED world can normally fetch the page's own
+  // blob: URL, but when that is blocked the MAIN world reads it instead. Only
+  // same-origin blob: URLs are accepted; nothing is fetched from the network,
+  // and bytes are capped before base64 encoding.
+  // ---------------------------------------------------------------------------
+
+  function isValidBlobUrl(value) {
+    if (typeof value !== "string" || value.length === 0 || value.length > LIMITS.MAX_BLOB_URL_CHARS) return false;
+    if (value.slice(0, 5).toLowerCase() !== "blob:") return false;
+    try {
+      const inner = new URL(value.slice(5));
+      const origin = getOrigin();
+      if (origin !== "*" && inner.origin !== origin) return false;
+      return inner.protocol === "https:" || inner.protocol === "http:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getBase64Encoder() {
+    const win = getWindow();
+    if (win && typeof win.btoa === "function") return function (binary) { return win.btoa(binary); };
+    if (typeof global.btoa === "function") return function (binary) { return global.btoa(binary); };
+    return null;
+  }
+
+  function encodeBytesBase64(bytes) {
+    const encode = getBase64Encoder();
+    if (!encode) return null;
+    const chunks = [];
+    const step = 3 * 4096;
+    for (let offset = 0; offset < bytes.length; offset += step) {
+      const slice = bytes.subarray(offset, Math.min(bytes.length, offset + step));
+      let binary = "";
+      for (let i = 0; i < slice.length; i += 1) binary += String.fromCharCode(slice[i]);
+      try {
+        chunks.push(encode(binary));
+      } catch (_) {
+        return null;
+      }
+    }
+    return chunks.join("");
+  }
+
+  async function readResponseBytes(response, cap) {
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const step = await reader.read();
+        if (!step || step.done) break;
+        const value = step.value;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += chunk.length;
+        if (total > cap) {
+          try {
+            const pending = reader.cancel();
+            if (pending && typeof pending.catch === "function") pending.catch(function () {});
+          } catch (_) {
+            // Already closed.
+          }
+          return { ok: false, error: "too_large" };
+        }
+        chunks.push(chunk);
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (let i = 0; i < chunks.length; i += 1) {
+        bytes.set(chunks[i], offset);
+        offset += chunks[i].length;
+      }
+      return { ok: true, bytes: bytes };
+    }
+    const buffer = await response.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length > cap) return { ok: false, error: "too_large" };
+    return { ok: true, bytes: bytes };
+  }
+
+  function postBlobResult(requestId, fields) {
+    const payload = { requestId: requestId };
+    if (fields && typeof fields === "object") {
+      if (fields.ok === true) payload.ok = true;
+      else payload.ok = false;
+      if (typeof fields.mime === "string") payload.mime = fields.mime.slice(0, LIMITS.MAX_MIME_CHARS);
+      if (typeof fields.bytes === "number" && isFinite(fields.bytes)) payload.bytes = fields.bytes;
+      if (typeof fields.dataBase64 === "string") payload.dataBase64 = fields.dataBase64;
+      if (typeof fields.error === "string") payload.error = safeCode(fields.error) || "fetch_failed";
+    }
+    postToIsolated(MESSAGE.BLOB_RESULT, payload);
+  }
+
+  async function handleFetchBlob(data) {
+    state.counters.blobRequests += 1;
+    const requestId = isValidRequestId(data.requestId) ? data.requestId : null;
+    if (!requestId) {
+      state.counters.blobFailures += 1;
+      return;
+    }
+    if (!isValidBlobUrl(data.url)) {
+      state.counters.blobFailures += 1;
+      postBlobResult(requestId, { ok: false, error: "invalid_url" });
+      return;
+    }
+    const cap = numberOr(data.maxBytes, 8 * 1024 * 1024);
+    if (cap <= 0 || cap > LIMITS.MAX_BLOB_BYTES) {
+      state.counters.blobFailures += 1;
+      postBlobResult(requestId, { ok: false, error: "invalid_cap" });
+      return;
+    }
+    const win = getWindow();
+    if (!win || typeof win.fetch !== "function") {
+      state.counters.blobFailures += 1;
+      postBlobResult(requestId, { ok: false, error: "fetch_unavailable" });
+      return;
+    }
+    try {
+      const response = await win.fetch(data.url);
+      if (!response || response.ok === false) {
+        state.counters.blobFailures += 1;
+        postBlobResult(requestId, { ok: false, error: "fetch_failed" });
+        return;
+      }
+      let mime = "";
+      try {
+        mime = response.headers && typeof response.headers.get === "function"
+          ? String(response.headers.get("content-type") || "").split(";")[0].trim()
+          : "";
+      } catch (_) {
+        mime = "";
+      }
+      const read = await readResponseBytes(response, cap);
+      if (!read.ok) {
+        state.counters.blobFailures += 1;
+        postBlobResult(requestId, { ok: false, error: read.error || "fetch_failed" });
+        return;
+      }
+      const dataBase64 = encodeBytesBase64(read.bytes);
+      if (dataBase64 === null) {
+        state.counters.blobFailures += 1;
+        postBlobResult(requestId, { ok: false, error: "encode_failed" });
+        return;
+      }
+      state.counters.blobSuccesses += 1;
+      postBlobResult(requestId, { ok: true, mime: mime, bytes: read.bytes.length, dataBase64: dataBase64 });
+    } catch (_) {
+      state.counters.blobFailures += 1;
+      postBlobResult(requestId, { ok: false, error: "fetch_failed" });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Installation and diagnostics surface
   // ---------------------------------------------------------------------------
 
@@ -1469,6 +1638,9 @@
         attachRequests: state.counters.attachRequests,
         attachSuccesses: state.counters.attachSuccesses,
         attachFailures: state.counters.attachFailures,
+        blobRequests: state.counters.blobRequests,
+        blobSuccesses: state.counters.blobSuccesses,
+        blobFailures: state.counters.blobFailures,
         ignoredMessages: state.counters.ignoredMessages,
         lastTransport: state.counters.lastTransport,
         lastPath: state.counters.lastPath

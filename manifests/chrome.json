@@ -35,6 +35,7 @@
     "nativeMessaging",
     "sidePanel",
     "downloads",
+    "offscreen",
     "tabs",
     "tabGroups"
   ],
