@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-suites=("test/static")
+suites=("test/static" "test/unit/run")
 
 # Run every suite even when an earlier one fails, so a single failure cannot
 # hide the rest of the results.

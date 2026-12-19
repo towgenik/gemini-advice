@@ -2,9 +2,101 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <title>gemini-advice</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>gemini-advice console</title>
+    <link rel="stylesheet" href="sidepanel.css">
+    <script type="module" src="sidepanel.js"></script>
   </head>
   <body>
-    <p>gemini-advice scaffold - no functionality yet.</p>
+    <header class="app-header">
+      <div class="title-row">
+        <h1>gemini-advice</h1>
+        <span id="connection-badge" class="badge" data-tone="idle">connecting</span>
+      </div>
+      <p id="instance-label" class="muted small">operator console</p>
+    </header>
+
+    <main class="console">
+      <section class="card" aria-labelledby="status-heading">
+        <h2 id="status-heading">Connection</h2>
+        <ul class="leg-list">
+          <li class="leg">
+            <span id="bridge-leg-dot" class="leg-dot" data-tone="idle" aria-hidden="true"></span>
+            <span class="leg-body">
+              <span class="leg-name">Bridge</span>
+              <span id="bridge-leg-detail" class="leg-detail">waiting for background</span>
+            </span>
+          </li>
+          <li class="leg">
+            <span id="tab-leg-dot" class="leg-dot" data-tone="idle" aria-hidden="true"></span>
+            <span class="leg-body">
+              <span class="leg-name">Gemini tab</span>
+              <span id="tab-leg-detail" class="leg-detail">not checked yet</span>
+            </span>
+          </li>
+          <li class="leg">
+            <span id="login-leg-dot" class="leg-dot" data-tone="idle" aria-hidden="true"></span>
+            <span class="leg-body">
+              <span class="leg-name">Sign-in</span>
+              <span id="login-leg-detail" class="leg-detail">unknown</span>
+            </span>
+          </li>
+        </ul>
+        <p class="muted small">
+          The Gemini tab runs in its own non-focused &ldquo;gemini-advice&rdquo; group inside a separate window,
+          so it never interrupts your browsing.
+        </p>
+      </section>
+
+      <section class="card" aria-labelledby="controls-heading">
+        <h2 id="controls-heading">Controls</h2>
+        <div class="button-grid">
+          <button id="pause-button" type="button" class="button" aria-pressed="false" disabled>
+            Pause queue
+          </button>
+          <button id="stop-button" type="button" class="button danger" disabled>Stop all</button>
+          <button id="open-gemini" type="button" class="button secondary">Open Gemini</button>
+          <button id="open-options" type="button" class="button secondary">Options</button>
+        </div>
+        <p id="task-capability" class="muted small" data-tone="idle">Tasks surface not detected</p>
+      </section>
+
+      <section class="card" aria-labelledby="active-heading">
+        <h2 id="active-heading">Active advice</h2>
+        <div id="active-job" class="stack">
+          <p class="empty">No advice running.</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="queue-heading">
+        <div class="section-header">
+          <h2 id="queue-heading">Queue <span id="queue-count" class="count">0</span></h2>
+          <button id="clear-queue" type="button" class="button small secondary" disabled>Clear</button>
+        </div>
+        <ul id="queue-list" class="job-list"></ul>
+        <p id="queue-empty" class="empty">No advice queued.</p>
+      </section>
+
+      <section class="card" aria-labelledby="result-heading">
+        <h2 id="result-heading">Last result</h2>
+        <div id="last-result" class="stack">
+          <p class="empty">Nothing returned yet.</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="counts-heading">
+        <h2 id="counts-heading">Activity</h2>
+        <dl id="counts" class="counts"></dl>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <p id="live-status" class="sr-only" role="status" aria-live="polite"></p>
+      <p class="muted small">Updates are pushed from the extension; this panel does not poll.</p>
+    </footer>
+
+    <noscript>
+      <p class="empty">This console needs JavaScript to show live advice state.</p>
+    </noscript>
   </body>
 </html>

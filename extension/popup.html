@@ -2,9 +2,71 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>gemini-advice</title>
+    <link rel="stylesheet" href="popup.css">
+    <script src="popup.js" defer></script>
   </head>
   <body>
-    <p>gemini-advice scaffold - no functionality yet.</p>
+    <main class="popup" aria-labelledby="popup-title">
+      <header class="header">
+        <h1 id="popup-title" class="header__title">gemini-advice</h1>
+        <span id="paused-chip" class="chip" hidden>Paused</span>
+      </header>
+
+      <section class="badges" aria-label="Connection status">
+        <span id="badge-bridge" class="badge badge--unknown">
+          <span class="badge__dot" aria-hidden="true"></span>
+          <span id="badge-bridge-text" class="badge__text">Bridge ?</span>
+        </span>
+        <span id="badge-tab" class="badge badge--unknown">
+          <span class="badge__dot" aria-hidden="true"></span>
+          <span id="badge-tab-text" class="badge__text">Tab ?</span>
+        </span>
+        <span id="badge-gemini" class="badge badge--unknown">
+          <span class="badge__dot" aria-hidden="true"></span>
+          <span id="badge-gemini-text" class="badge__text">Gemini ?</span>
+        </span>
+      </section>
+
+      <section class="panel" aria-labelledby="job-heading">
+        <div class="panel__head">
+          <h2 id="job-heading" class="panel__title">Active job</h2>
+          <span id="queue-count" class="muted">Queue --</span>
+        </div>
+        <p id="job-empty" class="muted panel__empty">No active job.</p>
+        <div id="job-detail" class="job" hidden>
+          <div class="job__meta">
+            <span id="job-state" class="job__state"></span>
+            <span id="job-elapsed" class="muted" title="Elapsed time"></span>
+          </div>
+          <p id="job-preview" class="job__preview" hidden></p>
+          <p id="job-id" class="job__id"></p>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="pause-button" class="button button--primary" type="button" disabled>Pause</button>
+        <button id="cancel-button" class="button" type="button" disabled>Cancel</button>
+        <button id="stop-button" class="button button--danger" type="button" disabled>Stop all</button>
+      </div>
+
+      <div class="actions actions--secondary">
+        <button id="open-gemini-button" class="button button--ghost" type="button">Open Gemini</button>
+        <button id="open-panel-button" class="button button--ghost" type="button">Side panel</button>
+        <button id="open-options-button" class="button button--ghost" type="button">Options</button>
+      </div>
+
+      <section class="panel panel--last" aria-labelledby="last-heading">
+        <div class="panel__head">
+          <h2 id="last-heading" class="panel__title">Last result</h2>
+          <span id="last-at" class="muted"></span>
+        </div>
+        <p id="last-state" class="muted">Nothing yet.</p>
+        <p id="last-preview" class="last__preview" hidden></p>
+      </section>
+
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </main>
   </body>
 </html>

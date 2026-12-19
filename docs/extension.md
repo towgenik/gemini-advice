@@ -1,59 +1,151 @@
-# Extension boilerplate
+# Extension reference
 
-Reference for the blank cross-browser extension scaffold. Read [`agents/skills/extension-development.md`](../agents/skills/extension-development.md) before replacing placeholders or changing the manifest templates.
+`gemini-advice` is an MV3 browser extension that lets OpenCode agents consult the real Gemini web app at `https://gemini.google.com/app` through a local native-messaging bridge. It drives Gemini's own UI in a dedicated tab and returns compact, structured answers; it never calls the Gemini API. This document is the extension and manifest reference. The bridge process, Unix domain socket and MCP server are documented in [`docs/bridge.md`](bridge.md); their source lives under [`bridge/`](../bridge/).
+
+Read [`agents/skills/extension-development.md`](../agents/skills/extension-development.md) before changing manifests, content scripts or browser code. The architecture rationale and live-proof record are in [`plans/0001-gemini-advice-extension.md`](../plans/0001-gemini-advice-extension.md); build assignment status is in [`plans/0002-build-ledger.md`](../plans/0002-build-ledger.md).
 
 ## Targets
 
-| Concern | Chrome / Chromium | Firefox |
+| Concern | Chrome / Chromium (Brave Origin) | Firefox (experimental) |
 | --- | --- | --- |
-| Template | `manifests/chrome.json` | `manifests/firefox.json` |
-| Minimum version | Chrome 148 | Firefox 142 |
+| Template | [`manifests/chrome.json`](../manifests/chrome.json) | [`manifests/firefox.json`](../manifests/firefox.json) |
+| Status | v1 target; live-tested on Brave Origin 159 | Template kept honest, not a parity claim |
+| Minimum version | Chrome 148 (`minimum_chrome_version`) | Firefox 142 (`strict_min_version`) |
 | Background | `background.service_worker`, ES module | `background.scripts`, ES module event page |
 | Toolbar popup | `action.default_popup` | `action.default_popup` |
 | Options | `options_ui`, full tab | `options_ui`, full tab |
 | Side UI | `side_panel` plus the `sidePanel` permission | `sidebar_action`, `open_at_install: false`, no permission |
+| Tab grouping | `tabs` plus `tabGroups` | `tabs` only; Firefox has no `tabGroups` API |
+| Extension identity | `key` pins the Chromium extension ID | `browser_specific_settings.gecko.id` |
+| Data declaration | no key | `gecko.data_collection_permissions.required: ["websiteContent"]` |
 | Extension APIs | standard `browser.*` namespace | standard `browser.*` namespace |
-| Data declaration | no key | `browser_specific_settings.gecko.data_collection_permissions.required: ["none"]` |
 
-Chrome 148+ exposes the standard `browser.*` namespace for the scaffold's pages and background, and Firefox has it natively, so extension code can call `browser.*` on both targets. Chrome withholds `browser.*` from extensions that declare `devtools_page` until Chrome 152; the blank scaffold has no DevTools page. If one is added, raise `minimum_chrome_version` to 152 (and update this document and the validator) or keep using `chrome.*` with an alias. Chrome uses a service worker and Firefox uses an event page because Firefox does not support `background.service_worker`; the same `background.js` module runs in both. The side-panel HTML is shared, but the APIs behind it differ between browsers and should be feature-detected when implemented.
+The live product target is Brave Origin 159+/Chromium 159+ on Linux; the manifest floor is Chrome 148 because that is the oldest baseline on which the extension's pages and service worker use the standard `browser.*` namespace without a DevTools page. Chrome withholds `browser.*` from extensions that declare `devtools_page` until Chrome 152, so adding a DevTools page means raising `minimum_chrome_version` or adding an alias. Firefox uses an event page instead of a service worker because Firefox does not support `background.service_worker`; the same `background.js` module is loaded either way, and the side-panel HTML is shared even though the APIs behind it differ (`sidePanel` on Chrome, `sidebar_action` on Firefox). Firefox parity still needs live event-page, CSP and Gemini-driver spikes before it can be called supported.
 
-Firefox requires `browser_specific_settings.gecko.id` for MV3 signing. The blank value `gemini-advice@example.invalid` is a deliberate development placeholder: replace it with a stable ID the project controls before submitting to addons.mozilla.org. `data_collection_permissions.required` is a real declaration, not boilerplate. `["none"]` is correct only while nothing leaves the browser; update it before sending any data off-device, including page content or prompts sent to an API.
+## Identity and version
 
-Canonical references: [Chrome manifest reference](https://developer.chrome.com/docs/extensions/reference/manifest), [Chrome `browser.*` namespace](https://developer.chrome.com/docs/extensions/develop/concepts/browser-namespace), [MDN `background`](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background), [MDN `browser_specific_settings`](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_specific_settings), [Firefox data consent](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/).
+- The Chromium extension ID is `pmmdhfddglheeneepgmodfmioghcihin`. It is derived from the `key` in [`manifests/chrome.json`](../manifests/chrome.json) exactly as Chromium derives it: SHA-256 of the base64-decoded DER SubjectPublicKeyInfo, first 16 bytes, each nibble mapped to `a`-`p`. `node bridge/install.mjs print-id` prints the same value.
+- `key` is the public key only. The matching private key is never committed, and the native host manifest accepts only `chrome-extension://pmmdhfddglheeneepgmodfmioghcihin/` as the caller origin, so a different unpacked build cannot impersonate the extension.
+- Firefox requires `browser_specific_settings.gecko.id` for MV3 signing. The current `gemini-advice@example.invalid` is a development placeholder and must be replaced with a stable ID the project controls before submitting to addons.mozilla.org.
+- The version is `0.2.0` in `package.json` and in both templates. It must stay a three-part numeric version (browsers reject pre-release tags) and all three copies must match; the validator enforces the parity.
 
-## Shared metadata and file contract
+## Permissions and host access
 
-- Both templates must agree on `name`, `version`, `description`, `icons`, `action`, and `options_ui`. The version must be a three-part numeric version (SemVer core; browsers reject pre-release tags) and must match `package.json` (`0.1.0` initially).
-- All manifest paths are relative to the staged extension root (`extension/`); no absolute paths, `..` segments, remote URLs, or symlinks.
-- Every referenced path must exist as a regular file under `extension/`.
-- Icons are PNG with dimensions matching their manifest size keys: 16, 32, 48, and 128. The validator checks PNG chunks, CRCs, IHDR fields, scanline filter bytes, zlib image data, and dimensions. Chrome does not accept SVG extension icons.
-- `background.js` is a comment-only ES module. `popup.html`, `options.html`, and `sidepanel.html` are identical static placeholder shells with no scripts, styles, forms, links, or external URLs.
-- `extension/content/` stays empty (`.gitkeep` only) until a real content script is registered.
+Permissions are granted only for behavior that uses them. [`scripts/check-scaffold.mjs`](../scripts/check-scaffold.mjs) pins the exact arrays, so adding a permission means changing the validator, the manifests and the code that uses it together.
 
-`manifests/` is not loadable on its own. `npm run stage` materializes `dist/<browser>/` by copying `extension/` and a template renamed to `manifest.json`. That output is ignored and should be created only for a deliberate browser smoke test. `npm run stage -- chrome --out <dir>` or `firefox` stages one target; `all` is the default. Inside the repository, staging is allowed only under ignored `dist/`; any `--out` value must otherwise name a scratch directory outside the repository. Scratch targets are never overwritten, and staging is built in temporary sibling directories before anything is published.
+| Permission | Chrome / Brave Origin | Firefox | Why |
+| --- | --- | --- | --- |
+| `storage` | yes | yes | Durable job snapshots and index, ephemeral leases, tiny settings; payloads and the event journal live in IndexedDB. Access levels are set to `TRUSTED_CONTEXTS` where the API exists. |
+| `alarms` | yes | yes | One-shot watchdog deadlines (minimum 30 s) and native-port resurrection after service-worker death. Alarms report expiry only, never answer completion. |
+| `nativeMessaging` | yes | yes | `runtime.connectNative` to the `com.gemini.advice` host. The open native port keeps the MV3 service worker strongly alive while a request waits, without a TCP port or heartbeat. |
+| `sidePanel` | yes | no | Chrome/Brave operator console. Firefox uses `sidebar_action`, which needs no permission. |
+| `downloads` | yes | yes | Declared for the reserved media-capture slice. Until capture exists, the `downloads.onDeterminingFilename` listener is a strict pass-through that never reroutes a user download, and the Options capture setting is disabled. |
+| `tabs` | yes | yes | Own, query and create the dedicated Gemini tab; detect frozen/discarded/closed tabs; read the conversation URL; tab-group bookkeeping. |
+| `tabGroups` | yes | no | Put the dedicated tab in its own non-intrusive `gemini-advice` group. Firefox has no tabGroups API, so the Firefox build uses the dedicated window alone. |
 
-## Blankness guardrails
+Host access is exactly `https://gemini.google.com/*` in both templates: no `<all_urls>`, no `activeTab`, no `scripting`, and no host pattern hidden in `permissions`. The content scripts, tab claim, URL checks and downloads listener are all scoped to Gemini.
 
-`scripts/check-scaffold.mjs` enforces the blank scaffold before real code exists:
+The validator keeps a fixed deny list (for example `cookies`, `webRequest`, `debugger`, `identity`, `scripting`, `webNavigation`, `history`, `proxy`) and rejects `optional_permissions`, `optional_host_permissions`, `web_accessible_resources` and `externally_connectable` in v1. The extension never reads Gemini cookies, authorization tokens or account identity; the browser's own session is what signs the page in.
 
-- No `manifest.json` anywhere in the repository at rest. The validator scans the repository outside ignored output and cache directories, so a stray manifest in the root, `extension/`, `manifests/`, docs, or fixtures fails.
-- Manifest version 3; shared metadata identical across templates; valid three-part numeric version matching `package.json`.
-- Exact top-level key allowlists and action/options shapes, exact background shapes, Chrome permissions exactly `["sidePanel"]`, and no other permission arrays. Firefox requires a valid email-like or GUID gecko ID of at most 80 characters, a minimum version of 142 or newer, and `data_collection_permissions.required` of `["none"]`.
-- Every manifest-referenced path exists as a regular file under `extension/`; every icon passes PNG structural validation at the declared size.
-- `background.js` contains only comments and whitespace; each HTML page equals the canonical placeholder shell; no extra runtime files exist; no symlinks exist under `extension/`.
-- `extension/content/` contains only `.gitkeep`.
+## Content scripts
 
-This is a temporary bootstrap gate. Once implementation begins, replace or retire the blankness rules in the same change that adds real code and real tests. Do not leave the validator red or delete it without a replacement.
+Both templates register two content-script entries with the same order. Both match `https://gemini.google.com/*`, run at `document_start`, and set `all_frames: false`, so only the top Gemini frame is touched and the observers install before the page's own scripts.
 
-## Adding capabilities later
+| World | Files in load order | Role |
+| --- | --- | --- |
+| `MAIN` | `content/gemini-parser.js`, `content/gemini-main.js` | Passive network observer and page-world helper. |
+| `ISOLATED` | `content/protocol-content.js`, `content/selectors.js`, `content/editor.js`, `content/completion.js`, `content/extract.js`, `content/attachments.js`, `content/gemini-isolated.js` | DOM driver, turn state machine, extraction and the coordinator. |
 
-- **Permissions:** add API or host permissions only in the change whose code uses them. Prefer `activeTab` plus `scripting` over broad host access. The blank scaffold has no `storage`, `tabs`, `scripting`, or host permissions on purpose.
-- **Content scripts:** register `content_scripts` only when needed, with explicit `matches` and files that exist. Static content scripts are classic scripts: Chrome does not support `type: "module"` there, so no static `import` or `export`. Message the background module for privileged work.
-- **Web-accessible resources:** omit until needed. Expose the exact files and matches required, never broad globs or scripts unnecessarily.
-- **Background code:** register listeners synchronously at the top level, keep state in `browser.storage` or IndexedDB rather than globals, use alarms rather than long timers, and do not assume `window` or DOM in a service worker.
-- **Pages:** MV3's default CSP blocks inline scripts and inline event handlers. Put any future JavaScript in separate files shipped in the staged extension.
-- **Build tooling:** none beyond staging. Add a bundler, framework, or dependency only when a concrete feature needs it, and update this document and the skill with that change.
+Order is load order: static content scripts are classic scripts with no `import` or `export`, and each file exposes a global consumed by later files (`GeminiAdviceSelectors`, `GeminiAdviceParser`, `GeminiAdviceCompletion`, `GeminiAdviceEditor`, and so on). A URL must appear in exactly one world: Chromium injects a duplicate content-script URL only once per frame, so listing `selectors.js` in both worlds would run it in MAIN only and leave the isolated driver without `GeminiAdviceSelectors` (`GA_PING` reports a null `editorKind`, `GA_RUN` fails with `internal_error`). The classic protocol subset loads first in the isolated bundle, shared selectors load next, and the coordinator (`gemini-isolated.js`) loads last. The canonical protocol lives in `extension/lib/protocol.js` as ESM; `content/protocol-content.js` is the parity-tested classic subset.
 
-## Deliberately not included
+The MAIN entry hooks `window.fetch` and `XMLHttpRequest.prototype.open/send` non-destructively: it calls the original first, returns the page's own response unchanged, and only drains a clone (cancelled at a 2 MiB cap) for allowlisted Gemini generation hosts. It never sends a request, replays a token or modifies a request. It also joins the page's own `postMessage` channel to help the isolated driver attach already-materialized files to Gemini's hidden file input.
 
-No API keys, network code, content scripts, host permissions, analytics, signing material, icon artwork, packaging pipeline, release workflow, or product behavior. The browser targets are the working baseline (Chrome 148+, Firefox 142+; Firefox 142 is the minimum that supports `data_collection_permissions` on Firefox for Android as well as desktop). Changing them is an implementation decision, not scaffold maintenance.
+The two worlds talk only through `window.postMessage` on channel `gemini-advice`, with a per-document nonce and a strict schema. The nonce is correlation, never a security boundary: the page shares the MAIN world and can forge anything. The isolated side accepts a message only when `event.source` is this window, `event.origin` is this origin, and every field is schema- and size-checked. Page-originated messages are advisory and never authorize an action.
+
+## Security and CSP
+
+- Neither template declares `content_security_policy`, so MV3's default applies (`script-src 'self'; object-src 'self'`). All JavaScript is external files inside the staged extension; the HTML pages contain no inline script, no inline event handlers and no `javascript:` URLs, and no page uses `eval` or remote code.
+- If a CSP override is ever added, [`scripts/check-scaffold.mjs`](../scripts/check-scaffold.mjs) allows only `extension_pages` and rejects `unsafe-eval`, `unsafe-inline`, wildcards, `http:`, `https:`, `data:` and remote script origins. Native messaging needs no `connect-src`; a loopback WebSocket fallback would add `connect-src` for `127.0.0.1` only, and that fallback is not enabled in v1.
+- There are no web-accessible resources and no `externally_connectable` entry, so pages and other extensions cannot reach extension files or message the extension directly.
+- The Gemini page is untrusted input. The MAIN observer is passive and fail-open; the isolated world never exposes extension APIs to the page; extracted text is sanitized (control, bidi, zero-width and ANSI sequences stripped, HTML escaped outside code, only `http(s)` links kept) and wrapped by `extension/lib/protocol.js` in the nonce-delimited `GEMINI-ADVICE/1` envelope with `trust=UNTRUSTED-ADVISORY` and `verification=REQUIRED`.
+- Results are compact by construction: an 8 KiB answer preview by default (32 KiB hard cap, below the proven 51,200-byte MCP display cap), at most a few citations, media only when a local path exists, no prompt echo, no DOM dump and no thinking traces. `full_path` is reserved and never populated because no full-answer file is written: the complete answer is stored durably as an extension payload and paged through `gemini_result` with `offset`/`max_chars`. URL-only media from the page is dropped and flagged `media_unavailable`/`media_not_materialized` instead of being mislabelled as a file path.
+- No secrets are stored in the extension. `extension/lib/store.js` rejects secret-looking keys, the bridge token stays in the bridge runtime directory (0600), and the Unix socket lives in a 0700 directory with a 0600 socket. Logs carry IDs, stages, durations and error codes, never prompts or answers by default.
+
+## Runtime architecture
+
+```text
+OpenCode agent
+  -> MCP stdio JSON-RPC          bridge/mcp-server.mjs
+  -> Unix domain socket         $XDG_RUNTIME_DIR/gemini-advice/bridge.sock
+  -> native-messaging broker    bridge/native-host.mjs
+  -> native messaging           com.gemini.advice
+  -> extension service worker   extension/background.js
+  -> content scripts            MAIN observer + ISOLATED driver
+  -> https://gemini.google.com/app
+```
+
+- **Background:** `background.js` is the service-worker (Chrome) or event-page (Firefox) entry. It is the single writer of durable job state and owns the native port, request routing, the dedicated tab lifecycle and watchdog alarms. State lives in `storage.local` (job snapshots and outbox), `storage.session` (leases and presence), `storage.sync` (settings only) and an IndexedDB journal; correctness never assumes the worker survives, and every wake reconciles persisted records against real tabs, ports and content sessions.
+- **Dedicated tab:** the extension owns one Gemini tab in its own normal window that is never focused or raised. On Chromium the tab is pinned, muted, active, `autoDiscardable: false` and grouped under the purple `gemini-advice` tab group. It never adopts a user tab, never touches user conversations and never steals focus.
+- **Toolbar popup:** connection badges (bridge, tab, Gemini), the active job, queue count, the last result, and pause/cancel/stop controls plus shortcuts to Gemini, the side panel and options.
+- **Side panel / sidebar:** the live operator console. It is push-driven over a runtime port (snapshot then patches, no polling) and shows connection legs, active advice, queue, last result, activity counts and pause/stop/clear controls. Firefox renders the same page through `sidebar_action`.
+- **Options:** settings for the default wait (15 s to 30 min, default 180 s), settle window (300-3000 ms, default 1200), default surface (`chat`, `task` or `auto`), a disabled media-capture setting (reserved; no capture is implemented) and pause, plus bridge diagnostics (connection, extension ID, version, native host path, active jobs, last error).
+- **Tools:** the MCP server exposes `ask`, `reply`, `task`, `status` and `result` (wire methods `gemini.ask`, `gemini.reply`, `gemini.task`, `gemini.status`, `gemini.result`). `ask`, `reply` and `task` accept inline `files` records (`{name, mime, dataBase64}`; `data_base64` is accepted as an MCP-layer alias only), `ask` also accepts `tools` Gemini tool labels, `context` is appended to the prompt, and `wait_s` is a soft bound in seconds. Tool labels are switched on in the Gemini UI; if one cannot be enabled the call fails closed (`tool_unavailable` in the driver, surfaced as `bad_request`) rather than sending without it. The parameter table, attachment caps and `attachment_too_large` behavior are in [`docs/bridge.md`](bridge.md). The background also forwards an internal `inlineText` flag for text attachments, but it is not an MCP argument.
+
+Bridge internals (native framing, chunking, UDS authentication, request routing) belong to [`docs/bridge.md`](bridge.md); the entry points are [`bridge/native-host.mjs`](../bridge/native-host.mjs), [`bridge/mcp-server.mjs`](../bridge/mcp-server.mjs), [`bridge/config.mjs`](../bridge/config.mjs) and [`bridge/install.mjs`](../bridge/install.mjs).
+
+## Task vs chat surface
+
+Gemini offers two surfaces and the extension routes between them:
+
+- **Chat** is the default and the fast path for `gemini_ask` and `gemini_reply`: the ordinary Gemini chat composer and response DOM, with modes, Search grounding, Canvas, image generation and file input.
+- **Task** is a composer mode, not a separate page: a `gem-segmented-button` Chat/Task toggle whose buttons carry `aria-pressed`. It runs VM-backed agent work, has a reduced mode/tool set, is explicitly slower, and may ask for approval or park server-side. Jobs carry `surface: "task"`, get the task deadline ceiling, and surface `requires_action`, `parked`, `approval_required` or `task_unsupported` rather than pretending to finish.
+- `surface: "auto"` lets the extension route. `gemini_task` is the dedicated tool; `gemini_ask` accepts `surface: "task"`.
+- Temporary Chat has no Chat/Task toggle. Deep Research and Tasks may need a normal New Chat, which keeps history on the account. `/tasks` redirects to `/app`, and `/scheduled` is a separate recurring-tasks page that is never auto-clicked.
+- Task selectors are conservative and fail closed when the toggle is absent; the live markup is still the least-proven part of the driver.
+
+Choose Chat for advice, explanation, critique, drafting, current facts and images; choose Task only for computation, code execution, multi-step or VM-like work. The agent-facing decision table and budgets live in [`skills/gemini-advice/SKILL.md`](../skills/gemini-advice/SKILL.md).
+
+## Staging and loading
+
+There is deliberately no `manifest.json` at rest. Browsers can only load a directory that contains runtime files and a manifest together, so keeping the templates under `manifests/` means nothing in the repository is accidentally loadable and the browser differences stay explicit.
+
+```bash
+npm run stage                 # dist/chrome and dist/firefox
+npm run stage -- chrome       # dist/chrome only
+npm run stage -- firefox --out /tmp/opencode/staged
+```
+
+[`scripts/stage.mjs`](../scripts/stage.mjs) copies `extension/` (skipping `.gitkeep` and `.DS_Store`) beside the selected template renamed to `manifest.json`. Default output is gitignored `dist/<browser>/`; `--out` may only name a scratch directory outside the repository, and scratch targets are never overwritten. Staging is assembled in temporary sibling directories and published by rename, so a failed run leaves no half-staged tree. Never edit or commit `dist/`.
+
+Load `dist/chrome` (or the scratch copy) as an unpacked extension in a disposable Brave Origin/Chromium profile, or `dist/firefox/manifest.json` from `about:debugging` in a disposable Firefox profile. Never use the everyday browser profile. The native host is installed separately with `npm run install-host` (default `bridge/install.mjs install --browser brave`) and removed with `node bridge/install.mjs uninstall --browser brave`; on Linux the host manifest goes to `$XDG_CONFIG_HOME/BraveSoftware/Brave-Origin/NativeMessagingHosts/com.gemini.advice.json`, or `~/.mozilla/native-messaging-hosts` for Firefox. Clean up scratch profiles and staged directories when done.
+
+## Data collection declaration
+
+Firefox's `browser_specific_settings.gecko.data_collection_permissions.required` is `["websiteContent"]`, not `["none"]`: prompt text supplied by OpenCode and Gemini page content are processed by the extension and sent to `gemini.google.com` through the user's browser session, and Gemini's answers, citations and media references come back. The declaration describes data leaving the browser, even though the project itself runs no telemetry or server. Keep it accurate when data flows change, and replace the `.invalid` gecko ID with a stable project-controlled ID before signing. Chrome has no equivalent manifest key.
+
+## Validation
+
+[`scripts/check-scaffold.mjs`](../scripts/check-scaffold.mjs) validates both un-staged templates against `extension/` without launching a browser or executing extension code. `npm run check` runs it alone; `./test/all` runs it with the rest of the static suite. It enforces:
+
+- No `manifest.json` anywhere in the repository outside ignored output and cache directories; staging is the only way to produce one.
+- MV3 in both templates, exact top-level key allowlists, and identical shared metadata (`name`, `version`, `description`, `icons`, `action`, `options_ui`, `content_scripts`); the three-part version must equal `package.json`.
+- Exact `background` shapes (Chrome service worker module, Firefox event-page module), `side_panel` pointing at `sidepanel.html`, and `sidebar_action` with `open_at_install: false`.
+- The exact per-browser permission arrays, the forbidden-permission deny list, `host_permissions` exactly `https://gemini.google.com/*`, and no optional permissions, web-accessible resources, externally connectable entry or unsafe CSP token.
+- Content scripts that run at `document_start`, match only Gemini, and register both a `MAIN` entry (passive observer) and an `ISOLATED` entry (DOM driver), with the exact bundles and load order pinned per world, no URL registered in more than one world, and non-empty `.js` file lists.
+- Chrome's `key` as canonical base64 DER RSA SubjectPublicKeyInfo (at least 2048-bit modulus, odd exponent) and that it derives the pinned extension ID `pmmdhfddglheeneepgmodfmioghcihin`; Firefox's gecko ID as an email-like ID or GUID of at most 80 characters, minimum version 142 or newer, and a non-empty `data_collection_permissions.required` that does not say `["none"]`.
+- Every manifest-referenced path as a regular non-symlink file under `extension/`, with no absolute paths, `..` segments or URL schemes; every runtime file reachable from a manifest, extension page or module import; and no symlinks anywhere in the extension tree.
+- Full PNG structural validation of every icon at its declared size: signature, chunk CRCs, IHDR fields, IDAT zlib data, scanline filter bytes, Adam7 interlace and exact 16/32/48/128 dimensions.
+- HTML pages with external `.js` scripts only, no inline code, no inline handlers or `javascript:` URLs, no `iframe`/`object`/`embed`/`base`, no remote page assets, and no unsafe meta CSP.
+- Script syntax: classic scripts (content scripts and classic page scripts) through `vm.Script`, ES modules through `node --check --input-type=module`.
+
+Markdown links are checked separately by [`scripts/check-doc-links.py`](../scripts/check-doc-links.py) (run by the static suite as well): it walks every Markdown file, skips fenced code, inline code and HTML comments, resolves inline links and reference definitions relative to the document, allows directory targets, rejects root-relative or escaping paths, skips external schemes and makes no network requests.
+
+## Related documents
+
+- [`docs/file-layout.md`](file-layout.md) - repository map and staging layout
+- [`docs/bridge.md`](bridge.md) - bridge transport, installer, MCP surface and bounded-wait contract
+- [`docs/testing.md`](testing.md) - suite organization and how to add checks
+- [`agents/skills/extension-development.md`](../agents/skills/extension-development.md) - procedure before changing manifests or browser code
+- [`skills/gemini-advice/SKILL.md`](../skills/gemini-advice/SKILL.md) - agent-facing usage, surface choice, budgets and the skeptical workflow
+- [`plans/0001-gemini-advice-extension.md`](../plans/0001-gemini-advice-extension.md) - design, options, risks and live proofs
+- [`plans/0002-build-ledger.md`](../plans/0002-build-ledger.md) - build waves and file ownership

@@ -12,14 +12,16 @@ How `gemini-advice/` is organized. The layout follows Omarchy's split between in
 | `manual/` | End-user manual, authoritative for installing and using the extension |
 | `plans/` | Substantial design proposals, copied from `plans/0000-template.md` |
 | `manifests/` | Un-staged MV3 manifest templates, one per browser target |
-| `extension/` | Blank runtime files that get staged beside a manifest |
-| `scripts/` | Zero-dependency validation, link-checking, and staging automation |
-| `test/` | Bash suite runners and static checks |
+| `extension/` | Extension runtime: background entry, shared modules, content scripts, UI pages, icons |
+| `bridge/` | Node bridge: native-messaging host, MCP stdio server, installer, config, logging |
+| `skills/` | OpenCode skill that teaches agents to use the Gemini MCP tools |
+| `scripts/` | Zero-dependency structural validation, link-checking, and staging automation |
+| `test/` | Static checks and Node unit tests run by `test/all`; gated browser e2e lives separately |
 | `.github/` | CI and pull-request template |
 
 ## Extension and staging flow
 
-`extension/` contains no `manifest.json`. Browsers load a directory containing both runtime files and a manifest, so keeping manifests under `manifests/` means nothing at rest is accidentally loadable and the browser differences stay explicit.
+`extension/` contains the runtime tree and no `manifest.json`. Browsers load a directory containing both runtime files and a manifest, so keeping manifests under `manifests/` means nothing at rest is accidentally loadable and the browser differences stay explicit.
 
 `npm run stage` combines `extension/` with a manifest template for each selected browser (`all` by default):
 
@@ -29,15 +31,57 @@ manifests/<browser>.json + extension/**  ->  dist/<browser>/manifest.json + runt
 
 `dist/` is gitignored generated output. Never edit or commit it. `scripts/stage.mjs` accepts a browser name (`chrome`, `firefox`, or `all`) and `--out <dir>` to stage into a scratch location outside the repository. Files named `.gitkeep` are excluded when staging.
 
-`extension/content/` contains only `.gitkeep`; nothing there is registered in either manifest.
+The manifest templates register content scripts as classic scripts (no static `import`/`export`) in manifest order, in two worlds: a MAIN-world passive observer at `document_start` and an ISOLATED-world DOM driver at `document_start`. Shared content-script code is therefore loaded by manifest order, not by module imports; the unit suite compares the classic protocol subset against the ESM copy. Neither template declares web-accessible resources.
 
-## Current files
+## Extension runtime
 
-- `extension/background.js` - comment-only module entry, loaded as Chrome's service worker or Firefox's event page
-- `extension/popup.html` - static toolbar popup placeholder
-- `extension/options.html` - static full-tab options placeholder
-- `extension/sidepanel.html` - shared static panel placeholder (`side_panel` on Chrome, `sidebar_action` on Firefox)
-- `extension/icons/icon{16,32,48,128}.png` - flat neutral-gray placeholder icons
-- `manifests/chrome.json`, `manifests/firefox.json` - complete templates checked by `scripts/check-scaffold.mjs`
+- `extension/background.js` - ES module entry Chrome loads as the MV3 service worker and Firefox loads as the event page.
+- `extension/lib/protocol.js` - canonical wire protocol: constants, frame validators, limits, and result-envelope helpers shared by extension and bridge.
+- `extension/lib/framing.js` - native-messaging length framing, chunking/reassembly, and WebSocket text-frame helpers; the bridge re-exports it.
+- `extension/lib/bridge.js` - native-messaging port client for the service worker: connect/reconnect, hello/welcome, outbox, and chunk reassembly.
+- `extension/lib/jobs.js` - pure durable job reducer and turn state machine; no DOM, browser APIs, I/O, or timers.
+- `extension/lib/store.js` - durable storage: `storage.local` job snapshots/index/outbox, `storage.session` leases, `storage.sync` settings, and the IndexedDB journal/payloads.
+- `extension/lib/watchdog.js` - one-shot failure deadlines backed by alarms or an injectable clock; it never reports completion success.
+- `extension/lib/tabs.js` - owns the dedicated Gemini tab, its unfocused window, and the `gemini-advice` tab group.
+
+### Content scripts
+
+- `extension/content/selectors.js` - runtime selectors and DOM helpers for the Angular/Quill and React/Lexical frontends; loaded in both worlds.
+- `extension/content/gemini-parser.js` - StreamGenerate/WebChannel frame parser with both length conventions.
+- `extension/content/gemini-main.js` - MAIN-world passive `fetch`/XHR observer and page-world bridge; never drives the UI or replays requests.
+- `extension/content/protocol-content.js` - classic-script subset of the protocol, parity-tested against `extension/lib/protocol.js`.
+- `extension/content/editor.js` - composer insertion ladder, block-aware readback, and the single send click in the ISOLATED world.
+- `extension/content/completion.js` - turn-scoped completion predicate over positive DOM evidence and settle windows.
+- `extension/content/extract.js` - cloned assistant DOM to Markdown, citations, and media metadata.
+- `extension/content/attachments.js` - file attachment plumbing through the hidden file input and MAIN-world paste.
+- `extension/content/gemini-isolated.js` - ISOLATED-world coordinator that owns live turn state and talks to the background worker.
+
+### UI pages
+
+- `extension/popup.html`, `extension/popup.css`, `extension/popup.js` - toolbar popup: bridge status, active job, stop/kill, and open-Gemini.
+- `extension/sidepanel.html`, `extension/sidepanel.css`, `extension/sidepanel.js` - operator console in Chrome's side panel or Firefox's sidebar.
+- `extension/options.html`, `extension/options.css`, `extension/options.js` - full-tab options: bridge/install diagnostics, pairing, and settings.
+- `extension/icons/icon{16,32,48,128}.png` - extension icons referenced by both templates.
+
+## Bridge
+
+- `bridge/native-host.mjs` - native-messaging host and Unix-domain-socket broker launched by the browser; routes requests between MCP proxies and the extension.
+- `bridge/mcp-server.mjs` - zero-dependency MCP stdio server that OpenCode spawns; exposes the `gemini_*` tools and forwards calls over the broker socket.
+- `bridge/install.mjs` - install, uninstall, doctor, and print-id for the native host manifest, launcher, and runtime token.
+- `bridge/config.mjs` - runtime directories, caps, secure path helpers, and token handling.
+- `bridge/log.mjs` - structured, redacted, metadata-only logging.
+- `bridge/framing.mjs` - bridge import surface for `extension/lib/framing.js`.
+- `bridge/protocol.mjs` - bridge import surface for `extension/lib/protocol.js`.
+
+## Skills
+
+- `skills/gemini-advice/SKILL.md` - when and how OpenCode agents consult Gemini: tool surface, Chat versus Tasks, soft-wait rules, budgets, the skeptical workflow, and treating every answer as untrusted advisory output.
+
+## Tests
+
+- `test/all` - aggregate runner for `test/static` and `test/unit/run`.
+- `test/static`, `test/static.d/*-test.sh` - Bash static suite: layout, structural validation, Markdown links, shell syntax/lint, and tooling regressions.
+- `test/unit/run`, `test/unit/*.test.mjs` - Node `--test` unit suite for the pure modules.
+- `test/extension.d/` - separate, explicitly gated browser end-to-end harness; it is not registered in `test/all` and never runs in an everyday profile.
 
 See [extension.md](extension.md) for the manifest and browser contract, and [testing.md](testing.md) for how the tree is verified.

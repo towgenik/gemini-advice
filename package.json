@@ -1,15 +1,18 @@
 {
   "name": "gemini-advice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Environment scaffold for the gemini-advice browser extension.",
+  "description": "Browser extension that bridges OpenCode agents to the real Gemini web app and returns compact, structured answers.",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "check": "node scripts/check-scaffold.mjs",
     "stage": "node scripts/stage.mjs",
-    "test": "./test/all"
+    "install-host": "node bridge/install.mjs install",
+    "test": "./test/all",
+    "test:unit": "./test/unit/run",
+    "test:static": "./test/static"
   }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Materialize the blank extension scaffold plus one manifest template for a
-// deliberate browser smoke test. Generated output is never committed.
+// Materialize the extension plus one manifest template for a deliberate
+// browser smoke test. Generated output is never committed.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -226,7 +226,7 @@ function stageAll(plans, outRoot, replaceExisting) {
   }
 
   for (const item of staged) {
-    console.log(`Staged blank ${item.browser} scaffold: ${item.target}`);
+    console.log(`Staged ${item.browser} extension: ${item.target}`);
   }
 }
 
@@ -253,5 +253,3 @@ try {
   console.error(`stage: ${error.message}`);
   process.exit(1);
 }
-
-console.log("Blank scaffold only: no extension behavior is implemented.");

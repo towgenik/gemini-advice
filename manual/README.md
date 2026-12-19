@@ -1,5 +1,17 @@
 # gemini-advice Manual
 
-This directory is the authoritative end-user manual for gemini-advice. It documents installing and using the extension, never codebase internals.
+The end-user manual for gemini-advice: installing the extension and its local bridge, using the Gemini MCP tools from OpenCode, and fixing the problems users actually hit. It documents how to use the product, never the codebase internals.
 
-There are no chapters yet because the extension has not been implemented. When the first user-facing behavior ships, add numbered chapters such as `01-getting-started.md` and index them from the root `README.md`.
+This manual covers gemini-advice 0.2.0. Brave Origin on Linux is the supported v1 target; Firefox support is experimental.
+
+## Chapters
+
+- [Install](install.md) - prerequisites, staging and loading the extension in Brave Origin, installing the native messaging host, registering the MCP server in OpenCode, restarting, updating and uninstalling.
+- [Usage](usage.md) - the five Gemini tools, quick examples, reading a result, choosing Chat, Tasks, Deep Research, images or search, and the privacy, permissions and kill-switch behavior.
+- [Troubleshooting](troubleshooting.md) - native-host path problems, a hidden tab group, timeouts and partial answers, CAPTCHA or sign-in handoff, and the experimental Firefox target.
+
+## What gemini-advice does
+
+gemini-advice connects OpenCode agents to the real Gemini web app in your own signed-in Brave Origin browser. An agent asks a question through the Gemini MCP tools; the extension drives a dedicated Gemini tab; the answer returns as a compact text result with a bounded preview, citations and a pageable full answer. Long or detached jobs return a job handle; media capture is reserved/not implemented yet, so generated media URLs are not saved to local files. Answers are advice only: verify them locally.
+
+For developer documentation, see the repository [README](../README.md).

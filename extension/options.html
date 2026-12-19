@@ -2,9 +2,156 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <title>gemini-advice</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>gemini-advice options</title>
+    <link rel="stylesheet" href="options.css">
+    <script type="module" src="options.js"></script>
   </head>
   <body>
-    <p>gemini-advice scaffold - no functionality yet.</p>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="page-header">
+      <div class="page-header__inner">
+        <p class="eyebrow">Browser extension</p>
+        <h1>gemini-advice</h1>
+        <p class="subtitle">Settings, status and local bridge diagnostics for the OpenCode and Gemini web bridge.</p>
+      </div>
+    </header>
+
+    <main id="main" class="layout">
+      <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
+
+      <section class="card" aria-labelledby="connection-title">
+        <div class="card__header">
+          <h2 id="connection-title">Connection &amp; status</h2>
+          <button type="button" id="refresh-state" class="button button--secondary">Refresh status</button>
+        </div>
+        <dl class="facts">
+          <div class="fact">
+            <dt>Bridge</dt>
+            <dd id="bridge-status" class="badge badge--unknown">Unknown</dd>
+          </div>
+          <div class="fact">
+            <dt>Gemini tab</dt>
+            <dd id="tab-status" class="badge badge--unknown">Unknown</dd>
+          </div>
+          <div class="fact">
+            <dt>Login</dt>
+            <dd id="login-status" class="badge badge--unknown">Unknown</dd>
+          </div>
+          <div class="fact">
+            <dt>Advice processing</dt>
+            <dd id="pause-status" class="badge badge--unknown">Unknown</dd>
+          </div>
+        </dl>
+        <div class="card__actions">
+          <button type="button" id="toggle-pause" class="button button--secondary">Pause advice</button>
+        </div>
+        <p class="hint">Pausing stops new advice requests; a running job is stopped from the side panel. The extension uses a dedicated, unfocused Gemini tab and never raises your browser window.</p>
+      </section>
+
+      <form id="settings-form" novalidate>
+        <section class="card" aria-labelledby="defaults-title">
+          <h2 id="defaults-title">Advice defaults</h2>
+
+          <div class="field">
+            <label for="default-wait">Default wait timeout (ms)</label>
+            <input id="default-wait" name="defaultWaitMs" type="number" min="15000" max="1800000" step="1000" inputmode="numeric" autocomplete="off" aria-describedby="default-wait-hint">
+            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before a bounded timeout or partial response is returned (agents never wait forever). Allowed 15000–1800000 ms; default 180000.</p>
+          </div>
+
+          <div class="field">
+            <label for="settle">Settle window (ms)</label>
+            <input id="settle" name="settleMs" type="number" min="300" max="3000" step="100" inputmode="numeric" autocomplete="off" aria-describedby="settle-hint">
+            <p class="hint" id="settle-hint">Extra quiet time after Gemini looks finished before the answer is accepted. Allowed 300–3000 ms; default 1200.</p>
+          </div>
+
+          <fieldset class="field">
+            <legend>Default surface</legend>
+            <label class="choice">
+              <input type="radio" name="surface" value="chat">
+              <span><strong>Chat</strong> - fast web chat for questions, code and images.</span>
+            </label>
+            <label class="choice">
+              <input type="radio" name="surface" value="task">
+              <span><strong>Tasks</strong> - Deep Research / VM tasks; slower and may ask for approval.</span>
+            </label>
+            <label class="choice">
+              <input type="radio" name="surface" value="auto">
+              <span><strong>Auto</strong> - currently resolves to Chat; use Tasks or an explicit tool label when needed.</span>
+            </label>
+          </fieldset>
+        </section>
+
+        <section class="card" aria-labelledby="privacy-title">
+          <h2 id="privacy-title">Privacy &amp; media</h2>
+          <label class="choice choice--stacked">
+            <input type="checkbox" id="capture-media" name="captureMedia" disabled>
+            <span><strong>Capture generated media (reserved)</strong> - not implemented in this build; generated media is not downloaded or written to disk.</span>
+          </label>
+          <p class="hint">The extension reads the Gemini page you are driving, not your cookies or credentials. It never displays or stores the bridge token, and logs keep IDs, stages, durations and error codes rather than prompts or answers.</p>
+        </section>
+
+        <div class="form-actions">
+          <button type="submit" id="save-settings" class="button button--primary">Save settings</button>
+          <span class="hint">Changes apply to new advice requests.</span>
+        </div>
+      </form>
+
+      <section class="card" aria-labelledby="native-host-title">
+        <h2 id="native-host-title">Native host &amp; OpenCode setup</h2>
+        <p>Install the local native-messaging host once per machine, from the gemini-advice repository:</p>
+        <div class="code-block">
+          <pre id="install-command" tabindex="0">node bridge/install.mjs install</pre>
+          <button type="button" class="button button--secondary copy-button" data-copy-target="install-command" aria-label="Copy native host install command">Copy</button>
+        </div>
+        <p class="hint">Run <code>node bridge/install.mjs doctor</code> to check the installation and <code>node bridge/install.mjs uninstall</code> to remove it.</p>
+
+        <p>Then register the MCP server in your OpenCode configuration:</p>
+        <div class="code-block">
+          <pre id="mcp-config" tabindex="0">{
+  "mcp": {
+    "gemini": {
+      "type": "local",
+      "command": ["node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
+      "timeout": { "execution": 900000 },
+      "pool": true,
+      "codemode": true
+    }
+  }
+}</pre>
+          <button type="button" class="button button--secondary copy-button" data-copy-target="mcp-config" aria-label="Copy OpenCode MCP configuration">Copy</button>
+        </div>
+        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_status</code> and <code>gemini_result</code>.</p>
+      </section>
+
+      <section class="card" aria-labelledby="diagnostics-title">
+        <div class="card__header">
+          <h2 id="diagnostics-title">Diagnostics</h2>
+          <button type="button" id="refresh-diagnostics" class="button button--secondary">Refresh diagnostics</button>
+        </div>
+        <dl class="facts facts--diagnostics">
+          <div class="fact"><dt>Bridge</dt><dd id="diag-bridge">Not reported</dd></div>
+          <div class="fact"><dt>Extension ID</dt><dd id="diag-extension-id">Not reported</dd></div>
+          <div class="fact"><dt>Version</dt><dd id="diag-version">Not reported</dd></div>
+          <div class="fact"><dt>Native host path</dt><dd id="diag-native-host">Not reported</dd></div>
+          <div class="fact"><dt>Active jobs</dt><dd id="diag-active-jobs">Not reported</dd></div>
+          <div class="fact"><dt>Last error</dt><dd id="diag-last-error">Not reported</dd></div>
+        </dl>
+        <h3 class="subheading" id="diagnostics-summary-title">Log summary</h3>
+        <pre id="diagnostics-summary" class="summary" tabindex="0" aria-labelledby="diagnostics-summary-title">No diagnostics reported yet.</pre>
+        <p class="hint">Diagnostics are sanitized: no prompts, answers, cookies, page content or bridge token are shown.</p>
+      </section>
+
+      <section class="card card--danger" aria-labelledby="reset-title">
+        <h2 id="reset-title">Reset settings</h2>
+        <p>Restore the default wait timeout, settle window, surface and media capture. Pause state is not changed.</p>
+        <button type="button" id="reset-settings" class="button button--danger">Reset to defaults</button>
+      </section>
+
+      <footer class="page-footer">
+        <p>gemini-advice keeps settings and job state in your browser profile and local runtime directory. Nothing is sent to a third-party telemetry service.</p>
+      </footer>
+    </main>
   </body>
 </html>

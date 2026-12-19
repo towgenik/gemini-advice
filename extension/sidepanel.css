@@ -1,0 +1,586 @@
+/*
+ * gemini-advice side panel.
+ *
+ * Shared by Chrome's sidePanel and Firefox's sidebar. Dark, high-contrast
+ * theme tuned for a narrow (~300-500px) panel. Layout is single-column and
+ * fluid; nothing depends on inline styles or a fixed panel width.
+ */
+
+:root {
+  color-scheme: dark;
+
+  --bg: #0b0f14;
+  --surface: #111820;
+  --surface-raised: #18212b;
+  --surface-inset: #090d12;
+  --border: #2c3a4a;
+  --border-strong: #46586d;
+
+  --text: #e9eef5;
+  --muted: #a7b6c6;
+
+  --accent: #8ab4f8;
+  --accent-soft: #243650;
+  --ok: #5fd7a3;
+  --warn: #f4c95d;
+  --bad: #ff8a80;
+  --busy: #b9a7ff;
+  --idle: #8697a8;
+  --task: #ffb86b;
+  --focus: #a8c7ff;
+
+  --radius: 10px;
+  --space: clamp(10px, 2.4vw, 16px);
+
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  min-width: 260px;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+}
+
+h1 {
+  font-size: 1.05rem;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+}
+
+h2 {
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+h3 {
+  font-size: 0.92rem;
+  line-height: 1.3;
+}
+
+button {
+  font: inherit;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Tones ---------------------------------------------------------------- */
+
+[data-tone="ok"] {
+  --tone: var(--ok);
+}
+
+[data-tone="warn"] {
+  --tone: var(--warn);
+}
+
+[data-tone="bad"] {
+  --tone: var(--bad);
+}
+
+[data-tone="busy"] {
+  --tone: var(--busy);
+}
+
+[data-tone="idle"] {
+  --tone: var(--idle);
+}
+
+[data-tone="task"] {
+  --tone: var(--task);
+}
+
+/* Shell ---------------------------------------------------------------- */
+
+.app-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space) var(--space) 10px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, #121a24 0%, var(--bg) 100%);
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.console {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space);
+  padding: var(--space);
+}
+
+.app-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 var(--space) calc(var(--space) + 6px);
+}
+
+/* Cards ---------------------------------------------------------------- */
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: var(--space);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Connection legs ------------------------------------------------------ */
+
+.leg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+}
+
+.leg {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.leg-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--tone, var(--idle));
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 6%);
+}
+
+.leg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.leg-name {
+  font-weight: 650;
+  font-size: 0.88rem;
+}
+
+.leg-detail {
+  color: var(--muted);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+/* Badges --------------------------------------------------------------- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--tone, var(--muted));
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.badge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.count {
+  display: inline-block;
+  min-width: 1.6em;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-align: center;
+  text-transform: none;
+}
+
+/* Buttons -------------------------------------------------------------- */
+
+.button-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 8px;
+}
+
+.button {
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font-weight: 650;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    transform 120ms ease;
+}
+
+.button:hover:not(:disabled) {
+  background: #223042;
+  border-color: var(--accent);
+}
+
+.button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.button.secondary {
+  background: transparent;
+}
+
+.button.secondary:hover:not(:disabled) {
+  background: var(--surface-raised);
+}
+
+.button.danger {
+  background: #3a1c1f;
+  border-color: #7a3a3a;
+  color: #ffd6d2;
+}
+
+.button.danger:hover:not(:disabled) {
+  background: #4a2427;
+  border-color: var(--bad);
+}
+
+.button.small {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+}
+
+.button.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+/* Jobs ----------------------------------------------------------------- */
+
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+}
+
+.job-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.job-main {
+  display: flex;
+  flex: 1 1 140px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.job-row-header,
+.job-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.job-header {
+  justify-content: space-between;
+}
+
+.job-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.job-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.job-preview {
+  color: var(--text);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+/* Stage rail ----------------------------------------------------------- */
+
+.stage-rail {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  list-style: none;
+}
+
+.stage {
+  display: flex;
+  flex: 1 1 48px;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 48px;
+  color: var(--muted);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.stage::before {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.stage.is-done::before {
+  background: var(--ok);
+}
+
+.stage[aria-current="step"] {
+  color: var(--text);
+  font-weight: 750;
+}
+
+.stage[aria-current="step"]::before {
+  background: var(--tone, var(--busy));
+}
+
+/* Last result ---------------------------------------------------------- */
+
+.result-preview {
+  max-height: 220px;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* Counts --------------------------------------------------------------- */
+
+.counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 8px;
+}
+
+.counts .count {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: transparent;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.counts dt {
+  color: var(--muted);
+  font-size: 0.66rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.counts dd {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Utility -------------------------------------------------------------- */
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 0.78rem;
+}
+
+.empty {
+  padding: 2px 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
+#task-capability[data-tone="task"] {
+  color: var(--task);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Focus and preferences ------------------------------------------------ */
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.result-preview:focus-visible {
+  outline-offset: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border: #5b6f86;
+    --muted: #c6d3e1;
+  }
+
+  .card,
+  .job-row {
+    border-width: 2px;
+  }
+}
+
+@media (max-width: 340px) {
+  :root {
+    font-size: 13px;
+  }
+
+  .console {
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .card {
+    padding: 10px;
+  }
+
+  .app-header {
+    padding: 10px;
+  }
+
+  .stage {
+    flex-basis: 42px;
+    min-width: 42px;
+    font-size: 0.58rem;
+  }
+}

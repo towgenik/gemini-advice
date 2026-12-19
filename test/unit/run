@@ -1,0 +1,77 @@
+#!/bin/bash
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+
+command -v node >/dev/null 2>&1 || {
+  printf 'node is required to run the unit tests\n' >&2
+  exit 1
+}
+
+shopt -s nullglob
+tests=("$ROOT"/test/unit/*.test.mjs)
+shopt -u nullglob
+
+if (( ${#tests[@]} == 0 )); then
+  printf 'No unit tests found in %s/test/unit\n' "$ROOT" >&2
+  exit 1
+fi
+
+log_dir=$(mktemp -d "${TMPDIR:-/tmp}/gemini-advice-unit.XXXXXX")
+failed=()
+skipped=()
+
+# Remove this run's log directory on exit; the EXIT trap also covers `exit`
+# and the INT/TERM traps below, which route signals through it with their own
+# status. Logs are kept when GEMINI_ADVICE_KEEP_LOGS=1, or when an interactive
+# failed run leaves them for inspection.
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ -n ${log_dir:-} && -d $log_dir ]]; then
+    if [[ ${GEMINI_ADVICE_KEEP_LOGS:-0} == 1 ]] || { (( status != 0 )) && [[ -t 1 ]]; }; then
+      printf '\nLogs kept: %s\n' "$log_dir"
+    else
+      printf '\nLogs removed: %s (set GEMINI_ADVICE_KEEP_LOGS=1 to keep)\n' "$log_dir"
+      rm -rf -- "$log_dir" || printf 'warning: could not remove %s\n' "$log_dir" >&2
+    fi
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for test_file in "${tests[@]}"; do
+  name=$(basename -- "$test_file")
+  log="$log_dir/${name%.mjs}.log"
+  printf '==> %s\n' "$name"
+
+  status=0
+  (cd "$ROOT" && node --test "$test_file") >"$log" 2>&1 || status=$?
+  cat "$log"
+
+  if (( status != 0 )); then
+    failed+=("$test_file")
+  elif grep -q '# SKIP' "$log"; then
+    skipped+=("$test_file")
+  fi
+done
+
+if (( ${#skipped[@]} > 0 )); then
+  printf '%d unit test file(s) reported skips:\n' "${#skipped[@]}"
+  printf '  %s\n' "${skipped[@]}"
+fi
+
+if (( ${#failed[@]} > 0 )); then
+  printf '%d of %d unit test files failed:\n' "${#failed[@]}" "${#tests[@]}" >&2
+  printf '  %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+
+printf '%d unit test files completed without failures' "${#tests[@]}"
+if (( ${#skipped[@]} > 0 )); then
+  printf ' (%d with skips)' "${#skipped[@]}"
+fi
+printf '.\n'

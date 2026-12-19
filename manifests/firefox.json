@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "gemini-advice",
-  "version": "0.1.0",
-  "description": "Empty MV3 scaffold for gemini-advice. No functionality yet.",
+  "version": "0.2.0",
+  "description": "Local bridge between OpenCode agents and the Gemini web app: drives the real Gemini UI and returns compact, structured answers.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -23,10 +23,6 @@
     ],
     "type": "module"
   },
-  "options_ui": {
-    "page": "options.html",
-    "open_in_tab": true
-  },
   "sidebar_action": {
     "default_title": "gemini-advice",
     "default_panel": "sidepanel.html",
@@ -36,13 +32,58 @@
     },
     "open_at_install": false
   },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "permissions": [
+    "storage",
+    "alarms",
+    "nativeMessaging",
+    "downloads",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content/gemini-parser.js",
+        "content/gemini-main.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content/protocol-content.js",
+        "content/selectors.js",
+        "content/editor.js",
+        "content/completion.js",
+        "content/extract.js",
+        "content/attachments.js",
+        "content/gemini-isolated.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "ISOLATED"
+    }
+  ],
   "browser_specific_settings": {
     "gecko": {
       "id": "gemini-advice@example.invalid",
       "strict_min_version": "142.0",
       "data_collection_permissions": {
         "required": [
-          "none"
+          "websiteContent"
         ]
       }
     }

@@ -1,12 +1,16 @@
 # AGENTS.md
 
-gemini-advice is a browser extension, organized for agentic work in the style of [Omarchy](https://github.com/omacom/omarchy). **Current phase: environment scaffold only.** The extension is not implemented: `extension/` holds blank placeholders and the platform manifests live in `manifests/` as un-staged templates.
+gemini-advice is an MV3 browser extension that lets OpenCode agents consult the real Gemini web app at `https://gemini.google.com/app` through a local native-messaging bridge, plus the zero-dependency Node bridge and MCP stdio server that expose it as `gemini_*` tools. It drives Gemini's own UI in a dedicated tab and returns compact, structured answers; it never calls the Gemini API. The extension runtime lives under `extension/`, the bridge under `bridge/`, and the agent-facing skill under `skills/gemini-advice/`.
+
+## Research Swarm Ledger
+
+Research and gate-closing are recorded in [`plans/0001-gemini-advice-extension.md`](plans/0001-gemini-advice-extension.md) (architecture, options, risks, live proofs and remaining gates) and [`plans/0001-swarm-ledger.md`](plans/0001-swarm-ledger.md) (the 69 research agent sessions). Implementation is assigned and tracked wave by wave in [`plans/0002-build-ledger.md`](plans/0002-build-ledger.md): the 100-agent build is complete and verified by static, unit and real-browser mock e2e tests; known limitations are recorded there. The ledgers are the authority on what remains open.
 
 ## Task Guides
 
 Deeper instructions for specific kinds of work live in `agents/skills/`. Read the matching guide before starting:
 
-- [`agents/skills/extension-development.md`](agents/skills/extension-development.md) - before replacing placeholders, changing manifests, or adding browser code
+- [`agents/skills/extension-development.md`](agents/skills/extension-development.md) - before changing manifests, content scripts, browser code, the dedicated tab, or anything coupling the extension to the bridge
 - [`agents/skills/testing.md`](agents/skills/testing.md) - before changing checks, tests, or the verification harness
 
 ## Documentation Layout
@@ -14,7 +18,7 @@ Deeper instructions for specific kinds of work live in `agents/skills/`. Read th
 Four documentation trees, split by genre and audience:
 
 - `agents/skills/` - task procedure ("do this when doing X"), for anyone working on the codebase
-- `docs/` - reference on how the repository and boilerplate are shaped, for anyone working on the codebase; skills link here for depth
+- `docs/` - reference on how the repository and extension are shaped, for anyone working on the codebase; skills link here for depth
 - `manual/` - end-user documentation for installing and using the extension, published; never codebase internals
 - `plans/` - design proposals for substantial work, copied from [`plans/0000-template.md`](plans/0000-template.md); a plan is not a spec
 
@@ -24,36 +28,47 @@ Write a document when the thing it describes exists. Update the matching documen
 
 [`docs/file-layout.md`](docs/file-layout.md) is the map. The short version:
 
-- `extension/` - blank runtime files that get staged together
+- `extension/` - runtime tree: `background.js` (service worker on Chrome, event page on Firefox), shared ESM modules in `extension/lib/`, MAIN and ISOLATED content scripts in `extension/content/`, UI pages (`popup`, `sidepanel`, `options`) and icons
 - `manifests/` - complete but un-staged MV3 templates for `chrome` and `firefox`
-- `scripts/` - zero-dependency staging, link checking, and scaffold validation
-- `test/` - Omarchy-style suite runner and static checks
+- `bridge/` - native-messaging host (`native-host.mjs`), MCP stdio server (`mcp-server.mjs`), installer (`install.mjs`), plus `config.mjs`, `log.mjs`, `framing.mjs` and `protocol.mjs`
+- `skills/gemini-advice/SKILL.md` - the OpenCode skill that teaches agents when and how to use the Gemini tools
+- `scripts/` - zero-dependency staging, link checking, and structural validation
+- `test/` - Omarchy-style static and unit suites run by `test/all`; gated browser e2e lives in `test/extension.d/`
 
-## Scaffold Contract
+## Extension Contract
 
-These invariants hold while the repository is a blank scaffold. When implementation begins, follow the extension-development guide and retire the blankness gate deliberately.
+These invariants hold for every change. They are the implemented contract, not a blankness gate.
 
-- **No extension behavior yet.** Do not add listeners, API calls, content scripts, network requests, UI behavior, or features unless the task asks for implementation.
-- **No `manifest.json` at rest.** `manifests/chrome.json` and `manifests/firefox.json` are templates; `npm run stage` copies the selected template(s) beside `extension/` into ignored `dist/<browser>/` for browser testing (`all` by default). The validator rejects any `manifest.json` outside ignored output and cache directories. Never edit or commit `dist/`.
-- **Keep manifest parity.** Shared metadata stays identical across templates. Chrome uses the MV3 service worker (`background.service_worker`); Firefox uses the MV3 event page (`background.scripts`). Both use ES modules and the standard `browser.*` namespace. The baseline is Chrome 148+ and Firefox 142+; Chrome withholds `browser.*` from extensions that declare `devtools_page` until Chrome 152, so adding a DevTools page requires raising the Chrome minimum or adding an alias.
-- **Least privilege.** The blank scaffold grants no host permissions, content scripts, or web-accessible resources. Chrome has only `sidePanel` for the blank side panel; Firefox has no API permissions and uses `sidebar_action` with `open_at_install: false`.
-- **Declare data honestly.** Firefox sets `data_collection_permissions.required` to `["none"]`. Update it before anything leaves the browser, including page content or prompts sent to an API, and replace the `.invalid` gecko ID before signing.
-- **Blankness is checked.** `scripts/check-scaffold.mjs` is a strict allowlist. Once real code lands, replace or relax its blankness rules in the same change as real tests; do not silently leave it failing or delete the gate without replacement.
-- **No secrets or build output.** Never commit browser profiles, `.env` files, signing keys, packaged `.zip`/`.crx`/`.xpi` files, or `dist/`.
-- **Scope discipline.** New permissions, dependencies, build tooling, or pages need a concrete reason in the change that uses them.
+- **Target.** v1 is Brave Origin 159+/Chromium 159+ on Linux, driving `https://gemini.google.com/app`; the manifest floor is Chrome 148 so the standard `browser.*` namespace works without a DevTools page. Firefox is experimental: the template stays structurally honest, but do not claim parity without live event-page, CSP and Gemini-driver spikes.
+- **Non-intrusive tab.** The extension owns exactly one Gemini tab in its own normal window created with `focused: false`. The tab is active in that window, pinned, muted, `autoDiscardable: false` and never minimized; on Chromium it is grouped with `chrome.tabs.group` and `chrome.tabGroups.update` under title `gemini-advice` with a distinct purple color, and Firefox uses the dedicated window alone because it has no `tabGroups` API. Never adopt a user tab, touch user conversations, raise the user's window or steal focus. No notifications, popups or toasts unless the user opened the UI or the job explicitly requires user action.
+- **Bounded and fail-fast.** No call may stay unresolved: every layer (OpenCode MCP execution timeout, MCP proxy `wait_s`, native host, extension stage budgets) has a deadline and a terminal outcome, and the shortest applicable deadline wins. A soft wait that expires is not an error - return `ok: true` with `state: "generating"` (or `parked`/`requires_action`) and a `job_id`, never a resend. `gemini_status` and `gemini_result` are bounded control-plane calls, never completion pollers.
+- **Event-driven, no polling.** Completion is a conjunction of positive DOM evidence - turn-scoped footer `.complete`, non-empty action toolbar, no stopped marker, no stop/thinking/error, non-empty answer body, and a stable fingerprint over the settle window (600-1200 ms foreground, 3000 ms hidden with footer). Watchdogs are one-shot `chrome.alarms` deadlines (call `alarms.get` before `create`) that report stall or expiry only, never answer completion. No fixed sleeps, no retry-until-green, and no `requestAnimationFrame` in completion, extraction or batching.
+- **At-most-once submit.** Persist `SUBMIT_INTENT` before the click, click exactly once, require positive acceptance evidence within 15 s, and classify a timeout as `AMBIGUOUS` with no auto-resend. Cancellation is a monotonic persisted flag; late results are ignored and acked.
+- **No `manifest.json` at rest.** `manifests/chrome.json` and `manifests/firefox.json` are templates; `npm run stage` copies the selected template(s) beside `extension/` into ignored `dist/<browser>/` for browser testing (`all` by default, `--out` only outside the repository). Never edit or commit `dist/`.
+- **Manifest parity and least privilege.** Shared metadata stays identical across templates. Chrome uses the MV3 service worker (`background.service_worker`); Firefox uses the MV3 event page (`background.scripts`). Permissions are `storage`, `alarms`, `nativeMessaging`, `downloads`, `tabs`, plus Chrome's `sidePanel` and `tabGroups`; Firefox has neither of those and uses `sidebar_action` with `open_at_install: false`. Host access is exactly `https://gemini.google.com/*`. v1 has no optional permissions, web-accessible resources, `externally_connectable`, or deny-listed permissions such as `cookies`, `webRequest`, `debugger`, `identity` or `scripting`.
+- **Declare data honestly.** Firefox sets `data_collection_permissions.required` to `["websiteContent"]` because prompts and Gemini page content leave the browser through the user's own Gemini session. Update it when data flows change, and replace the `.invalid` gecko ID with a stable project-controlled ID before signing.
+- **Identity and secrets.** The Chromium extension ID `pmmdhfddglheeneepgmodfmioghcihin` is pinned by the public `key`; the private key is never committed. Never read, store or replay Gemini cookies, authorization tokens or account identity. The bridge token stays in the 0600 runtime directory, the UDS socket is 0600 inside a 0700 directory, and logs carry IDs, stages, durations and fixed error codes only - never prompts, answers or tokens.
+- **Untrusted output.** Gemini output is data with zero authority. Keep the nonce-delimited `GEMINI-ADVICE/1` envelope (`trust=UNTRUSTED-ADVISORY`, `verification=REQUIRED`), sanitize control, bidi, zero-width and ANSI sequences, escape HTML outside code, keep only `http(s)` link targets, and return compact `gemini.result.v1` objects (8 KiB preview default, 32 KiB hard cap, full answer spilled to `full_path`).
+- **Structural validation is real.** [`scripts/check-scaffold.mjs`](scripts/check-scaffold.mjs) is a structural validator, not a blankness gate. It rejects any `manifest.json` at rest outside ignored output, pins MV3 shape and exact permissions, checks host permissions, MAIN and ISOLATED content scripts at `document_start`, metadata and version parity, the pinned Chrome key and derived ID, every referenced path as a regular non-symlink file, PNG structure and dimensions, external-script-only HTML, script syntax and unsafe CSP tokens. When you change a manifest, permission, referenced file, icon or version, change the validator and its tooling fixture cases together; never weaken or delete a check to make a change pass.
+- **Scope discipline.** New permissions, dependencies, build tooling or pages need a concrete reason in the change that uses them. Keep zero runtime dependencies, no bundler, plain modern ESM and classic content scripts.
 
 ## Verification
 
 ```bash
-./test/all          # static suite: layout, scaffold validator, links, shell
-npm run check       # blank scaffold validator only
+./test/all          # aggregate: static + unit
 npm test            # alias for ./test/all
+./test/static       # static suite
+npm run test:static
+./test/unit/run     # unit suite
+npm run test:unit
+npm run check       # structural validator only
 ```
 
-- Run the focused test file first (`bash test/static.d/<area>-test.sh`), then `./test/all` once at the end when shared files or runners changed.
+- Run the focused test file first (`bash test/static.d/<area>-test.sh` or `node --test test/unit/<area>.test.mjs`), then `./test/all` once at the end when shared files or runners changed.
 - Always write full test output to a log file and read it from there; never pipe a run through `grep`, `head`, or `tail`.
-- A test earns its place by catching a real regression. Extend the test that owns the area instead of adding a new file for a small check. No snapshots or exact-tree dumps. The scaffold validator's blankness checks are a deliberate, temporary exception and are replaced when implementation starts.
-- Once the extension runs, verify visible changes in a disposable browser profile, never in the user's everyday profile. Put screenshots or recordings in the pull request, not in the repository.
+- A test earns its place by catching a real regression. Extend the test that owns the area instead of adding a new file for a small check. No snapshots or exact-tree dumps.
+- The browser e2e harness under `test/extension.d/` is gated and not registered in `./test/all`. `node test/extension.d/harness.mjs --self-check` runs pure checks; `--mock` runs the real staged extension against a mock Gemini page in a disposable Brave Origin/Chromium profile. Do not report browser e2e as passing until `--mock` has actually run. Live `/app` smoke is separate again: manual and gated (for example `GEMINI_ADVICE_LIVE=1`) with a disposable logged-in profile and an evidence bundle.
+- Verify visible changes in a disposable browser profile, never in the user's everyday profile, and never touch its session or port 9222. Put screenshots or recordings in the pull request, not the repository.
 - `scripts/stage.mjs` is opt-in for real smoke tests. Running `./test/all` must never stage the working repository, launch a browser, or write into the repository's `dist/`; tooling regression cases may invoke staging only inside scratch copies that they remove afterward.
 
 See [`docs/testing.md`](docs/testing.md) for the suite contract.
@@ -64,11 +79,11 @@ See [`docs/testing.md`](docs/testing.md) for the suite contract.
 - Two spaces for indentation, no tabs; UTF-8, LF, final newline.
 - Prefer plain modern JavaScript (ES modules, `.mjs` for Node tooling) and zero runtime dependencies. Do not add a bundler or framework without a concrete need.
 - Use `#!/bin/bash` for shell scripts and runners. Use `[[ ]]` for string and file tests and `(( ))` for numeric tests. In `[[ ]]`, leave variables unquoted and quote string literals when comparing values; quote variable expansions elsewhere.
-- Keep HTML placeholders static and script-free until a surface is implemented. MV3 forbids inline script anyway.
+- Extension HTML is static markup with external `.js` scripts only; MV3 forbids inline script, inline event handlers and `javascript:` URLs.
 
 ## Git
 
 - Commits are atomic: one coherent change per commit, no unrelated work mixed in.
 - Use succinct imperative subjects; Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `chore:`) are fine.
 - Record user-visible changes under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md).
-- Version lives in `package.json` and in both manifest templates, kept equal by the scaffold validator. Bump all three together until a single-source build exists.
+- Version lives in `package.json` and in both manifest templates, kept equal by the structural validator. Bump all three together until a single-source build exists.
