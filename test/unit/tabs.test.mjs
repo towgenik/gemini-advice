@@ -155,6 +155,9 @@ function createFakeBrowser(options = {}) {
       maybeFail('tabs.update');
       const tab = requireTab(tabId);
       Object.assign(tab, patch);
+      // Mirror Chromium: pinning a grouped tab removes it from its group, and
+      // grouping a pinned tab unpins it (they cannot hold together).
+      if (patch.pinned === true) tab.groupId = -1;
       if (patch.muted !== undefined) tab.mutedInfo = { muted: patch.muted };
       return clone(tab);
     },
@@ -183,9 +186,21 @@ function createFakeBrowser(options = {}) {
           throw new Error('tabs must be in the same window');
         }
       }
-      const group = addGroup({ windowId });
-      for (const tabId of tabIds) requireTab(tabId).groupId = group.id;
-      return group.id;
+      let groupId = groupInfo.groupId;
+      if (Number.isInteger(groupId) && groupId >= 0) {
+        if (requireGroup(groupId).windowId !== windowId) {
+          throw new Error('group must be in the same window');
+        }
+      } else {
+        groupId = addGroup({ windowId }).id;
+      }
+      for (const tabId of tabIds) {
+        const tab = requireTab(tabId);
+        tab.groupId = groupId;
+        // Mirror Chromium: grouping a tab unpins it.
+        tab.pinned = false;
+      }
+      return groupId;
     },
     async remove(tabId) {
       record('tabs.remove', { tabId });
@@ -352,13 +367,17 @@ test('isGeminiUrl accepts only credential-free https Gemini URLs', async () => {
   }
 });
 
-test('isPinnedConfig requires pinned, muted and non-discardable', async () => {
+test('isPinnedConfig requires muted and non-discardable, not pinned', async () => {
   const { isPinnedConfig } = await freshTabs();
 
-  assert.equal(isPinnedConfig({ pinned: true, mutedInfo: { muted: true }, autoDiscardable: false }), true);
-  assert.equal(isPinnedConfig({ pinned: true, muted: true, autoDiscardable: false }), true);
+  assert.equal(isPinnedConfig({ mutedInfo: { muted: true }, autoDiscardable: false }), true);
+  assert.equal(isPinnedConfig({ muted: true, autoDiscardable: false }), true);
+  assert.equal(
+    isPinnedConfig({ pinned: true, mutedInfo: { muted: true }, autoDiscardable: false }),
+    true,
+  );
+  assert.equal(isPinnedConfig({ pinned: false, muted: true, autoDiscardable: false }), true);
 
-  assert.equal(isPinnedConfig({ pinned: false, muted: true, autoDiscardable: false }), false);
   assert.equal(isPinnedConfig({ pinned: true, muted: false, autoDiscardable: false }), false);
   assert.equal(isPinnedConfig({ pinned: true, mutedInfo: { muted: true }, autoDiscardable: true }), false);
   assert.equal(isPinnedConfig({ pinned: true, mutedInfo: { muted: true } }), false);
@@ -623,7 +642,7 @@ test('ensureGeminiTab creates an unfocused window with a configured grouped tab'
   assert.equal(result.tab.windowId, 1);
   assert.equal(result.tab.groupId, 10);
   assert.equal(result.tab.active, true);
-  assert.equal(result.tab.pinned, true);
+  assert.equal(result.tab.pinned, false, 'grouped tabs are never pinned');
   assert.equal(result.tab.mutedInfo.muted, true);
   assert.equal(result.tab.autoDiscardable, false);
 
@@ -635,10 +654,14 @@ test('ensureGeminiTab creates an unfocused window with a configured grouped tab'
   assert.equal(fake.windows.get(1).focused, false);
   // The window's only tab is already active, so no activation is requested.
   assert.deepEqual(fake.callsOf('tabs.update')[0].args.patch, {
-    pinned: true,
     muted: true,
     autoDiscardable: false,
   });
+  assert.equal(
+    fake.callsOf('tabs.update').some((call) => 'pinned' in call.args.patch),
+    false,
+    'a grouped tab must not be pinned (pinning would ungroup it)',
+  );
   assert.deepEqual(fake.callsOf('tabs.group')[0].args, {
     tabIds: [100],
     createProperties: { windowId: 1 },
@@ -685,7 +708,10 @@ test('ensureGeminiTab reuses the tracked tab instead of opening another window',
   assert.equal(second.groupId, first.groupId);
   assert.equal(fake.countOf('windows.create'), 0);
   assert.equal(fake.countOf('tabs.update'), 0, 'an already configured tab is not patched');
+  assert.equal(fake.countOf('tabs.group'), 0, 'an already grouped tab is not regrouped or unpinned');
   assert.equal(fake.countOf('windows.update'), 0);
+  assert.equal(second.tab.groupId, 10);
+  assert.equal(second.tab.pinned, false);
 });
 
 test('ensureGeminiTab reuses a tab from our titled group even when untracked', async () => {
@@ -891,7 +917,8 @@ test('ensureGeminiTab retries tabs.update without autoDiscardable', async () => 
   const mod = await freshTabs();
   const fake = createFakeBrowser();
   const first = await mod.ensureGeminiTab({ api: fake.api });
-  fake.tabs.get(first.tab.id).pinned = false;
+  fake.tabs.get(first.tab.id).muted = false;
+  fake.tabs.get(first.tab.id).mutedInfo = { muted: false };
   fake.tabs.get(first.tab.id).autoDiscardable = true;
 
   const realUpdate = fake.api.tabs.update;
@@ -906,9 +933,10 @@ test('ensureGeminiTab retries tabs.update without autoDiscardable', async () => 
 
   assert.equal(result.created, false);
   assert.equal(patches.length, 2);
-  assert.deepEqual(patches[0], { pinned: true, autoDiscardable: false });
-  assert.deepEqual(patches[1], { pinned: true });
-  assert.equal(result.tab.pinned, true);
+  assert.deepEqual(patches[0], { muted: true, autoDiscardable: false });
+  assert.deepEqual(patches[1], { muted: true });
+  assert.equal(result.tab.pinned, false);
+  assert.equal(result.tab.groupId, 10);
 });
 
 test('ensureGeminiTab treats a rejected autoDiscardable-only update as done', async () => {
@@ -934,7 +962,8 @@ test('ensureGeminiTab surfaces api_failed when the tabs.update retry also fails'
   const mod = await freshTabs();
   const fake = createFakeBrowser();
   const first = await mod.ensureGeminiTab({ api: fake.api });
-  fake.tabs.get(first.tab.id).pinned = false;
+  fake.tabs.get(first.tab.id).muted = false;
+  fake.tabs.get(first.tab.id).mutedInfo = { muted: false };
   fake.tabs.get(first.tab.id).autoDiscardable = true;
 
   fake.api.tabs.update = async () => {
@@ -953,7 +982,13 @@ test('ensureGeminiTab tolerates a missing tabGroups API', async () => {
 
   assert.equal(result.created, true);
   assert.equal(result.groupId, null);
+  assert.equal(result.tab.pinned, true, 'with no tabGroups API, pinning is the fallback');
   assert.equal(fake.countOf('tabs.group'), 0);
+  assert.deepEqual(fake.callsOf('tabs.update')[0].args.patch, {
+    pinned: true,
+    muted: true,
+    autoDiscardable: false,
+  });
   assert.equal(fake.tabs.get(result.tab.id).groupId, -1);
 
   const state = await mod.getTabState({ api, tabId: result.tab.id });
@@ -974,6 +1009,7 @@ test('ensureGeminiTab tolerates group creation and rename failures', async () =>
   fake.failNext('tabs.group');
   const result = await mod.ensureGeminiTab({ api: fake.api });
   assert.equal(result.groupId, null);
+  assert.equal(result.tab.pinned, true, 'grouping failure falls back to pinning');
   const groupCalls = fake.callsOf('tabs.group');
   assert.equal(groupCalls.length, 2);
   assert.deepEqual(groupCalls[0].args, { tabIds: [100], createProperties: { windowId: 1 } });
@@ -984,6 +1020,7 @@ test('ensureGeminiTab tolerates group creation and rename failures', async () =>
   fakeB.failNext('tabGroups.update');
   const resultB = await mod.ensureGeminiTab({ api: fakeB.api });
   assert.equal(resultB.groupId, 10);
+  assert.equal(resultB.tab.pinned, false, 'a grouped tab is not pinned');
   assert.equal(fakeB.tabs.get(100).groupId, 10);
   const reusedB = await mod.ensureGeminiTab({ api: fakeB.api });
   assert.equal(reusedB.groupId, 10);
@@ -1004,6 +1041,11 @@ test('ensureGeminiTab leaves a tab in a foreign group alone', async () => {
   assert.equal(result.groupId, null);
   assert.equal(fake.countOf('tabs.group'), 0);
   assert.equal(fake.tabs.get(first.tab.id).groupId, foreign.id);
+  assert.equal(fake.tabs.get(first.tab.id).pinned, false);
+  assert.equal(
+    fake.callsOf('tabs.update').some((call) => 'pinned' in call.args.patch),
+    false,
+  );
 });
 
 test('ensureGeminiTab surfaces typed errors for missing or failing tabs.update', async () => {

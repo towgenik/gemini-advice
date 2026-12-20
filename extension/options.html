@@ -47,7 +47,7 @@
         <div class="card__actions">
           <button type="button" id="toggle-pause" class="button button--secondary">Pause advice</button>
         </div>
-        <p class="hint">Pausing stops new advice requests; a running job is stopped from the side panel. The extension uses a dedicated, unfocused Gemini tab and never raises your browser window.</p>
+        <p class="hint">Pausing stops new advice requests; running jobs are stopped from the side panel. The extension uses a dedicated, unfocused Gemini tab pool (default up to 3 owned tabs in one window and tab group) and never raises your browser window.</p>
       </section>
 
       <form id="settings-form" novalidate>
@@ -57,13 +57,25 @@
           <div class="field">
             <label for="default-wait">Default wait timeout (ms)</label>
             <input id="default-wait" name="defaultWaitMs" type="number" min="15000" max="1800000" step="1000" inputmode="numeric" autocomplete="off" aria-describedby="default-wait-hint">
-            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before it returns the current state with a job handle (<code>state: generating</code> plus a <code>job_id</code>) instead of killing the job. Collect it later with <code>gemini_result</code>. MCP calls normally use shorter per-tool soft waits (30 s for ask/reply/task/approve, 5 s with <code>detach: true</code>, 20 s for <code>gemini_result</code> up to 180 s, 5 s for <code>gemini_status</code>), with a 3 s minimum floor and a 2 s grace; an explicit <code>wait_s</code> on the call sets its soft bound. This setting is the Chat job ceiling and the extension fallback when the bridge sends no shorter deadline. Allowed 15000–1800000 ms; default 180000.</p>
+            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before it returns the current state with a job handle (<code>state: generating</code> plus a <code>job_id</code>) instead of killing the job. Collect it later with <code>gemini_result</code>. MCP calls normally use shorter per-tool soft waits (30 s for ask/reply/task/approve, 5 s with <code>detach: true</code>, 20 s for <code>gemini_result</code> up to 180 s, 5 s for <code>gemini_status</code>), with a 3 s minimum floor. The soft timer fires at <code>wait_s</code> itself; the separate transport deadline keeps a short safety grace. An explicit <code>wait_s</code> on the call sets its soft bound. This setting is the Chat job ceiling and the extension fallback when the bridge sends no shorter deadline. Allowed 15000–1800000 ms; default 180000.</p>
           </div>
 
           <div class="field">
             <label for="settle">Settle window (ms)</label>
-            <input id="settle" name="settleMs" type="number" min="300" max="3000" step="100" inputmode="numeric" autocomplete="off" aria-describedby="settle-hint">
-            <p class="hint" id="settle-hint">Extra quiet time after Gemini looks finished before the answer is accepted. Allowed 300–3000 ms; default 1200.</p>
+            <input id="settle" name="settleMs" type="number" min="50" max="3000" step="50" inputmode="numeric" autocomplete="off" aria-describedby="settle-hint">
+            <p class="hint" id="settle-hint">Visible foreground quiet time after Gemini shows positive completion evidence before the answer is accepted. Live measurements found no answer-text lag after the complete footer and toolbar appeared, so the default is 250 ms. Hidden or background tabs keep a fixed 3000 ms settle for safety because background completion markers can be deferred. Allowed 50–3000 ms; default 250.</p>
+          </div>
+
+          <div class="field">
+            <label for="max-concurrent-jobs">Max concurrent jobs (tabs)</label>
+            <input id="max-concurrent-jobs" name="maxConcurrentJobs" type="number" min="1" max="3" step="1" inputmode="numeric" autocomplete="off" aria-describedby="max-concurrent-jobs-hint">
+            <p class="hint" id="max-concurrent-jobs-hint">How many advice jobs may run at once, each leased its own Gemini tab in the one owned unfocused window and tab group. Tabs are created lazily up to this number; lowering it closes only idle owned tabs. Default 3. Live testing with 3 parallel tabs showed near-single-request latency; stop dispatching on any rate-limit, CAPTCHA, or repeated busy signal. Allowed 1–3; default 3.</p>
+          </div>
+
+          <div class="field">
+            <label for="max-concurrent-long-jobs">Max concurrent long jobs</label>
+            <input id="max-concurrent-long-jobs" name="maxConcurrentLongJobs" type="number" min="1" max="3" step="1" inputmode="numeric" autocomplete="off" aria-describedby="max-concurrent-long-jobs-hint">
+            <p class="hint" id="max-concurrent-long-jobs-hint">Cap for long-running Deep Research and Tasks jobs; must not exceed max concurrent jobs. Default 1. When max concurrent jobs is 2 or more, scheduling reserves at least one slot for short chat work, and media-capture jobs are serialized to one active capture at a time. Allowed 1–3 (clamped to max concurrent jobs); default 1.</p>
           </div>
 
           <fieldset class="field">
@@ -78,7 +90,7 @@
             </label>
             <label class="choice">
               <input type="radio" name="surface" value="auto">
-              <span><strong>Auto</strong> - resolves to your configured default surface (Chat unless the default is Tasks); pass an explicit surface or tool label when it matters.</span>
+              <span><strong>Auto</strong> - resolves to your configured default surface (Chat unless the default is Tasks); pass an explicit surface or tool label when it matters. Concurrent jobs can target separate conversations; the same conversation stays limited to one active turn.</span>
             </label>
           </fieldset>
         </section>
@@ -122,7 +134,7 @@
 }</pre>
           <button type="button" class="button button--secondary copy-button" data-copy-target="mcp-config" aria-label="Copy OpenCode MCP configuration">Copy</button>
         </div>
-        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_task</code>, <code>gemini_approve</code>, <code>gemini_status</code> and <code>gemini_result</code>.</p>
+        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_task</code>, <code>gemini_approve</code>, <code>gemini_status</code> and <code>gemini_result</code>. Multiple calls may be in flight at once (host default 8 total, 6 per client, with 2 control slots reserved for status/result/approve); the extension schedules them across the owned tab pool, with long jobs on their own lane.</p>
       </section>
 
       <section class="card" aria-labelledby="diagnostics-title">
@@ -145,7 +157,7 @@
 
       <section class="card card--danger" aria-labelledby="reset-title">
         <h2 id="reset-title">Reset settings</h2>
-        <p>Restore the default wait timeout, settle window, surface and media capture. Pause state is not changed.</p>
+        <p>Restore the default wait timeout, settle window, concurrency limits, surface and media capture. Pause state is not changed.</p>
         <button type="button" id="reset-settings" class="button button--danger">Reset to defaults</button>
       </section>
 

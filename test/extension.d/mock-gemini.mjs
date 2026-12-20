@@ -40,6 +40,8 @@
  *   stopAfter     text frames before a stopped marker (default 2)
  *   errorCode     StreamGenerate error code (default 1013)
  *   page          label recorded with the prompt (angular|react)
+ *   promptRules   { [prefix]: { chunkDelayMs?, text?, scenario?, ... } } applied
+ *                 when the prompt starts with prefix (explicit request fields win)
  *
  * The served pages expose window.__mock = {send, stop, reset, prompts,
  * streams, active, scenario, framing} for e2e drivers.
@@ -74,7 +76,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   text: null,
   freezeAfter: 2,
   stopAfter: 2,
-  errorCode: 1013
+  errorCode: 1013,
+  promptRules: null
 });
 
 const SCENARIO_ALIASES = Object.freeze({
@@ -145,6 +148,22 @@ function normalizeConfig(patch) {
   if (patch.freezeAfter !== undefined) config.freezeAfter = clampInteger(patch.freezeAfter, 0, 1000, DEFAULT_CONFIG.freezeAfter);
   if (patch.stopAfter !== undefined) config.stopAfter = clampInteger(patch.stopAfter, 0, 1000, DEFAULT_CONFIG.stopAfter);
   if (patch.errorCode !== undefined) config.errorCode = clampInteger(patch.errorCode, 1, 99999, DEFAULT_CONFIG.errorCode);
+  if (patch.promptRules !== undefined) {
+    if (patch.promptRules === null) {
+      config.promptRules = null;
+    } else if (patch.promptRules && typeof patch.promptRules === "object" && !Array.isArray(patch.promptRules)) {
+      const rules = {};
+      for (const [prefix, rule] of Object.entries(patch.promptRules)) {
+        if (typeof prefix !== "string" || prefix.length === 0) continue;
+        if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+        const cleaned = Object.assign({}, rule);
+        delete cleaned.promptRules;
+        const normalized = normalizeConfig(cleaned);
+        if (Object.keys(normalized).length > 0) rules[prefix] = normalized;
+      }
+      config.promptRules = Object.keys(rules).length > 0 ? rules : null;
+    }
+  }
   return config;
 }
 
@@ -507,16 +526,24 @@ export class MockGeminiServer {
 
   resolveStreamOptions(url, body) {
     const merged = Object.assign({}, this.config);
+    delete merged.promptRules;
     const keys = [
       "prompt", "scenario", "framing", "thinkingMs", "chunkDelayMs", "chunkSize",
       "text", "freezeAfter", "stopAfter", "errorCode", "page"
     ];
+    const explicit = new Set();
     for (const key of keys) {
-      if (url.searchParams.has(key)) merged[key] = url.searchParams.get(key);
+      if (url.searchParams.has(key)) {
+        merged[key] = url.searchParams.get(key);
+        explicit.add(key);
+      }
     }
     if (body && typeof body === "object" && !Array.isArray(body)) {
       for (const key of keys) {
-        if (body[key] !== undefined && body[key] !== null) merged[key] = body[key];
+        if (body[key] !== undefined && body[key] !== null) {
+          merged[key] = body[key];
+          explicit.add(key);
+        }
       }
     }
 
@@ -524,6 +551,20 @@ export class MockGeminiServer {
     if (!prompt) {
       const extracted = extractPromptFromBody(body);
       if (typeof extracted === "string") prompt = extracted;
+    }
+
+    // Per-prompt rules let one mock server hold a slow response for one tab
+    // while another prompt streams normally; explicit request fields win.
+    const rules = this.config.promptRules;
+    if (prompt && rules && typeof rules === "object") {
+      const prefixes = Object.keys(rules).sort((a, b) => b.length - a.length);
+      for (const prefix of prefixes) {
+        if (!prompt.startsWith(prefix)) continue;
+        for (const [key, value] of Object.entries(rules[prefix])) {
+          if (!explicit.has(key)) merged[key] = value;
+        }
+        break;
+      }
     }
 
     const scenario = normalizeScenario(merged.scenario);

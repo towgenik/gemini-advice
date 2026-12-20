@@ -3,13 +3,17 @@
  *
  * Runtime messaging contract with the background service worker:
  *   GET_STATE      -> { ok: true, state, settings, diagnostics }
- *   SAVE_SETTINGS  <- { settings: { defaultWaitMs, settleMs, surface, captureMedia, paused? } }
+ *   SAVE_SETTINGS  <- { settings: { defaultWaitMs, settleMs, maxConcurrentJobs,
+ *                                  maxConcurrentLongJobs, surface, captureMedia, paused? } }
  *   DIAGNOSTICS    -> { ok: true, diagnostics: { bridgeConnected, extensionId, version,
- *                                              nativeHostPath, activeJobs, lastError } }
+ *                                              nativeHostPath, activeJobs, runningJobs,
+ *                                              queuedJobs, maxConcurrentJobs,
+ *                                              maxConcurrentLongJobs, poolTabs, lastError } }
  *
  * The state is the canonical background shape:
  *   {bridge:{connected,instanceId?}, tab:{ready,url?,groupId?,tabId?},
- *    gemini:{status}, queue:[jobSummary], activeJob, paused, lastResult,
+ *    tabs:[tabSummary], gemini:{status}, queue:[jobSummary],
+ *    activeJobs:[jobSummary], activeJob (legacy alias), paused, lastResult,
  *    settings, capabilities, counts}
  *
  * The background may push updates with
@@ -26,14 +30,18 @@ const runtime = globalThis.browser?.runtime ?? globalThis.chrome?.runtime ?? nul
 
 const DEFAULTS = Object.freeze({
   defaultWaitMs: 180000,
-  settleMs: 1200,
+  settleMs: 250,
+  maxConcurrentJobs: 3,
+  maxConcurrentLongJobs: 1,
   surface: "chat",
   captureMedia: false,
 });
 
 const LIMITS = Object.freeze({
   defaultWaitMs: Object.freeze({ min: 15000, max: 1800000 }),
-  settleMs: Object.freeze({ min: 300, max: 3000 }),
+  settleMs: Object.freeze({ min: 50, max: 3000 }),
+  maxConcurrentJobs: Object.freeze({ min: 1, max: 3 }),
+  maxConcurrentLongJobs: Object.freeze({ min: 1, max: 3 }),
 });
 
 const SURFACES = new Set(["chat", "task", "auto"]);
@@ -49,6 +57,8 @@ const elements = {
   form: document.getElementById("settings-form"),
   defaultWait: document.getElementById("default-wait"),
   settle: document.getElementById("settle"),
+  maxConcurrentJobs: document.getElementById("max-concurrent-jobs"),
+  maxConcurrentLongJobs: document.getElementById("max-concurrent-long-jobs"),
   captureMedia: document.getElementById("capture-media"),
   saveSettings: document.getElementById("save-settings"),
   refreshDiagnostics: document.getElementById("refresh-diagnostics"),
@@ -169,6 +179,18 @@ function setBusy(button, isBusy) {
  */
 function normalizeSettings(raw) {
   const source = isRecord(raw) ? raw : {};
+  const rawMaxJobs = source.maxConcurrentJobs ?? source.maxConcurrent;
+  const maxConcurrentJobs =
+    rawMaxJobs === undefined
+      ? null
+      : clampNumber(rawMaxJobs, LIMITS.maxConcurrentJobs, DEFAULTS.maxConcurrentJobs).value;
+  const longLimit = Object.freeze({
+    min: LIMITS.maxConcurrentLongJobs.min,
+    max: Math.min(
+      LIMITS.maxConcurrentLongJobs.max,
+      maxConcurrentJobs ?? LIMITS.maxConcurrentJobs.max,
+    ),
+  });
   return {
     defaultWaitMs:
       source.defaultWaitMs === undefined
@@ -178,6 +200,15 @@ function normalizeSettings(raw) {
       source.settleMs === undefined
         ? null
         : clampNumber(source.settleMs, LIMITS.settleMs, DEFAULTS.settleMs).value,
+    maxConcurrentJobs,
+    maxConcurrentLongJobs:
+      source.maxConcurrentLongJobs === undefined
+        ? null
+        : clampNumber(
+            source.maxConcurrentLongJobs,
+            longLimit,
+            Math.min(DEFAULTS.maxConcurrentLongJobs, longLimit.max),
+          ).value,
     surface: SURFACES.has(source.surface) ? source.surface : null,
     captureMedia: typeof source.captureMedia === "boolean" ? source.captureMedia : null,
     paused: typeof source.paused === "boolean" ? source.paused : null,
@@ -191,6 +222,13 @@ function mergeSettings(previous, next) {
   for (const key of Object.keys(merged)) {
     const value = next[key];
     if (value !== null && value !== undefined) merged[key] = value;
+  }
+  if (
+    typeof merged.maxConcurrentJobs === "number" &&
+    typeof merged.maxConcurrentLongJobs === "number" &&
+    merged.maxConcurrentLongJobs > merged.maxConcurrentJobs
+  ) {
+    merged.maxConcurrentLongJobs = merged.maxConcurrentJobs;
   }
   return merged;
 }
@@ -226,8 +264,17 @@ function normalizeDiagnostics(raw) {
   if (typeof source.nativeHostPath === "string" && source.nativeHostPath.length > 0) {
     out.nativeHostPath = truncateText(source.nativeHostPath, 512);
   }
-  if (typeof source.activeJobs === "number" && Number.isFinite(source.activeJobs)) {
-    out.activeJobs = Math.max(0, Math.trunc(source.activeJobs));
+  for (const key of [
+    "activeJobs",
+    "runningJobs",
+    "queuedJobs",
+    "maxConcurrentJobs",
+    "maxConcurrentLongJobs",
+    "poolTabs",
+  ]) {
+    if (typeof source[key] === "number" && Number.isFinite(source[key])) {
+      out[key] = Math.max(0, Math.trunc(source[key]));
+    }
   }
   const lastError = formatError(source.lastError);
   if (lastError !== null) out.lastError = lastError;
@@ -331,7 +378,22 @@ function renderDiagnostics(diagnostics) {
   elements.diagExtensionId.textContent = diag?.extensionId ?? "Not reported";
   elements.diagVersion.textContent = diag?.version ?? "Not reported";
   elements.diagNativeHost.textContent = diag?.nativeHostPath ?? "Not reported";
-  elements.diagActiveJobs.textContent = diag && diag.activeJobs !== undefined ? String(diag.activeJobs) : "Not reported";
+  if (diag && diag.activeJobs !== undefined) {
+    const parts = [String(diag.activeJobs)];
+    if (diag.runningJobs !== undefined) {
+      parts.push(
+        diag.maxConcurrentJobs !== undefined
+          ? `${diag.runningJobs} running/${diag.maxConcurrentJobs} max`
+          : `${diag.runningJobs} running`,
+      );
+    }
+    if (diag.maxConcurrentLongJobs !== undefined) parts.push(`long lane ${diag.maxConcurrentLongJobs}`);
+    if (diag.queuedJobs !== undefined) parts.push(`${diag.queuedJobs} queued`);
+    if (diag.poolTabs !== undefined) parts.push(`${diag.poolTabs} pool tabs`);
+    elements.diagActiveJobs.textContent = parts.join(" · ");
+  } else {
+    elements.diagActiveJobs.textContent = "Not reported";
+  }
   elements.diagLastError.textContent = diag?.lastError ?? "None reported";
 
   if (diag === null) {
@@ -342,18 +404,28 @@ function renderDiagnostics(diagnostics) {
   const bridgeText =
     typeof diag.bridgeConnected === "boolean" ? (diag.bridgeConnected ? "connected" : "not connected") : "unknown";
   const versionText = diag.version ? ` v${diag.version}` : "";
-  elements.diagnosticsSummary.textContent = [
+  const summary = [
     `bridge: ${bridgeText}`,
     `extension: ${diag.extensionId ?? "unknown"}${versionText}`,
     `native host: ${diag.nativeHostPath ?? "unknown"}`,
     `active jobs: ${diag.activeJobs ?? "unknown"}`,
-    `last error: ${diag.lastError ?? "none"}`,
-  ].join("\n");
+  ];
+  if (diag.runningJobs !== undefined) {
+    summary.push(
+      `running jobs: ${diag.runningJobs}${diag.maxConcurrentJobs !== undefined ? `/${diag.maxConcurrentJobs}` : ""} (long lane ${diag.maxConcurrentLongJobs ?? "unknown"})`,
+    );
+  }
+  if (diag.queuedJobs !== undefined) summary.push(`queued jobs: ${diag.queuedJobs}`);
+  if (diag.poolTabs !== undefined) summary.push(`pool tabs: ${diag.poolTabs}`);
+  summary.push(`last error: ${diag.lastError ?? "none"}`);
+  elements.diagnosticsSummary.textContent = summary.join("\n");
 }
 
 function populateForm(settings) {
   elements.defaultWait.value = String(settings.defaultWaitMs);
   elements.settle.value = String(settings.settleMs);
+  elements.maxConcurrentJobs.value = String(settings.maxConcurrentJobs);
+  elements.maxConcurrentLongJobs.value = String(settings.maxConcurrentLongJobs);
   for (const radio of surfaceRadios) radio.checked = radio.value === settings.surface;
   elements.captureMedia.checked = captureSupport.supported && settings.captureMedia === true;
 }
@@ -361,15 +433,31 @@ function populateForm(settings) {
 function readFormSettings() {
   const wait = clampNumber(elements.defaultWait.value, LIMITS.defaultWaitMs, DEFAULTS.defaultWaitMs);
   const settle = clampNumber(elements.settle.value, LIMITS.settleMs, DEFAULTS.settleMs);
+  const maxJobs = clampNumber(
+    elements.maxConcurrentJobs.value,
+    LIMITS.maxConcurrentJobs,
+    DEFAULTS.maxConcurrentJobs,
+  );
+  const longLimit = Object.freeze({
+    min: LIMITS.maxConcurrentLongJobs.min,
+    max: Math.min(LIMITS.maxConcurrentLongJobs.max, maxJobs.value),
+  });
+  const longJobs = clampNumber(
+    elements.maxConcurrentLongJobs.value,
+    longLimit,
+    Math.min(DEFAULTS.maxConcurrentLongJobs, longLimit.max),
+  );
   const surface = surfaceRadios.find((radio) => radio.checked)?.value;
   return {
     settings: {
       defaultWaitMs: wait.value,
       settleMs: settle.value,
+      maxConcurrentJobs: maxJobs.value,
+      maxConcurrentLongJobs: longJobs.value,
       surface: SURFACES.has(surface) ? surface : DEFAULTS.surface,
       captureMedia: captureSupport.supported && elements.captureMedia.checked,
     },
-    adjusted: wait.adjusted || settle.adjusted,
+    adjusted: wait.adjusted || settle.adjusted || maxJobs.adjusted || longJobs.adjusted,
   };
 }
 
@@ -467,10 +555,11 @@ async function onSave(event) {
     applyState({ ...normalized, settings: currentSettings }, { updateForm: true });
     populateForm(currentSettings);
     const savedSurface = surfaceLabel(currentSettings.surface);
+    const concurrency = `${currentSettings.maxConcurrentJobs} concurrent jobs (long lane ${currentSettings.maxConcurrentLongJobs})`;
     setStatus(
       adjusted
-        ? `Settings saved with default surface ${savedSurface}. Out-of-range values were clamped to the allowed limits.`
-        : `Settings saved. Default surface: ${savedSurface}.`,
+        ? `Settings saved with default surface ${savedSurface}, ${concurrency}. Out-of-range values were clamped to the allowed limits.`
+        : `Settings saved. Default surface: ${savedSurface}; ${concurrency}.`,
       "ok",
     );
   } catch (error) {

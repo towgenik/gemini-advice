@@ -51,7 +51,7 @@ test("completion exports the settle constants and a stable result shape", () => 
   const C = loadCompletion();
 
   assert.equal(C.VERSION, 1);
-  assert.equal(C.DEFAULT_SETTLE_MS, 1200);
+  assert.equal(C.DEFAULT_SETTLE_MS, 250);
   assert.equal(C.DEFAULT_HIDDEN_SETTLE_MS, 3000);
 
   const result = C.evaluateCompletion({});
@@ -215,23 +215,44 @@ test("completion: a hidden tab never completes without a final network stream", 
   assert.equal(hiddenWithFinal.complete, true);
 });
 
-test("completion: settle window is 1200ms foreground and 3000ms hidden", () => {
+test("completion: settle window is 250ms foreground and 3000ms hidden", () => {
   const C = loadCompletion();
 
   const foreground = (stableForMs) =>
     C.evaluateCompletion(fullEvidence({ settled: undefined, stableForMs }));
-  assert.equal(foreground(1199).complete, false);
-  assert.ok(foreground(1199).reasons.includes("settling"));
-  assert.equal(foreground(1200).complete, true);
+  assert.equal(foreground(249).complete, false);
+  assert.ok(foreground(249).reasons.includes("settling"));
+  assert.equal(foreground(250).complete, true);
 
   const hidden = (stableForMs) =>
     C.evaluateCompletion(fullEvidence({ settled: undefined, hidden: true, stableForMs, networkFinal: true }));
   assert.equal(hidden(2999).complete, false);
   assert.ok(hidden(2999).reasons.includes("settling"));
-  assert.equal(hidden(1200).complete, false, "1200ms is not enough while hidden");
+  assert.equal(hidden(250).complete, false, "250ms is not enough while hidden");
   assert.equal(hidden(3000).complete, true);
 
-  // Explicit overrides win over the visibility default.
+  // Explicit overrides win over the visibility default (per-job settleMs /
+  // hiddenSettleMs and the lower-level settleWindow field).
+  const overriddenHidden = C.evaluateCompletion(fullEvidence({
+    settled: undefined,
+    hidden: true,
+    networkFinal: true,
+    hiddenSettleMs: 500,
+    stableForMs: 500,
+  }));
+  assert.equal(overriddenHidden.complete, true);
+
+  const foregroundOverride = C.evaluateCompletion(fullEvidence({
+    settled: undefined,
+    settleMs: 600,
+    stableForMs: 599,
+  }));
+  assert.equal(foregroundOverride.complete, false);
+  assert.equal(
+    C.evaluateCompletion(fullEvidence({ settled: undefined, settleMs: 600, stableForMs: 600 })).complete,
+    true,
+  );
+
   const overridden = C.evaluateCompletion(fullEvidence({
     settled: undefined,
     hidden: true,
@@ -309,12 +330,109 @@ test("completion: fingerprint stability re-anchors on every mutation", () => {
   const observe = (now, fingerprint) => tracker.observe(now, { fingerprint, answerText: "x" });
 
   observe(0, "a");
-  assert.ok(observe(1199, "a").reasons.includes("settling"));
-  assert.ok(observe(1200, "a").reasons.includes("settled"));
+  assert.ok(observe(249, "a").reasons.includes("settling"));
+  assert.ok(observe(250, "a").reasons.includes("settled"));
 
-  observe(1300, "b");
-  assert.ok(observe(2499, "b").reasons.includes("settling"), "1199ms after mutation");
-  assert.ok(observe(2500, "b").reasons.includes("settled"), "1200ms after mutation");
+  observe(300, "b");
+  assert.ok(observe(549, "b").reasons.includes("settling"), "249ms after mutation");
+  assert.ok(observe(550, "b").reasons.includes("settled"), "250ms after mutation");
+});
+
+test("completion: tracker supports per-job settleMs and hiddenSettleMs overrides", () => {
+  const C = loadCompletion();
+  const fields = {
+    answerText: "x",
+    fingerprint: "fp",
+    footerComplete: true,
+    toolbarNonEmpty: true,
+  };
+
+  const visible = C.createTurnTracker({ settleMs: 600, now: 0 });
+  visible.observe(0, fields);
+  assert.ok(visible.observe(599, fields).reasons.includes("settling"));
+  assert.ok(visible.observe(600, fields).reasons.includes("settled"));
+
+  const hidden = C.createTurnTracker({ hidden: true, hiddenSettleMs: 1200, now: 0 });
+  hidden.observe(0, { ...fields, networkFinal: true });
+  assert.ok(hidden.observe(1199, { ...fields, networkFinal: true }).reasons.includes("settling"));
+  const settled = hidden.observe(1200, { ...fields, networkFinal: true });
+  assert.ok(settled.reasons.includes("settled"));
+  assert.equal(settled.complete, true);
+});
+
+test("completion: an explicit response-footer node wins over fallback footer fields", () => {
+  const C = loadCompletion();
+  const explicitComplete = {
+    nodeType: 1,
+    className: "response-footer complete",
+    getAttribute() { return null; },
+  };
+  const fallbackNode = {
+    nodeType: 1,
+    className: "message-actions",
+    getAttribute() { return null; },
+  };
+
+  // Explicit footer is complete even when a lower-priority fallback field is
+  // not complete; and an incomplete explicit footer is not rescued by a
+  // later fallback node claiming complete.
+  const complete = C.evaluateCompletion(fullEvidence({
+    footerComplete: undefined,
+    footer: explicitComplete,
+    messageFooter: fallbackNode,
+    messageActions: { complete: false },
+  }));
+  assert.equal(complete.complete, true);
+
+  const explicitIncomplete = {
+    nodeType: 1,
+    className: "response-footer generating",
+    getAttribute() { return null; },
+  };
+  const incomplete = C.evaluateCompletion(fullEvidence({
+    footerComplete: undefined,
+    footer: fallbackNode,
+    responseFooter: explicitIncomplete,
+    messageFooter: { nodeType: 1, className: "complete" },
+  }));
+  assert.equal(incomplete.complete, false);
+  assert.ok(incomplete.reasons.includes("footer_incomplete"));
+
+  const dataTestNode = {
+    nodeType: 1,
+    className: "",
+    getAttribute(name) { return name === "data-test-id" ? "response-footer" : null; },
+  };
+  const byAttr = C.evaluateCompletion(fullEvidence({
+    footerComplete: undefined,
+    responseFooter: dataTestNode,
+    messageFooter: fallbackNode,
+  }));
+  assert.equal(byAttr.complete, false);
+  dataTestNode.className = "complete";
+  assert.equal(
+    C.evaluateCompletion(fullEvidence({
+      footerComplete: undefined,
+      responseFooter: dataTestNode,
+      messageFooter: fallbackNode,
+    })).complete,
+    true,
+  );
+
+  const tagNode = {
+    nodeType: 1,
+    className: "complete",
+    tagName: "RESPONSE-FOOTER",
+    getAttribute() { return null; },
+  };
+  assert.equal(
+    C.evaluateCompletion(fullEvidence({
+      footerComplete: undefined,
+      messageFooter: fallbackNode,
+      footer: tagNode,
+    })).complete,
+    true,
+  );
 });
 
 test("completion: tracker uses the hidden settle window while the tab is hidden", () => {
@@ -345,7 +463,7 @@ test("completion: createTurnTracker reset starts a clean follow-up turn", () => 
     footerComplete: true,
     toolbarNonEmpty: true,
   });
-  tracker.observe(1200, {
+  tracker.observe(250, {
     assistantCount: 1,
     answerText: "first",
     fingerprint: "a",

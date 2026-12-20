@@ -120,7 +120,7 @@ Add the Gemini server to your OpenCode configuration: the global file at `~/.con
 - Replace the script path with your checkout.
 - `node` must be on the PATH OpenCode uses; use an absolute Node.js path if it is not.
 - `timeout` must stay an object. A scalar timeout can silently shorten execution; `execution` is in milliseconds.
-- `900000` ms (15 minutes) covers normal asks. Deep Research and Tasks can run much longer: raise it to `1800000` or more for those sessions. The platform's default hard limit is 12 hours. Keep `execution` above the `wait_s` you pass plus a few seconds of grace, or OpenCode can cancel the call before it returns the job handle.
+- `900000` ms (15 minutes) covers normal asks. Deep Research and Tasks can run much longer: raise it to `1800000` or more for those sessions. The platform's default hard limit is 12 hours. Keep `execution` above the `wait_s` you pass plus the transport safety margin, or OpenCode can cancel the call before it returns the job handle. The MCP soft timer fires at `wait_s` itself with no added grace; the extension still schedules up to 3 concurrent jobs in owned tabs by default.
 - `pool` keeps the server available between calls; `codemode` exposes the tools in Code Mode.
 - If you installed the host with a custom `--runtime-dir`, add `"environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/your/runtime/dir" }` to the server entry.
 
@@ -140,7 +140,7 @@ Repeat only the matching step later: reload the extension after re-staging, rest
 
 ## 6. First check
 
-Open the extension popup. The badges should read **Bridge on**, **Gemini tab** and **Gemini ready**. The Options page shows the same status plus sanitized diagnostics.
+Open the extension popup. The badges should read **Bridge on**, **Gemini tab** (hover for the owned tab-pool count) and **Gemini ready**. The Options page shows the same status plus sanitized diagnostics, including active/running job counts, concurrency limits and pool tabs.
 
 Then ask an agent for a small Gemini call, or use `gemini_status` with `action: "health"`. See [Usage](usage.md) for the tool examples.
 
@@ -163,7 +163,7 @@ The install command is only needed when the repository moved or the host files c
 
 ## Firefox (experimental)
 
-Firefox support is experimental and not at parity. It uses the `sidebar_action` sidebar instead of a side panel and has no tab-group support. Generated-media capture is Chromium-only, because Firefox has no offscreen API and no download interception.
+Firefox support is experimental and not at parity. It uses the `sidebar_action` sidebar instead of a side panel and has no tab-group support (the owned tab pool still lives in one dedicated unfocused window). Generated-media capture is Chromium-only, because Firefox has no offscreen API and no download interception.
 
 ```bash
 npm run stage -- firefox

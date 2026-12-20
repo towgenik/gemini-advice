@@ -31,7 +31,7 @@
  *     {v:1,type:"ping"}
  *
  *   host -> client
- *     {v:1,type:"auth_ok",protocol:1,maxInflight}
+ *     {v:1,type:"auth_ok",protocol:1,maxInflight,maxInflightPerClient,controlReserveSlots}
  *     {v:1,type:"progress",id,state,seq?,detail?}
  *     {v:1,type:"result",id,result}
  *     {v:1,type:"error",id?,code,message?,detail?}
@@ -49,8 +49,10 @@
  *   before it reaches the extension, so two MCP proxies may reuse the same
  *   local id. Responses are mapped back to the owning client.
  * - A request is accepted only while the extension is connected (a valid
- *   `hello` has been received) and at most `maxInflight` requests are pending.
- *   Otherwise the client gets an immediate typed error; nothing waits.
+ *   `hello` has been received), within the global `maxInflight` and per-client
+ *   `maxInflightPerClient` caps, and within the prompt-lane budget reserved by
+ *   `controlReserveSlots` for status/result/approve. Otherwise the client gets
+ *   an immediate typed error; nothing waits.
  * - Each request owns one deadline timer. Expiry sends `cancel` to the
  *   extension and `timeout` to the client. Client disconnect sends `cancel`
  *   with reason `client_disconnected`. A client `cancel` with reason
@@ -76,7 +78,9 @@
  *               runtimePaths(config) -> {runtimeDir, socketPath, tokenPath}
  *               readToken(config) -> string
  *               config fields used here: runtimeDir, extensionId?,
- *               maxConnections?, maxInflight?, limits?.maxInflight?,
+ *               maxConnections?, maxInflight?, maxInflightPerClient?,
+ *               controlReserveSlots?, limits?.maxInflight?,
+ *               limits?.maxInflightPerClient?, limits?.controlReserveSlots?,
  *               defaultDeadlineMs?, authTimeoutMs?, maxUdsFrameBytes?,
  *               chunkThresholdBytes?
  *   log.mjs:    log(event, fields?) -> void  (one redacted line on stderr)
@@ -91,7 +95,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   NATIVE_BROWSER_MAX_BYTES,
-  NATIVE_CHUNK_BYTES,
+  NATIVE_HEADER_BYTES,
+  NATIVE_LITTLE_ENDIAN,
   NATIVE_MAX_BYTES,
   chunkPayload,
   createNativeFrameDecoder,
@@ -99,7 +104,9 @@ import {
   encodeNativeFrame,
 } from "./framing.mjs";
 import {
+  MAX_INFLIGHT,
   MAX_WS_FRAME,
+  METHODS,
   PROTOCOL_VERSION,
   SOFT_RELEASE_REASON,
   TIMEOUTS,
@@ -117,10 +124,28 @@ export const DEFAULT_MAX_CONNECTIONS = 16;
 
 /**
  * Default cap on requests pending a terminal frame from the extension.
- * One in-flight prompt per Gemini tab is the product default (the extension
- * client uses the same value), and it matches `config.mjs` `LIMITS.maxInflight`.
+ * Eight global slots cover three prompt lanes plus control headroom; the
+ * extension client and `config.mjs` `LIMITS.maxInflight` use the same value.
  */
-export const DEFAULT_MAX_INFLIGHT = 1;
+export const DEFAULT_MAX_INFLIGHT = 8;
+
+/** Default per-client in-flight cap (authenticated UDS connection). */
+export const DEFAULT_MAX_INFLIGHT_PER_CLIENT = 6;
+
+/** Global control-plane slots reserved from the prompt lane. */
+export const CONTROL_RESERVE_SLOTS = 2;
+
+/** Prompt-producing methods that share the reserved control headroom. */
+const JOB_METHODS = Object.freeze(new Set([METHODS.ASK, METHODS.REPLY, METHODS.TASK]));
+
+/**
+ * Raw bytes per host -> browser chunk frame. 640 KiB expands to ~874 KiB in
+ * base64, safely under Chromium's 1 MiB host-message cap.
+ */
+export const HOST_CHUNK_BYTES = 640 * 1024;
+
+/** Direct-frame threshold for host -> browser frames (under the 1 MiB cap). */
+export const HOST_CHUNK_THRESHOLD_BYTES = 768 * 1024;
 
 /**
  * Upper bound on bytes queued for the native (host -> browser) stdout while it
@@ -150,6 +175,11 @@ const ROUTED_EXTENSION_TYPES = Object.freeze([
 
 function positiveInteger(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value <= 0) return fallback;
+  return Math.min(value, maximum);
+}
+
+function nonNegativeInteger(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(value) || value < 0) return fallback;
   return Math.min(value, maximum);
 }
 
@@ -232,8 +262,34 @@ export async function startHost(options = {}) {
   const maxInflight = positiveInteger(
     options.maxInflight ?? config.maxInflight ?? config.limits?.maxInflight,
     DEFAULT_MAX_INFLIGHT,
-    64,
+    MAX_INFLIGHT,
   );
+  const maxInflightPerClient = Math.min(
+    maxInflight,
+    positiveInteger(
+      options.maxInflightPerClient ??
+        config.maxInflightPerClient ??
+        config.limits?.maxInflightPerClient,
+      DEFAULT_MAX_INFLIGHT_PER_CLIENT,
+      MAX_INFLIGHT,
+    ),
+  );
+  // Reserve control capacity only when it leaves room for at least three
+  // prompt requests (or the whole configured capacity when smaller).
+  const configuredControlReserve = nonNegativeInteger(
+    options.controlReserveSlots ??
+      config.controlReserveSlots ??
+      config.limits?.controlReserveSlots,
+    CONTROL_RESERVE_SLOTS,
+    MAX_INFLIGHT,
+  );
+  const controlReserveSlots = Math.min(configuredControlReserve, Math.max(0, maxInflight - 3));
+  const jobInflightLimit = Math.max(1, maxInflight - controlReserveSlots);
+  const clientControlReserve = Math.min(
+    controlReserveSlots,
+    Math.max(0, maxInflightPerClient - 3),
+  );
+  const clientJobInflightLimit = Math.max(1, maxInflightPerClient - clientControlReserve);
   const authTimeoutMs = positiveInteger(
     options.authTimeoutMs ?? config.authTimeoutMs,
     DEFAULT_AUTH_TIMEOUT_MS,
@@ -249,7 +305,7 @@ export async function startHost(options = {}) {
   );
   const chunkThreshold = positiveInteger(
     config.chunkThresholdBytes,
-    NATIVE_CHUNK_BYTES,
+    HOST_CHUNK_THRESHOLD_BYTES,
     NATIVE_MAX_BYTES,
   );
   const probeTimeoutMs = positiveInteger(options.probeTimeoutMs, 500);
@@ -303,19 +359,46 @@ export async function startHost(options = {}) {
   // Native output (host -> browser)
   // -------------------------------------------------------------------------
 
-  function toNativeFrames(value) {
-    if (isObject(value) && value.type === "chunk") return [value];
-    let frameBytes = null;
+  /** Encode one already-serialized JSON value as a native-messaging frame. */
+  function encodeNativeJsonFrame(text) {
+    const payload = Buffer.from(text, "utf8");
+    const frame = Buffer.allocUnsafe(NATIVE_HEADER_BYTES + payload.length);
+    if (NATIVE_LITTLE_ENDIAN) frame.writeUInt32LE(payload.length, 0);
+    else frame.writeUInt32BE(payload.length, 0);
+    payload.copy(frame, NATIVE_HEADER_BYTES);
+    return frame;
+  }
+
+  /**
+   * Serialize and encode one host -> browser value. Direct frames are JSON
+   * encoded and sized once instead of being encoded for measurement and then
+   * encoded again for the write; frames above the threshold are chunked with
+   * the larger host chunk size while keeping the same SHA-256 verification and
+   * 1 MiB frame cap.
+   */
+  function encodeNativeFrames(value) {
+    if (isObject(value) && value.type === "chunk") return [encodeNativeFrame(value)];
+    let text;
     try {
-      frameBytes = encodeNativeFrame(value).byteLength;
+      text = JSON.stringify(value);
     } catch (error) {
-      if (errorCode(error) !== "FRAME_TOO_LARGE") throw error;
+      error.code ??= "JSON_STRINGIFY_FAILED";
+      throw error;
     }
-    if (frameBytes !== null && frameBytes <= chunkThreshold) return [value];
-    return chunkPayload(value, {
-      maxChunkBytes: NATIVE_CHUNK_BYTES,
+    if (typeof text !== "string") {
+      const error = new Error("value is not JSON-serializable");
+      error.code = "JSON_STRINGIFY_FAILED";
+      throw error;
+    }
+    const payloadBytes = Buffer.byteLength(text, "utf8");
+    if (payloadBytes <= chunkThreshold && payloadBytes <= NATIVE_MAX_BYTES) {
+      return [encodeNativeJsonFrame(text)];
+    }
+    const transfer = chunkPayload(value, {
+      maxChunkBytes: HOST_CHUNK_BYTES,
       maxFrameBytes: NATIVE_MAX_BYTES,
-    }).chunks;
+    });
+    return transfer.chunks.map((chunk) => encodeNativeFrame(chunk));
   }
 
   function flushOutputQueue() {
@@ -335,9 +418,9 @@ export async function startHost(options = {}) {
 
   function writeNative(value) {
     if (nativeClosed || stdout.destroyed || stdout.writableEnded) return false;
-    let frames;
+    let encodedFrames;
     try {
-      frames = toNativeFrames(value);
+      encodedFrames = encodeNativeFrames(value);
     } catch (error) {
       emit("error", "native_encode_failed", {
         type: isObject(value) ? String(value.type) : "unknown",
@@ -346,8 +429,7 @@ export async function startHost(options = {}) {
       return false;
     }
     try {
-      for (const frame of frames) {
-        const bytes = encodeNativeFrame(frame);
+      for (const bytes of encodedFrames) {
         if (outputBlocked || outputQueue.length > 0) {
           if (outputQueueBytes + bytes.length > MAX_OUTPUT_QUEUE_BYTES) {
             emit("error", "native_output_overflow", {
@@ -754,6 +836,8 @@ export async function startHost(options = {}) {
       client.authTimer = null;
     }
     client.closed = true;
+    client.chunks.length = 0;
+    client.bufferedBytes = 0;
     for (const record of [...client.requests.values()]) {
       settleRecord(record, { reason: "client_disconnected", cancelExtension: true });
     }
@@ -761,6 +845,14 @@ export async function startHost(options = {}) {
     for (const wireId of client.unackedTerminals) ackOrphan(wireId);
     client.unackedTerminals.clear();
     emit("info", "client_closed", { client: client.index });
+  }
+
+  function countJobRecords(records) {
+    let count = 0;
+    for (const record of records) {
+      if (JOB_METHODS.has(record.method)) count += 1;
+    }
+    return count;
   }
 
   function handleRequest(client, frame) {
@@ -779,9 +871,23 @@ export async function startHost(options = {}) {
       sendError(client, frame.id, "extension_disconnected", "extension is not connected");
       return;
     }
+    if (client.requests.size >= maxInflightPerClient) {
+      sendError(client, frame.id, "busy", "too many in-flight requests for this client");
+      return;
+    }
     if (inflight.size >= maxInflight) {
       sendError(client, frame.id, "busy", "too many in-flight requests");
       return;
+    }
+    if (JOB_METHODS.has(frame.method)) {
+      if (countJobRecords(client.requests.values()) >= clientJobInflightLimit) {
+        sendError(client, frame.id, "busy", "too many in-flight job requests for this client");
+        return;
+      }
+      if (countJobRecords(inflight.values()) >= jobInflightLimit) {
+        sendError(client, frame.id, "busy", "too many in-flight job requests");
+        return;
+      }
     }
 
     const now = Date.now();
@@ -852,7 +958,14 @@ export async function startHost(options = {}) {
         timers.clearTimeout(client.authTimer);
         client.authTimer = null;
       }
-      sendToClient(client, { v: 1, type: "auth_ok", protocol: PROTOCOL_VERSION, maxInflight });
+      sendToClient(client, {
+        v: 1,
+        type: "auth_ok",
+        protocol: PROTOCOL_VERSION,
+        maxInflight,
+        maxInflightPerClient,
+        controlReserveSlots,
+      });
       emit("info", "client_authorized", { client: client.index });
       return;
     }
@@ -897,16 +1010,42 @@ export async function startHost(options = {}) {
   }
 
   function drainClientLines(client) {
-    for (;;) {
-      const newline = client.buffer.indexOf(0x0a);
-      if (newline === -1) {
-        if (client.buffer.length > maxUdsFrameBytes) {
+    while (!client.closed) {
+      let newlineChunk = -1;
+      let newlineOffset = -1;
+      for (let index = 0; index < client.chunks.length; index += 1) {
+        const found = client.chunks[index].indexOf(0x0a);
+        if (found !== -1) {
+          newlineChunk = index;
+          newlineOffset = found;
+          break;
+        }
+      }
+      if (newlineChunk === -1) {
+        if (client.bufferedBytes > maxUdsFrameBytes) {
           closeClient(client, "frame_too_large", "frame exceeds the UDS size cap");
         }
         return;
       }
-      const line = client.buffer.subarray(0, newline);
-      client.buffer = client.buffer.subarray(newline + 1);
+
+      let line;
+      if (newlineChunk === 0) {
+        line = client.chunks[0].subarray(0, newlineOffset);
+        const rest = client.chunks[0].subarray(newlineOffset + 1);
+        if (rest.length > 0) client.chunks[0] = rest;
+        else client.chunks.shift();
+        client.bufferedBytes -= newlineOffset + 1;
+      } else {
+        const parts = [];
+        for (let index = 0; index < newlineChunk; index += 1) parts.push(client.chunks[index]);
+        parts.push(client.chunks[newlineChunk].subarray(0, newlineOffset));
+        line = Buffer.concat(parts);
+        const rest = client.chunks[newlineChunk].subarray(newlineOffset + 1);
+        client.chunks.splice(0, newlineChunk + 1);
+        if (rest.length > 0) client.chunks.unshift(rest);
+        client.bufferedBytes -= line.length + 1;
+      }
+
       if (line.length === 0) continue;
       if (line.length > maxUdsFrameBytes) {
         closeClient(client, "frame_too_large", "frame exceeds the UDS size cap");
@@ -922,7 +1061,6 @@ export async function startHost(options = {}) {
         return;
       }
       handleClientFrame(client, frame);
-      if (client.closed) return;
     }
   }
 
@@ -944,7 +1082,8 @@ export async function startHost(options = {}) {
       socket,
       authed: false,
       closed: false,
-      buffer: Buffer.alloc(0),
+      chunks: [],
+      bufferedBytes: 0,
       requests: new Map(),
       unackedTerminals: new Set(),
       authTimer: null,
@@ -960,7 +1099,10 @@ export async function startHost(options = {}) {
 
     socket.on("data", (chunk) => {
       if (client.closed) return;
-      client.buffer = client.buffer.length === 0 ? chunk : Buffer.concat([client.buffer, chunk]);
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      if (bytes.length === 0) return;
+      client.chunks.push(bytes);
+      client.bufferedBytes += bytes.length;
       drainClientLines(client);
     });
     socket.on("error", (error) => {
@@ -1188,7 +1330,14 @@ export async function startHost(options = {}) {
   }
 
   attachNativeInput();
-  emit("info", "host_started", { bridgeId, maxInflight, maxConnections });
+  emit("info", "host_started", {
+    bridgeId,
+    maxInflight,
+    maxInflightPerClient,
+    controlReserveSlots,
+    jobInflightLimit,
+    maxConnections,
+  });
 
   return {
     socketPath,

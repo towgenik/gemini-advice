@@ -43,13 +43,32 @@ async function installEventCollector(session) {
   await session.eval(
     `(() => {
       globalThis.${E2E_EVENTS_KEY} = {events: []};
+      globalThis.__e2eRunSends = {sends: []};
+      if (!globalThis.__e2eOriginalTabsSendMessage) {
+        globalThis.__e2eOriginalTabsSendMessage = chrome.tabs.sendMessage.bind(chrome.tabs);
+        chrome.tabs.sendMessage = function (tabId, message, ...rest) {
+          if (message && (message.type === "GA_RUN" || message.type === "GA_APPROVE")) {
+            globalThis.__e2eRunSends.sends.push({
+              type: message.type,
+              jobId: message.jobId,
+              tabId,
+              at: Date.now(),
+              params: message.params && typeof message.params === "object"
+                ? { settleMs: message.params.settleMs, hiddenSettleMs: message.params.hiddenSettleMs, prompt: message.params.prompt }
+                : null
+            });
+          }
+          return globalThis.__e2eOriginalTabsSendMessage(tabId, message, ...rest);
+        };
+      }
       chrome.runtime.onMessage.addListener((message, sender) => {
         if (!message || message.type !== "GA_EVENT") return;
         globalThis.${E2E_EVENTS_KEY}.events.push({
           jobId: message.jobId,
           seq: message.seq,
           event: message.event,
-          senderTabId: sender && sender.tab ? sender.tab.id : null
+          senderTabId: sender && sender.tab ? sender.tab.id : null,
+          at: Date.now()
         });
       });
       return true;
@@ -118,15 +137,31 @@ function armPersistentFetch(page, forward) {
 async function installFakeNativePort(session) {
   await session.eval(
     `(() => {
-      globalThis.__softProbe = {sent: [], port: null, listeners: null};
+      globalThis.__softProbe = {sent: [], timeline: [], port: null, listeners: null};
       globalThis.__softSend = (frame) => {
+        globalThis.__softProbe.timeline.push({dir: "in", at: Date.now(), frame});
         for (const listener of globalThis.__softProbe.listeners.message.slice()) listener(frame);
+      };
+      globalThis.__softSendMany = (frames) => {
+        for (const frame of frames) globalThis.__softSend(frame);
       };
       chrome.runtime.connectNative = function (hostName) {
         const listeners = {message: [], disconnect: []};
         const port = {
           name: hostName,
-          postMessage(message) { globalThis.__softProbe.sent.push(message); },
+          postMessage(message) {
+            globalThis.__softProbe.sent.push(message);
+            globalThis.__softProbe.timeline.push({dir: "out", at: Date.now(), frame: message});
+            // Mimic the real native host: terminal result/error frames are
+            // acknowledged so the extension bridge releases its in-flight slot.
+            if (message && (message.type === "result" || message.type === "error") && typeof message.id === "string") {
+              queueMicrotask(() => {
+                if (typeof globalThis.__softSend === "function") {
+                  globalThis.__softSend({v: 1, type: "ack", id: message.id, terminal: true});
+                }
+              });
+            }
+          },
           disconnect() {},
           onMessage: {addListener(fn) { listeners.message.push(fn); }},
           onDisconnect: {addListener(fn) { listeners.disconnect.push(fn); }}
@@ -144,7 +179,217 @@ async function installFakeNativePort(session) {
 const sendHostFrame = (session, frame) =>
   session.eval(`globalThis.__softSend(${JSON.stringify(frame)})`, { target: "worker" });
 
+const sendHostFrames = (session, frames) =>
+  session.eval(`globalThis.__softSendMany(${JSON.stringify(frames)})`, { target: "worker" });
+
 const readHostFrames = (session) => session.eval("globalThis.__softProbe.sent", { target: "worker" });
+
+const readHostTimeline = (session) =>
+  session.eval("globalThis.__softProbe?.timeline ?? []", { target: "worker" });
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+/**
+ * Extension pages opened as tabs carry sender.tab and the background rejects
+ * them as UI senders; a real popup has no tab. An offscreen document is the
+ * closest extension-page context with sender.tab === null, so UI commands are
+ * sent from there to exercise the real trusted-UI path.
+ */
+async function ensureCommandContext(session) {
+  if (session.__l3bCommandContext) return session.__l3bCommandContext;
+  const existing = (await session.cdp.send("Target.getTargets")).targetInfos.find((info) =>
+    String(info.url || "").endsWith("/offscreen.html"),
+  );
+  if (!existing) {
+    await session.eval(
+      `chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["BLOBS"],
+        justification: "e2e test command bridge"
+      }).catch((error) => {
+        if (!/single offscreen|already/i.test(String(error && error.message || error))) throw error;
+      })`,
+      { target: "worker" },
+    );
+  }
+  const target = await waitFor(
+    "the extension offscreen document target",
+    async () => {
+      const targets = (await session.cdp.send("Target.getTargets")).targetInfos;
+      return targets.find((info) => String(info.url || "").endsWith("/offscreen.html")) ?? false;
+    },
+    { timeoutMs: 5000, intervalMs: 25 },
+  );
+  const { sessionId } = await session.cdp.send("Target.attachToTarget", {
+    targetId: target.targetId,
+    flatten: true,
+  });
+  await session.cdp.send("Runtime.enable", {}, sessionId);
+  await waitFor(
+    "the offscreen extension runtime bindings",
+    async () => {
+      try {
+        const result = await session.cdp.send(
+          "Runtime.evaluate",
+          {
+            expression: "Boolean(globalThis.chrome && chrome.runtime && chrome.runtime.sendMessage)",
+            returnByValue: true,
+          },
+          sessionId,
+        );
+        return result?.result?.value === true;
+      } catch {
+        return false;
+      }
+    },
+    { timeoutMs: 5000, intervalMs: 25, maxIntervalMs: 100 },
+  );
+  session.__l3bCommandContext = { targetId: target.targetId, sessionId };
+  return session.__l3bCommandContext;
+}
+
+async function sendExtensionCommand(session, message) {
+  const context = await ensureCommandContext(session);
+  const result = await session.cdp.send(
+    "Runtime.evaluate",
+    {
+      expression: `Promise.resolve(chrome.runtime.sendMessage(${JSON.stringify(message)})).catch((error) => ({ok: false, error: String((error && error.message) || error)}))`,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    },
+    context.sessionId,
+  );
+  if (result.exceptionDetails) {
+    throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "command failed");
+  }
+  return result.result?.value;
+}
+
+/**
+ * Attach a flat CDP session to one Gemini page target, load the mock page when
+ * needed, and force the isolated content-script world to report a visible
+ * document. Extra pool tabs are inactive background tabs in the real browser;
+ * this exercises the calibrated 250 ms foreground settle for concurrency tests
+ * while the unit suite owns the 3000 ms hidden branch.
+ */
+async function attachGeminiPage(session, targetId, mock, requests) {
+  const { sessionId } = await session.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  const page = new BrowserPage(session, { targetId, sessionId });
+  const contexts = [];
+  page.on("Runtime.executionContextCreated", (params) => contexts.push(params.context));
+  await page.enable();
+
+  let initial = null;
+  try {
+    initial = await page.evaluate(
+      "({origin: location.origin, mock: Boolean(window.__mock), url: location.href})",
+    );
+  } catch {
+    initial = null;
+  }
+  if (!initial || initial.origin !== "https://gemini.google.com" || !initial.mock) {
+    // The extension may be navigating its freshly created pool tab to the same
+    // URL while we attach; a concurrent navigation aborts ours with
+    // net::ERR_ABORTED. Retry that specific race a couple of times.
+    let navigationError = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await page.navigate(GEMINI_URL, {
+          timeoutMs: 30_000,
+          requestInterceptor: (request) => forwardToMock(request, mock, requests),
+        });
+        navigationError = null;
+        break;
+      } catch (error) {
+        navigationError = error;
+        if (!/net::ERR_ABORTED/.test(String(error?.message ?? error))) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    if (navigationError) throw navigationError;
+    await armPersistentFetch(page, (request) => forwardToMock(request, mock, requests));
+    await waitFor(
+      "the mock Gemini page in an owned pool tab",
+      async () => {
+        try {
+          return await page.evaluate(
+            "location.origin === 'https://gemini.google.com' && Boolean(window.__mock)",
+          );
+        } catch {
+          return false;
+        }
+      },
+      { timeoutMs: 10_000, intervalMs: 50 },
+    );
+  }
+
+  const isolated = await waitFor(
+    "the gemini-advice isolated execution context in a pool tab",
+    () =>
+      contexts.find(
+        (context) =>
+          context.auxData?.type === "isolated" && /gemini-advice/i.test(context.name ?? ""),
+      ) ||
+      contexts.find((context) => context.auxData?.type === "isolated") ||
+      false,
+    { timeoutMs: 8000, intervalMs: 50 },
+  );
+  const overridden = await page.send("Runtime.evaluate", {
+    contextId: isolated.id,
+    expression: `(() => {
+      const define = (target, prop, value) => {
+        try {
+          Object.defineProperty(target, prop, { configurable: true, get() { return value; } });
+        } catch (_) {}
+      };
+      define(Document.prototype, "visibilityState", "visible");
+      define(Document.prototype, "hidden", false);
+      define(document, "visibilityState", "visible");
+      define(document, "hidden", false);
+      return document.visibilityState + ":" + document.hidden;
+    })()`,
+    returnByValue: true,
+  });
+  assert.equal(
+    overridden.result?.value,
+    "visible:false",
+    `could not force visible visibility in isolated world: ${JSON.stringify(overridden)}`,
+  );
+  return page;
+}
+
+/** Watch for new page targets created by the extension (its owned pool tabs). */
+function watchNewGeminiTargets(session, excludedTargetIds, onTarget) {
+  const seen = new Set(excludedTargetIds);
+  const errors = [];
+  const pending = new Set();
+  const off = session.cdp.on("Target.targetCreated", (params) => {
+    const info = params?.targetInfo;
+    if (!info || info.type !== "page") return;
+    if (seen.has(info.targetId)) return;
+    const url = typeof info.url === "string" ? info.url : "";
+    if (url.startsWith("chrome-extension://") || url === "about:blank") return;
+    if (url.length > 0 && !url.startsWith("https://gemini.google.com/")) return;
+    seen.add(info.targetId);
+    const task = Promise.resolve()
+      .then(() => onTarget(info.targetId))
+      .catch((error) => errors.push({ targetId: info.targetId, error: String(error?.message ?? error) }))
+      .finally(() => pending.delete(task));
+    pending.add(task);
+  });
+  return {
+    off,
+    errors,
+    async settle() {
+      await Promise.allSettled([...pending]);
+    },
+  };
+}
 
 const E2E_ENABLED = process.env.GEMINI_ADVICE_E2E === "1" || Boolean(process.env.GEMINI_ADVICE_BROWSER);
 const BROWSER = E2E_ENABLED && typeof WebSocket === "function" ? findBrowser() : null;
@@ -827,6 +1072,931 @@ test(
           localKeys.some((key) => key.startsWith("outbox:result:soft-ask:late:")),
           `the late terminal was not stored durably: ${JSON.stringify(localKeys)}`,
         );
+      });
+
+      // -----------------------------------------------------------------------
+      // Per-job settleMs wiring + foreground latency calibration.
+      // -----------------------------------------------------------------------
+
+      const metrics = { settle: {}, microtask: {}, concurrency: {} };
+      let concurrencyContext = null;
+
+      await t.test("per-job settleMs is wired from SAVE_SETTINGS through GA_RUN and content honors overrides", async () => {
+        await page.evaluate("window.__mock.reset()");
+        mock.configure({ scenario: "normal", framing: "both", chunkDelayMs: 10, chunkSize: 24, text: null, promptRules: null });
+        await sendHostFrame(session, {
+          v: 1,
+          type: "welcome",
+          protocol: 1,
+          bridgeId: "e2e-concurrency-host",
+          maxInflight: 8,
+          resume: [],
+        });
+
+        const saved = await sendExtensionCommand(session, { type: "SAVE_SETTINGS", settings: { settleMs: 420 } });
+        assert.equal(saved?.ok, true, JSON.stringify(saved));
+        assert.equal(saved?.settings?.settleMs, 420, JSON.stringify(saved));
+
+        const bgTimelineStart = (await readHostTimeline(session)).length;
+        await sendHostFrame(session, {
+          v: 1,
+          type: "request",
+          id: "settle-bg-1",
+          method: "gemini.ask",
+          params: { prompt: "background settle wiring prompt", surface: "chat" },
+          deadlineMs: 60_000,
+        });
+        const bgTerminal = await waitFor(
+          "the background settle-wiring result",
+          async () =>
+            (await readHostTimeline(session))
+              .slice(bgTimelineStart)
+              .find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === "settle-bg-1" &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              ) ?? false,
+          { timeoutMs: 30_000, intervalMs: 100 },
+        );
+        assert.equal(bgTerminal.frame.type, "result", JSON.stringify(bgTerminal.frame));
+        assert.equal(bgTerminal.frame.result?.state, "complete", JSON.stringify(bgTerminal.frame.result));
+        const bgJobId = bgTerminal.frame.result?.job_id;
+        assert.equal(typeof bgJobId, "string", JSON.stringify(bgTerminal.frame.result));
+        const sendsAfterBg = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        const bgSend = [...sendsAfterBg].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === bgJobId);
+        assert.ok(bgSend, `no GA_RUN send recorded for ${bgJobId}`);
+        assert.equal(bgSend.params?.settleMs, 420, JSON.stringify(bgSend));
+        metrics.settle.backgroundGaRunParams = bgSend.params?.settleMs;
+
+        const reset = await sendExtensionCommand(session, { type: "SAVE_SETTINGS", settings: { settleMs: 250 } });
+        assert.equal(reset?.ok, true, JSON.stringify(reset));
+        assert.equal(reset?.settings?.settleMs, 250, JSON.stringify(reset));
+
+        const runVisibleContentJob = async ({ jobId, prompt, settleMs }) => {
+          await page.evaluate("window.__mock.reset()");
+          await page.evaluate(`(() => {
+            window.__e2eFooterCompleteAt = null;
+            if (window.__e2eFooterObserver) {
+              try { window.__e2eFooterObserver.disconnect(); } catch (_) {}
+            }
+            const check = () => {
+              if (window.__e2eFooterCompleteAt !== null) return;
+              const footers = document.querySelectorAll("model-response .response-footer.complete, .response-footer.complete");
+              if (footers.length > 0) window.__e2eFooterCompleteAt = Date.now();
+            };
+            const observer = new MutationObserver(check);
+            observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"], characterData: true });
+            window.__e2eFooterObserver = observer;
+            check();
+            return true;
+          })()`);
+          const before = (await readCollectedEvents(session)).length;
+          const params = { prompt, surface: "chat" };
+          if (settleMs !== undefined) params.settleMs = settleMs;
+          const reply = await session.sendMessage(
+            { type: "GA_RUN", jobId, method: "gemini.ask", params },
+            { tabId },
+          );
+          assert.equal(reply?.ok, true, JSON.stringify(reply));
+          const terminal = await waitFor(
+            `the terminal event for ${jobId}`,
+            async () =>
+              (await readCollectedEvents(session))
+                .slice(before)
+                .find((entry) => entry.jobId === jobId && (entry.event?.kind === "result" || entry.event?.kind === "error")) ?? false,
+            { timeoutMs: 15_000, intervalMs: 50 },
+          );
+          assert.equal(terminal.event.kind, "result", JSON.stringify(terminal.event));
+          assert.equal(terminal.event.result?.state, "complete", JSON.stringify(terminal.event.result));
+          const footerAt = await page.evaluate("window.__e2eFooterCompleteAt");
+          assert.equal(typeof footerAt, "number");
+          const sendsNow = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+          const send = [...sendsNow].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === jobId);
+          assert.ok(send, `no GA_RUN send timestamp for ${jobId}`);
+          if (settleMs !== undefined) assert.equal(send.params?.settleMs, settleMs, JSON.stringify(send));
+          return {
+            footerToResultMs: terminal.at - footerAt,
+            gaRunToResultMs: terminal.at - send.at,
+          };
+        };
+
+        const defaultTiming = await runVisibleContentJob({
+          jobId: "settle-content-default",
+          prompt: "default settle prompt",
+        });
+        const overrideTiming = await runVisibleContentJob({
+          jobId: "settle-content-override",
+          prompt: "override settle prompt",
+          settleMs: 600,
+        });
+        assert.ok(defaultTiming.footerToResultMs >= 180, JSON.stringify(defaultTiming));
+        assert.ok(defaultTiming.footerToResultMs < 650, JSON.stringify(defaultTiming));
+        assert.ok(overrideTiming.footerToResultMs >= 500, JSON.stringify(overrideTiming));
+        assert.ok(
+          overrideTiming.footerToResultMs - defaultTiming.footerToResultMs >= 250,
+          JSON.stringify({ defaultTiming, overrideTiming }),
+        );
+        assert.ok(defaultTiming.gaRunToResultMs < 900, `default GA_RUN->result ${defaultTiming.gaRunToResultMs}ms`);
+        metrics.settle.contentDefault = defaultTiming;
+        metrics.settle.contentOverride = overrideTiming;
+        await page.evaluate("window.__mock.reset()");
+      });
+
+      // -----------------------------------------------------------------------
+      // Trailing microtask coalescing in the completion watcher.
+      // -----------------------------------------------------------------------
+
+      await t.test("trailing microtask coalescing settles a synchronous 200-mutation burst once", async () => {
+        await page.evaluate("window.__mock.reset()");
+        mock.configure({
+          scenario: "normal",
+          framing: "both",
+          chunkDelayMs: 30,
+          chunkSize: 1,
+          text: "microtask settling answer",
+          promptRules: null,
+        });
+        await evaluateIsolated(`(() => {
+          if (!globalThis.__e2eOriginalQueueMicrotask) {
+            globalThis.__e2eOriginalQueueMicrotask = globalThis.queueMicrotask.bind(globalThis);
+          }
+          globalThis.__e2eMicrotaskCount = 0;
+          globalThis.queueMicrotask = function (callback) {
+            globalThis.__e2eMicrotaskCount += 1;
+            return globalThis.__e2eOriginalQueueMicrotask(callback);
+          };
+          return typeof globalThis.__e2eOriginalQueueMicrotask;
+        })()`);
+        try {
+          const before = (await readCollectedEvents(session)).length;
+          const reply = await session.sendMessage(
+            {
+              type: "GA_RUN",
+              jobId: "microtask-coalesce",
+              method: "gemini.ask",
+              params: { prompt: "microtask burst prompt", surface: "chat" },
+            },
+            { tabId },
+          );
+          assert.equal(reply?.ok, true, JSON.stringify(reply));
+          await waitFor(
+            "the mock stream to render its first text chunk",
+            async () =>
+              (await page.evaluate(
+                "document.querySelector('model-response .markdown-main-panel')?.textContent?.length ?? 0",
+              )) > 0,
+            { timeoutMs: 10_000, intervalMs: 25 },
+          );
+          const countBefore = await evaluateIsolated("globalThis.__e2eMicrotaskCount");
+          const appended = await page.evaluate(`(() => {
+            const host = document.querySelector("#chat-history");
+            for (let index = 0; index < 200; index += 1) {
+              const span = document.createElement("span");
+              span.setAttribute("data-burst", String(index));
+              host.appendChild(span);
+            }
+            return host.querySelectorAll("[data-burst]").length;
+          })()`);
+          assert.equal(appended, 200);
+          await waitFor(
+            "a coalesced evaluation microtask after the mutation burst",
+            async () => (await evaluateIsolated("globalThis.__e2eMicrotaskCount")) > countBefore,
+            { timeoutMs: 3000, intervalMs: 10 },
+          );
+          const countAfter = await evaluateIsolated("globalThis.__e2eMicrotaskCount");
+          const burstMicrotasks = countAfter - countBefore;
+          assert.ok(burstMicrotasks >= 1, `expected a coalesced microtask, got ${burstMicrotasks}`);
+          assert.ok(
+            burstMicrotasks <= 5,
+            `200 synchronous mutations scheduled ${burstMicrotasks} microtasks instead of coalescing`,
+          );
+          const terminal = await waitFor(
+            "the microtask job result",
+            async () =>
+              (await readCollectedEvents(session))
+                .slice(before)
+                .find(
+                  (entry) =>
+                    entry.jobId === "microtask-coalesce" &&
+                    (entry.event?.kind === "result" || entry.event?.kind === "error"),
+                ) ?? false,
+            { timeoutMs: 15_000, intervalMs: 50 },
+          );
+          assert.equal(terminal.event.kind, "result", JSON.stringify(terminal.event));
+          assert.equal(terminal.event.result?.state, "complete", JSON.stringify(terminal.event.result));
+          assert.match(terminal.event.result?.answer ?? "", /microtask settling answer/);
+          metrics.microtask = {
+            mutations: 200,
+            burstMicrotasks,
+            totalMicrotasks: await evaluateIsolated("globalThis.__e2eMicrotaskCount"),
+          };
+        } finally {
+          await evaluateIsolated(`(() => {
+            if (globalThis.__e2eOriginalQueueMicrotask) {
+              globalThis.queueMicrotask = globalThis.__e2eOriginalQueueMicrotask;
+              delete globalThis.__e2eOriginalQueueMicrotask;
+            }
+            return true;
+          })()`).catch(() => {});
+          await page.evaluate("window.__mock.reset()");
+          mock.configure({
+            scenario: "normal",
+            framing: "both",
+            chunkDelayMs: 10,
+            chunkSize: 24,
+            text: null,
+            promptRules: null,
+          });
+        }
+      });
+
+      // -----------------------------------------------------------------------
+      // Concurrent background jobs over the real tab pool.
+      // -----------------------------------------------------------------------
+
+      await t.test("background jobs: three concurrent asks run in parallel on three pooled tabs with sender routing", async () => {
+        await sendHostFrame(session, {
+          v: 1,
+          type: "welcome",
+          protocol: 1,
+          bridgeId: "e2e-concurrency-host",
+          maxInflight: 8,
+          resume: [],
+        });
+        mock.configure({ scenario: "normal", framing: "both", chunkDelayMs: 10, chunkSize: 24, text: null, promptRules: null });
+        await page.evaluate("window.__mock.reset()");
+
+        const ownedPages = new Map();
+        const existingTargets = (await session.cdp.send("Target.getTargets")).targetInfos.filter(
+          (info) => info.type === "page",
+        );
+        for (const info of existingTargets) {
+          if (info.targetId === page.targetId) continue;
+          if (!String(info.url || "").startsWith("https://gemini.google.com/")) continue;
+          const owned = await attachGeminiPage(session, info.targetId, mock, requests);
+          ownedPages.set(info.targetId, owned);
+        }
+        assert.ok(ownedPages.size >= 1, "expected the existing owned Gemini tab from the soft-release test");
+
+        const excluded = new Set([page.targetId, ...existingTargets.map((info) => info.targetId)]);
+        const watcher = watchNewGeminiTargets(session, excluded, async (targetId) => {
+          const owned = await attachGeminiPage(session, targetId, mock, requests);
+          ownedPages.set(targetId, owned);
+        });
+
+        const warmIds = ["warm-1", "warm-2", "warm-3"];
+        await sendHostFrames(
+          session,
+          warmIds.map((id, index) => ({
+            v: 1,
+            type: "request",
+            id,
+            method: "gemini.ask",
+            params: { prompt: `warmup ${index + 1}`, surface: "chat" },
+            deadlineMs: 60_000,
+          })),
+        );
+
+        await waitFor(
+          "the three-tab pool",
+          async () => {
+            if (watcher.errors.length > 0) {
+              throw new Error(`tab watcher failed: ${JSON.stringify(watcher.errors)}`);
+            }
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return (response?.state?.tabs?.length ?? 0) >= 3 && ownedPages.size >= 3 ? response : false;
+          },
+          { timeoutMs: 30_000, intervalMs: 100 },
+        );
+
+        const warmTerminalSeen = async (id) =>
+          (await readHostTimeline(session)).some(
+            (entry) =>
+              entry.dir === "out" &&
+              entry.frame?.id === id &&
+              (entry.frame.type === "result" || entry.frame.type === "error"),
+          );
+        try {
+          await waitFor(
+            "the warmup requests to finish",
+            async () => {
+              for (const id of warmIds) {
+                if (!(await warmTerminalSeen(id))) return false;
+              }
+              return true;
+            },
+            { timeoutMs: 12_000, intervalMs: 100 },
+          );
+        } catch {
+          const pending = [];
+          for (const id of warmIds) {
+            if (!(await warmTerminalSeen(id))) {
+              pending.push({ v: 1, type: "cancel", id, reason: "client_cancel" });
+            }
+          }
+          if (pending.length > 0) await sendHostFrames(session, pending);
+        }
+        await waitFor(
+          "the worker to become idle after warmup",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            const diagnostics = response?.diagnostics;
+            return diagnostics && diagnostics.runningJobs === 0 && diagnostics.queuedJobs === 0 ? response : false;
+          },
+          { timeoutMs: 15_000, intervalMs: 100 },
+        );
+        await waitFor(
+          "all pooled tabs to answer GA_PING",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            const tabs = response?.state?.tabs ?? [];
+            if (tabs.length < 3) return false;
+            for (const tab of tabs) {
+              try {
+                const pong = await session.sendMessage({ type: "GA_PING" }, { tabId: tab.tabId });
+                if (pong?.ok !== true) return false;
+              } catch {
+                return false;
+              }
+            }
+            return true;
+          },
+          { timeoutMs: 30_000, intervalMs: 150 },
+        );
+        await waitFor(
+          "the tab watcher to finish attaching every new tab",
+          async () => {
+            await watcher.settle();
+            if (watcher.errors.length > 0) {
+              throw new Error(`tab watcher failed: ${JSON.stringify(watcher.errors)}`);
+            }
+            return ownedPages.size >= 3;
+          },
+          { timeoutMs: 15_000, intervalMs: 100 },
+        );
+        watcher.off();
+        assert.equal(ownedPages.size, 3, `expected three owned pages, got ${ownedPages.size}`);
+        for (const owned of ownedPages.values()) await owned.evaluate("window.__mock.reset()");
+
+        // Reference foreground job at the default 250 ms settle: measures the
+        // background GA_RUN -> content result latency against the 1380 ms
+        // pre-tuning baseline (P3 profile).
+        mock.configure({ scenario: "normal", framing: "both", chunkDelayMs: 10, chunkSize: 24, text: null, promptRules: null });
+        const refTimelineStart = (await readHostTimeline(session)).length;
+        const refEventStart = (await readCollectedEvents(session)).length;
+        await sendHostFrame(session, {
+          v: 1,
+          type: "request",
+          id: "ref-latency",
+          method: "gemini.ask",
+          params: { prompt: "reference latency prompt", surface: "chat" },
+          deadlineMs: 60_000,
+        });
+        const refTerminal = await waitFor(
+          "the reference latency result",
+          async () =>
+            (await readHostTimeline(session))
+              .slice(refTimelineStart)
+              .find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === "ref-latency" &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              ) ?? false,
+          { timeoutMs: 30_000, intervalMs: 50 },
+        );
+        assert.equal(refTerminal.frame.type, "result", JSON.stringify(refTerminal.frame));
+        assert.equal(refTerminal.frame.result?.state, "complete", JSON.stringify(refTerminal.frame.result));
+        assert.match(refTerminal.frame.result?.answer ?? "", /reference latency prompt/);
+        const refJobId = refTerminal.frame.result?.job_id;
+        const refEvent = await waitFor(
+          "the reference GA_EVENT result",
+          async () =>
+            (await readCollectedEvents(session))
+              .slice(refEventStart)
+              .find((entry) => entry.jobId === refJobId && entry.event?.kind === "result") ?? false,
+          { timeoutMs: 5000, intervalMs: 50 },
+        );
+        const refSends = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        const refSend = [...refSends].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === refJobId);
+        assert.ok(refSend, `no GA_RUN send timestamp for ${refJobId}`);
+        const refGaRunToResultMs = refEvent.at - refSend.at;
+        const refRequestIn = (await readHostTimeline(session))
+          .slice(refTimelineStart)
+          .find((entry) => entry.dir === "in" && entry.frame?.id === "ref-latency");
+        assert.ok(refRequestIn);
+        const refHostToResultMs = refTerminal.at - refRequestIn.at;
+        assert.ok(
+          refGaRunToResultMs < 900,
+          `GA_RUN->result ${refGaRunToResultMs}ms is not far below the old 1380ms baseline`,
+        );
+        metrics.concurrency.referenceLatency = {
+          gaRunToResultMs: refGaRunToResultMs,
+          hostRequestToResultMs: refHostToResultMs,
+        };
+        await waitFor(
+          "the worker to become idle after the reference job",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return response?.diagnostics?.runningJobs === 0 && response?.diagnostics?.queuedJobs === 0;
+          },
+          { timeoutMs: 10_000, intervalMs: 100 },
+        );
+
+        // Three concurrent background jobs on three pooled tabs.
+        mock.configure({ scenario: "normal", framing: "both", chunkDelayMs: 55, chunkSize: 24, text: null, promptRules: null });
+        for (const owned of ownedPages.values()) await owned.evaluate("window.__mock.reset()");
+        const batchTimelineStart = (await readHostTimeline(session)).length;
+        const batchEventStart = (await readCollectedEvents(session)).length;
+        const prompts = {
+          "conc-a": "parallel alpha prompt",
+          "conc-b": "parallel beta prompt",
+          "conc-c": "parallel gamma prompt",
+        };
+        await sendHostFrames(
+          session,
+          Object.entries(prompts).map(([id, prompt]) => ({
+            v: 1,
+            type: "request",
+            id,
+            method: "gemini.ask",
+            params: { prompt, surface: "chat" },
+            deadlineMs: 60_000,
+          })),
+        );
+
+        const activeState = await waitFor(
+          "three active background jobs",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return (response?.state?.activeJobs?.length ?? 0) === 3 ? response : false;
+          },
+          { timeoutMs: 15_000, intervalMs: 50 },
+        );
+        assert.equal(activeState.state.counts.active, 3, JSON.stringify(activeState.state.counts));
+        assert.equal(activeState.state.counts.queued, 0, JSON.stringify(activeState.state.counts));
+        const activeJobs = activeState.state.activeJobs;
+        assert.equal(new Set(activeJobs.map((job) => job.id)).size, 3);
+        assert.equal(new Set(activeJobs.map((job) => job.tabId)).size, 3, JSON.stringify(activeJobs));
+        assert.equal(activeState.state.activeJob?.id, activeJobs[0].id, "legacy activeJob alias must be the oldest active slot");
+        assert.ok(activeState.state.tabs.length >= 3, JSON.stringify(activeState.state.tabs));
+        const poolTabIds = new Set(activeState.state.tabs.map((tab) => tab.tabId));
+        for (const job of activeJobs) assert.ok(poolTabIds.has(job.tabId), `active job tab ${job.tabId} is not pooled`);
+        assert.equal(
+          activeState.state.tabs.every((tab) => tab.windowId === activeState.state.tabs[0].windowId),
+          true,
+          "pool tabs must share one owned window",
+        );
+        const groupIds = activeState.state.tabs.map((tab) => tab.groupId).filter((id) => Number.isInteger(id));
+        if (groupIds.length > 0) {
+          assert.equal(new Set(groupIds).size, 1, "pool tabs must share one owned tab group");
+        }
+        const tabProperties = await session.eval(
+          `(async () => {
+            const ids = ${JSON.stringify(activeJobs.map((job) => job.tabId))};
+            const out = [];
+            for (const id of ids) {
+              const tab = await chrome.tabs.get(id);
+              const win = await chrome.windows.get(tab.windowId);
+              const group =
+                Number.isInteger(tab.groupId) && tab.groupId >= 0
+                  ? await chrome.tabGroups.get(tab.groupId)
+                  : null;
+              out.push({
+                id: tab.id,
+                windowId: tab.windowId,
+                windowFocused: win && win.focused === true,
+                groupId: tab.groupId,
+                groupTitle: group ? group.title : null,
+                groupColor: group ? group.color : null,
+                pinned: tab.pinned,
+                muted: tab.mutedInfo ? tab.mutedInfo.muted === true : tab.muted === true,
+                autoDiscardable: tab.autoDiscardable,
+                active: tab.active
+              });
+            }
+            return out;
+          })()`,
+          { target: "worker" },
+        );
+        for (const item of tabProperties) {
+          // Chrome cannot keep a tab both pinned and grouped: grouping unpins a
+          // pinned tab and pinning ungroups a grouped tab. tabs.js therefore
+          // groups pool tabs and never pins grouped tabs; assert that real
+          // contract (grouped, muted, non-discardable, unfocused window, no
+          // pin conflict) instead of a contradictory pinned+grouped state.
+          assert.ok(Number.isInteger(item.groupId) && item.groupId >= 0, JSON.stringify(item));
+          assert.equal(item.groupTitle, "gemini-advice", JSON.stringify(item));
+          assert.equal(item.groupColor, "purple", JSON.stringify(item));
+          assert.equal(item.pinned, false, `grouped pool tab must not be pinned: ${JSON.stringify(item)}`);
+          assert.equal(item.muted, true, JSON.stringify(item));
+          assert.equal(item.autoDiscardable, false, JSON.stringify(item));
+          assert.equal(item.windowFocused, false, `owned window must stay unfocused: ${JSON.stringify(item)}`);
+        }
+        assert.equal(new Set(tabProperties.map((item) => item.windowId)).size, 1, JSON.stringify(tabProperties));
+        assert.equal(new Set(tabProperties.map((item) => item.groupId)).size, 1, JSON.stringify(tabProperties));
+        assert.ok(
+          tabProperties.some((item) => item.active === true),
+          `owned window has no active tab: ${JSON.stringify(tabProperties)}`,
+        );
+
+        const batchTerminals = await waitFor(
+          "three concurrent results",
+          async () => {
+            const timeline = (await readHostTimeline(session)).slice(batchTimelineStart);
+            const out = [];
+            for (const id of Object.keys(prompts)) {
+              const terminal = timeline.find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === id &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              );
+              if (!terminal) return false;
+              out.push(terminal);
+            }
+            return out;
+          },
+          { timeoutMs: 30_000, intervalMs: 50 },
+        );
+        for (const terminal of batchTerminals) {
+          assert.equal(terminal.frame.type, "result", JSON.stringify(terminal.frame));
+          assert.equal(terminal.frame.result?.state, "complete", JSON.stringify(terminal.frame.result));
+        }
+        const eventsAfterBatch = (await readCollectedEvents(session)).slice(batchEventStart);
+        const terminalByHost = new Map(batchTerminals.map((entry) => [entry.frame.id, entry]));
+        const jobIdByHost = {};
+        for (const [hostId, prompt] of Object.entries(prompts)) {
+          const terminal = terminalByHost.get(hostId);
+          const jobId = terminal.frame.result?.job_id;
+          assert.equal(typeof jobId, "string", JSON.stringify(terminal.frame.result));
+          jobIdByHost[hostId] = jobId;
+          assert.match(terminal.frame.result?.answer ?? "", new RegExp(prompt));
+          const active = activeJobs.find((job) => job.id === jobId);
+          assert.ok(active, `no active-slot record for ${jobId}`);
+          const terminalEvent = eventsAfterBatch.find(
+            (entry) => entry.jobId === jobId && entry.event?.kind === "result",
+          );
+          assert.ok(terminalEvent, `no GA_EVENT result for ${jobId}`);
+          assert.equal(
+            terminalEvent.senderTabId,
+            active.tabId,
+            `sender routing mismatch for ${jobId}: event tab ${terminalEvent.senderTabId} vs bound ${active.tabId}`,
+          );
+          terminal.senderTabId = terminalEvent.senderTabId;
+        }
+        assert.equal(
+          new Set(batchTerminals.map((entry) => entry.senderTabId)).size,
+          3,
+          "three jobs must be routed through three distinct sender tabs",
+        );
+
+        // Each pooled page saw exactly its own prompt and rendered its own answer.
+        const pageInfos = [];
+        for (const owned of ownedPages.values()) {
+          pageInfos.push(
+            await owned.evaluate(`({
+              prompts: window.__mock.prompts,
+              answers: [...document.querySelectorAll("model-response .markdown-main-panel")].map((node) => node.textContent)
+            })`),
+          );
+        }
+        assert.deepEqual(
+          pageInfos.flatMap((info) => info.prompts).sort(),
+          Object.values(prompts).sort(),
+          "per-tab prompts were not independent",
+        );
+        for (const info of pageInfos) {
+          assert.equal(info.prompts.length, 1, JSON.stringify(info));
+          assert.match(info.answers.at(-1) ?? "", new RegExp(info.prompts[0]), JSON.stringify(info));
+        }
+
+        const sendsAfterBatch = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        const perJob = Object.values(jobIdByHost).map((jobId) => {
+          const send = [...sendsAfterBatch].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === jobId);
+          assert.ok(send, `no GA_RUN send for ${jobId}`);
+          const resultEvent = eventsAfterBatch.find(
+            (entry) => entry.jobId === jobId && entry.event?.kind === "result",
+          );
+          assert.ok(resultEvent, `no result event for ${jobId}`);
+          return {
+            jobId,
+            sendAt: send.at,
+            resultAt: resultEvent.at,
+            gaRunToResultMs: resultEvent.at - send.at,
+          };
+        });
+        const batchTimeline = (await readHostTimeline(session)).slice(batchTimelineStart);
+        const requestIns = Object.keys(prompts).map(
+          (id) => batchTimeline.find((entry) => entry.dir === "in" && entry.frame?.id === id).at,
+        );
+        const resultOuts = batchTerminals.map((entry) => entry.at);
+        const batchWallMs = Math.max(...resultOuts) - Math.min(...requestIns);
+        const medianJobMs = median(perJob.map((entry) => entry.gaRunToResultMs));
+        const concurrencyFactor =
+          perJob.reduce((sum, entry) => sum + entry.gaRunToResultMs, 0) / batchWallMs;
+        assert.ok(
+          Math.max(...perJob.map((entry) => entry.sendAt)) < Math.min(...perJob.map((entry) => entry.resultAt)),
+          `the three jobs did not overlap: ${JSON.stringify(perJob)}`,
+        );
+        assert.ok(
+          batchWallMs < Math.max(2500, 2.2 * medianJobMs),
+          `three parallel jobs took ${batchWallMs}ms vs median job ${medianJobMs}ms (serialized?)`,
+        );
+        assert.ok(
+          concurrencyFactor > 1.7,
+          `expected concurrent execution, got factor ${concurrencyFactor.toFixed(2)}`,
+        );
+        metrics.concurrency.batch = {
+          perJob,
+          batchWallMs,
+          medianJobMs,
+          concurrencyFactor,
+          speedupVsSerial: (3 * medianJobMs) / batchWallMs,
+        };
+        await waitFor(
+          "the worker to become idle after the concurrent batch",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return response?.diagnostics?.runningJobs === 0 && response?.diagnostics?.queuedJobs === 0;
+          },
+          { timeoutMs: 10_000, intervalMs: 100 },
+        );
+        concurrencyContext = { ownedPages };
+      });
+
+      await t.test("background jobs: a fourth ask queues until one of the three slots frees", async () => {
+        assert.ok(concurrencyContext, "concurrency pool setup did not run");
+        const { ownedPages } = concurrencyContext;
+        mock.configure({ scenario: "normal", framing: "both", chunkDelayMs: 55, chunkSize: 24, text: null, promptRules: null });
+        for (const owned of ownedPages.values()) await owned.evaluate("window.__mock.reset()");
+        const timelineStart = (await readHostTimeline(session)).length;
+        const eventStart = (await readCollectedEvents(session)).length;
+        const ids = ["queue-a", "queue-b", "queue-c", "queue-d"];
+        const prompts = {
+          "queue-a": "queued alpha prompt",
+          "queue-b": "queued beta prompt",
+          "queue-c": "queued gamma prompt",
+          "queue-d": "queued delta prompt",
+        };
+        await sendHostFrames(
+          session,
+          ids.map((id) => ({
+            v: 1,
+            type: "request",
+            id,
+            method: "gemini.ask",
+            params: { prompt: prompts[id], surface: "chat" },
+            deadlineMs: 60_000,
+          })),
+        );
+        const busyState = await waitFor(
+          "three active jobs and one queued job",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return response?.state?.activeJobs?.length === 3 && response?.state?.counts?.queued === 1
+              ? response
+              : false;
+          },
+          { timeoutMs: 12_000, intervalMs: 50 },
+        );
+        const activeJobIds = busyState.state.activeJobs.map((job) => job.id);
+        const queuedJobId = busyState.state.queue[0]?.id;
+        assert.ok(queuedJobId, JSON.stringify(busyState.state.queue));
+        assert.equal(activeJobIds.includes(queuedJobId), false);
+        assert.equal(new Set(busyState.state.activeJobs.map((job) => job.tabId)).size, 3);
+        assert.ok(busyState.state.tabs.length <= 3, `pool grew beyond 3: ${busyState.state.tabs.length}`);
+        const sendsWhileQueued = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        assert.equal(
+          sendsWhileQueued.some((entry) => entry.type === "GA_RUN" && entry.jobId === queuedJobId),
+          false,
+          "the queued job was sent GA_RUN before a slot freed",
+        );
+
+        const terminals = await waitFor(
+          "all four queued/concurrent results",
+          async () => {
+            const timeline = (await readHostTimeline(session)).slice(timelineStart);
+            const out = [];
+            for (const id of ids) {
+              const terminal = timeline.find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === id &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              );
+              if (!terminal) return false;
+              out.push(terminal);
+            }
+            return out;
+          },
+          { timeoutMs: 35_000, intervalMs: 50 },
+        );
+        for (const terminal of terminals) {
+          assert.equal(terminal.frame.type, "result", JSON.stringify(terminal.frame));
+          assert.equal(terminal.frame.result?.state, "complete", JSON.stringify(terminal.frame.result));
+          assert.match(terminal.frame.result?.answer ?? "", new RegExp(prompts[terminal.frame.id]));
+        }
+        const jobIdByHost = Object.fromEntries(
+          terminals.map((terminal) => [terminal.frame.id, terminal.frame.result?.job_id]),
+        );
+        assert.equal(jobIdByHost["queue-d"], queuedJobId, "queue order changed unexpectedly");
+        assert.deepEqual(new Set(activeJobIds), new Set(ids.slice(0, 3).map((id) => jobIdByHost[id])));
+        const sendsAfter = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        const queuedSend = [...sendsAfter].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === queuedJobId);
+        assert.ok(queuedSend, "the queued job never reached GA_RUN");
+        const events = (await readCollectedEvents(session)).slice(eventStart);
+        const firstSlotResultAt = Math.min(
+          ...activeJobIds.map((jobId) => {
+            const event = events.find((entry) => entry.jobId === jobId && entry.event?.kind === "result");
+            assert.ok(event, `missing active result event for ${jobId}`);
+            return event.at;
+          }),
+        );
+        assert.ok(
+          queuedSend.at >= firstSlotResultAt,
+          `queued job sent at ${queuedSend.at} before a slot's result at ${firstSlotResultAt}`,
+        );
+        metrics.concurrency.queue = {
+          activeJobs: activeJobIds.length,
+          queuedJobId,
+          queuedSendAt: queuedSend.at,
+          firstSlotResultAt,
+          waitMs: queuedSend.at - firstSlotResultAt,
+        };
+        await waitFor(
+          "the worker to become idle after the queue test",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return response?.diagnostics?.runningJobs === 0 && response?.diagnostics?.queuedJobs === 0;
+          },
+          { timeoutMs: 10_000, intervalMs: 100 },
+        );
+      });
+
+      await t.test("background jobs: long-job lane keeps one long job active and lets a short job run alongside", async () => {
+        assert.ok(concurrencyContext, "concurrency pool setup did not run");
+        const { ownedPages } = concurrencyContext;
+        mock.configure({
+          scenario: "normal",
+          framing: "both",
+          chunkDelayMs: 10,
+          chunkSize: 24,
+          text: null,
+          promptRules: { "slow:": { chunkDelayMs: 140, chunkSize: 20 } },
+        });
+        for (const owned of ownedPages.values()) await owned.evaluate("window.__mock.reset()");
+        const timelineStart = (await readHostTimeline(session)).length;
+        const eventStart = (await readCollectedEvents(session)).length;
+        await sendHostFrames(session, [
+          {
+            v: 1,
+            type: "request",
+            id: "long-a",
+            method: "gemini.ask",
+            params: { prompt: "slow: long first", surface: "chat", tools: ["Deep research"] },
+            deadlineMs: 60_000,
+          },
+          {
+            v: 1,
+            type: "request",
+            id: "long-b",
+            method: "gemini.ask",
+            params: { prompt: "slow: long second", surface: "chat", tools: ["Deep research"] },
+            deadlineMs: 60_000,
+          },
+        ]);
+        const oneLong = await waitFor(
+          "one long job active and the second queued",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            const active = response?.state?.activeJobs ?? [];
+            return active.length === 1 && active[0].lane === "long" && response?.state?.counts?.queued === 1
+              ? response
+              : false;
+          },
+          { timeoutMs: 15_000, intervalMs: 50 },
+        );
+        const firstLongJobId = oneLong.state.activeJobs[0].id;
+        const secondLongJobId = oneLong.state.queue[0]?.id;
+        assert.ok(secondLongJobId, JSON.stringify(oneLong.state.queue));
+
+        await sendHostFrame(session, {
+          v: 1,
+          type: "request",
+          id: "short-side",
+          method: "gemini.ask",
+          params: { prompt: "short side prompt", surface: "chat" },
+          deadlineMs: 60_000,
+        });
+        const withShort = await waitFor(
+          "a short job active alongside the long job",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            const active = response?.state?.activeJobs ?? [];
+            const lanes = active.map((job) => job.lane).sort();
+            return active.length === 2 && lanes.join(",") === "long,short" && response?.state?.counts?.queued === 1
+              ? response
+              : false;
+          },
+          { timeoutMs: 10_000, intervalMs: 50 },
+        );
+        assert.ok(withShort.state.activeJobs.some((job) => job.lane === "long"));
+        assert.ok(withShort.state.activeJobs.some((job) => job.lane === "short"));
+        assert.equal(
+          withShort.state.queue[0]?.id,
+          secondLongJobId,
+          "the second long job must stay queued behind the long-job lane limit",
+        );
+
+        const shortTerminal = await waitFor(
+          "the short job result while the long job is still running",
+          async () =>
+            (await readHostTimeline(session))
+              .slice(timelineStart)
+              .find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === "short-side" &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              ) ?? false,
+          { timeoutMs: 20_000, intervalMs: 50 },
+        );
+        assert.equal(shortTerminal.frame.type, "result", JSON.stringify(shortTerminal.frame));
+        assert.equal(shortTerminal.frame.result?.state, "complete", JSON.stringify(shortTerminal.frame.result));
+        const afterShortState = await sendExtensionCommand(session, { type: "GET_STATE" });
+        assert.ok(
+          afterShortState?.state?.queue?.some((job) => job.id === secondLongJobId),
+          "the second long job left the queue while the first long job was still running",
+        );
+
+        const longATerminal = await waitFor(
+          "the first long job result",
+          async () =>
+            (await readHostTimeline(session))
+              .slice(timelineStart)
+              .find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === "long-a" &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              ) ?? false,
+          { timeoutMs: 30_000, intervalMs: 100 },
+        );
+        assert.equal(longATerminal.frame.type, "result", JSON.stringify(longATerminal.frame));
+        assert.equal(longATerminal.frame.result?.state, "complete", JSON.stringify(longATerminal.frame.result));
+        assert.ok(
+          longATerminal.at > shortTerminal.at,
+          `short job (${shortTerminal.at}) did not finish while long job (${longATerminal.at}) was running`,
+        );
+        const longBTerminal = await waitFor(
+          "the second long job result",
+          async () =>
+            (await readHostTimeline(session))
+              .slice(timelineStart)
+              .find(
+                (entry) =>
+                  entry.dir === "out" &&
+                  entry.frame?.id === "long-b" &&
+                  (entry.frame.type === "result" || entry.frame.type === "error"),
+              ) ?? false,
+          { timeoutMs: 30_000, intervalMs: 100 },
+        );
+        assert.equal(longBTerminal.frame.type, "result", JSON.stringify(longBTerminal.frame));
+        assert.equal(longBTerminal.frame.result?.state, "complete", JSON.stringify(longBTerminal.frame.result));
+
+        const longAJobId = longATerminal.frame.result?.job_id;
+        const longBJobId = longBTerminal.frame.result?.job_id;
+        assert.equal(longAJobId, firstLongJobId);
+        assert.equal(longBJobId, secondLongJobId);
+        const sendsAfter = await session.eval("globalThis.__e2eRunSends?.sends ?? []", { target: "worker" });
+        const longBSend = [...sendsAfter].reverse().find((entry) => entry.type === "GA_RUN" && entry.jobId === longBJobId);
+        assert.ok(longBSend, "the second long job never reached GA_RUN");
+        const longAEvent = (await readCollectedEvents(session))
+          .slice(eventStart)
+          .find((entry) => entry.jobId === longAJobId && entry.event?.kind === "result");
+        assert.ok(longAEvent, "missing first long job result event");
+        assert.ok(
+          longBSend.at >= longAEvent.at,
+          `second long job started at ${longBSend.at} before the first finished at ${longAEvent.at}`,
+        );
+        metrics.concurrency.longLane = {
+          shortResultAt: shortTerminal.at,
+          firstLongResultAt: longATerminal.at,
+          secondLongSendAt: longBSend.at,
+          firstLongJobId: longAJobId,
+          secondLongJobId: longBJobId,
+        };
+        await waitFor(
+          "the worker to become idle after the long-job lane test",
+          async () => {
+            const response = await sendExtensionCommand(session, { type: "GET_STATE" });
+            return response?.diagnostics?.runningJobs === 0 && response?.diagnostics?.queuedJobs === 0;
+          },
+          { timeoutMs: 10_000, intervalMs: 100 },
+        );
+        console.log("# L3B_METRICS " + JSON.stringify(metrics));
       });
     } finally {
       if (session) await session.terminate();

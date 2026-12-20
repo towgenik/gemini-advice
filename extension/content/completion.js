@@ -20,7 +20,12 @@
   'use strict';
 
   const VERSION = 1;
-  const DEFAULT_SETTLE_MS = 1200;
+  // P5 live-calibrated defaults: the tracker requires positive DOM evidence
+  // (footer complete, toolbar non-empty, no stop/thinking/error/stopped) plus a
+  // quiet window over the turn fingerprint. Mutations reset the window. Hidden
+  // tabs keep a conservative 3000 ms window because timers and observers are
+  // wake-gated/throttled there.
+  const DEFAULT_SETTLE_MS = 250;
   const DEFAULT_HIDDEN_SETTLE_MS = 3000;
   const MAX_FINGERPRINT_CHARS = 1000000;
 
@@ -409,11 +414,37 @@
     return false;
   }
 
+  function isExplicitResponseFooterNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (classListContains(node, 'response-footer')) return true;
+    if (typeof node.tagName === 'string' && node.tagName.toLowerCase() === 'response-footer') return true;
+    if (typeof node.getAttribute === 'function') {
+      try {
+        if (node.getAttribute('data-test-id') === 'response-footer') return true;
+      } catch (error) {
+        // Attribute reads are best effort.
+      }
+    }
+    return false;
+  }
+
   function resolveFooter(input) {
     let complete = false;
     let present = null;
 
-    const footerNode = firstValue(input.footer, input.responseFooter, input.messageFooter);
+    // Prefer an explicit `.response-footer` node over a fallback action/toolbar
+    // node even if both fields are present: only the explicit footer carries
+    // the authoritative `.complete` state. Fall back to the existing field
+    // precedence when neither node is explicit.
+    const footerCandidates = [input.footer, input.responseFooter, input.messageFooter];
+    let footerNode = null;
+    for (let index = 0; index < footerCandidates.length; index += 1) {
+      if (isExplicitResponseFooterNode(footerCandidates[index])) {
+        footerNode = footerCandidates[index];
+        break;
+      }
+    }
+    if (!footerNode) footerNode = firstValue(input.footer, input.responseFooter, input.messageFooter);
     if (footerNode && typeof footerNode === 'object') present = true;
 
     // footerComplete and footerIsComplete are aliases: a boolean flag, a
@@ -992,9 +1023,23 @@
     return [];
   }
 
+  const selectorListCache = new WeakMap();
+
   function findSelectorList(name) {
     const selectorsGlobal = global.GeminiAdviceSelectors;
     if (!selectorsGlobal || typeof selectorsGlobal !== 'object') return [];
+    let cached = selectorListCache.get(selectorsGlobal);
+    if (cached && Object.prototype.hasOwnProperty.call(cached, name)) return cached[name];
+    const result = findSelectorListUncached(selectorsGlobal, name);
+    if (!cached) {
+      cached = Object.create(null);
+      selectorListCache.set(selectorsGlobal, cached);
+    }
+    cached[name] = result;
+    return result;
+  }
+
+  function findSelectorListUncached(selectorsGlobal, name) {
     const aliases = SELECTOR_ALIASES[name] || [name];
     const wanted = {};
     for (const alias of aliases) wanted[normalizeKey(alias)] = true;

@@ -173,8 +173,8 @@
    * for ask/reply/task/approve, `detach` the fast handle wait, `status` the
    * control-plane bound, `result` the bounded gemini_result wait (capped at
    * `resultMax`, aligned with the 180 s chat ceiling), `minimum` the floor for a
-   * zero wait (above typical send acceptance), and `grace` the extra time an
-   * extension-answered terminal gets before the MCP soft release fires.
+   * zero wait (above typical send acceptance), and `grace` the transport safety
+   * margin past wait_s (not added to the soft timer, which fires at wait_s).
    */
   const WAIT_DEFAULTS = Object.freeze({
     ask: 30000,

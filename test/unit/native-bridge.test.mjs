@@ -508,7 +508,8 @@ describe("request and response routing", () => {
 
   test("a cancel alone keeps the inbound slot unless releaseOnCancel is set", () => {
     const h = createHarness();
-    welcome(h.port);
+    // Explicit welcome override to the single-slot legacy cap.
+    welcome(h.port, { maxInflight: 1 });
     h.port.emit(requestFrame("hold-1"));
     assert.equal(h.bridge.hasInflight("hold-1"), true);
 
@@ -675,19 +676,52 @@ describe("request and response routing", () => {
 // ---------------------------------------------------------------------------
 
 describe("inflight limits", () => {
-  test("defaults to one in-flight request until welcome says otherwise", () => {
+  test("defaults to eight in-flight requests until welcome says otherwise", () => {
     const h = createHarness();
+    assert.equal(DEFAULT_MAX_INFLIGHT, 8);
     welcome(h.port);
     assert.equal(h.bridge.maxInflight, DEFAULT_MAX_INFLIGHT);
 
-    h.port.emit(requestFrame("one"));
-    h.port.emit(requestFrame("two"));
+    for (let index = 1; index <= DEFAULT_MAX_INFLIGHT; index += 1) {
+      h.port.emit(requestFrame(`req-${index}`));
+    }
+    assert.equal(h.events.requests.length, 8);
+    assert.equal(h.bridge.inflightCount, 8);
 
-    assert.equal(h.events.requests.length, 1);
+    h.port.emit(requestFrame("req-9"));
     const busy = h.port.sent.at(-1);
     assert.equal(busy.type, "error");
     assert.equal(busy.code, "busy");
-    assert.equal(busy.id, "two");
+    assert.equal(busy.id, "req-9");
+    assert.match(busy.message, /at most 8 in-flight/);
+    assert.equal(h.events.requests.length, 8);
+
+    // Releasing one slot admits the next request at the new boundary.
+    h.port.emit(resultFrame("req-1"));
+    h.port.emit(requestFrame("req-10"));
+    assert.equal(h.events.requests.length, 9);
+    assert.equal(h.bridge.hasInflight("req-10"), true);
+  });
+
+  test("welcome can raise or lower the cap and explicit override 1 restores single-slot busy", () => {
+    const h = createHarness();
+    welcome(h.port, { maxInflight: 1 });
+    assert.equal(h.bridge.maxInflight, 1);
+
+    h.port.emit(requestFrame("solo-1"));
+    h.port.emit(requestFrame("solo-2"));
+    const busy = h.port.sent.at(-1);
+    assert.equal(busy.type, "error");
+    assert.equal(busy.code, "busy");
+    assert.equal(busy.id, "solo-2");
+    assert.equal(h.events.requests.length, 1);
+
+    // A later welcome with a higher cap is authoritative.
+    welcome(h.port, { maxInflight: 3 });
+    assert.equal(h.bridge.maxInflight, 3);
+    h.port.emit(requestFrame("solo-3"));
+    h.port.emit(requestFrame("solo-4"));
+    assert.equal(h.events.requests.length, 3);
   });
 
   test("enforces the welcome cap and rejects duplicate ids", () => {

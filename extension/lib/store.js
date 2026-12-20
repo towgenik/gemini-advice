@@ -1456,6 +1456,7 @@ function outboxIndexEntry(record) {
 export class Outbox {
   #storageLocal;
   #now;
+  #deliveredIds = new Set();
 
   constructor({ storageLocal, now = Date.now } = {}) {
     if (!storageLocal) {
@@ -1535,13 +1536,23 @@ export class Outbox {
     return withStorageLock(this.#storageLocal, () => this.#markDeliveredLocked(id, options));
   }
 
-  async #markDeliveredLocked(id, { deliveredAt, meta } = {}) {
+  async #markDeliveredLocked(id, { deliveredAt, meta, entry } = {}) {
     const outboxIdValue = normalizeId(id, 'outbox id');
     const key = `${OUTBOX_PREFIX}${outboxIdValue}`;
-    const got = await storageGet(this.#storageLocal, key, 'outbox entry');
-    const existing = got[key];
+    let existing;
+    if (
+      !this.#deliveredIds.has(outboxIdValue) &&
+      isRecord(entry) &&
+      outboxId(entry) === outboxIdValue
+    ) {
+      existing = entry;
+    } else {
+      const got = await storageGet(this.#storageLocal, key, 'outbox entry');
+      existing = got[key];
+    }
     if (!isRecord(existing)) return null;
     if (existing.deliveredAt !== null && existing.deliveredAt !== undefined) {
+      this.#deliveredIds.add(outboxIdValue);
       return cloneValue(existing);
     }
 
@@ -1561,6 +1572,7 @@ export class Outbox {
       { [key]: durable, [OUTBOX_INDEX_KEY]: indexValue(index) },
       `outbox entry ${outboxIdValue}`,
     );
+    this.#deliveredIds.add(outboxIdValue);
     return cloneValue(durable);
   }
 
@@ -1570,6 +1582,7 @@ export class Outbox {
 
   async #removeLocked(id) {
     const outboxIdValue = normalizeId(id, 'outbox id');
+    this.#deliveredIds.delete(outboxIdValue);
     const index = await readIndex(this.#storageLocal, OUTBOX_INDEX_KEY, 'outbox index');
     const existed = Object.prototype.hasOwnProperty.call(index.entries, outboxIdValue);
     delete index.entries[outboxIdValue];
@@ -1835,6 +1848,83 @@ export class JobStore {
       `job ${id}`,
     );
     return cloneValue(durable);
+  }
+
+  /**
+   * Persist a terminal job snapshot (and optional outbox entry) in one
+   * storage.local.set, reading both indexes in a single get. The write stays
+   * under the shared storage lock so concurrent jobs still serialize their
+   * index updates without extra read/write round trips on the result path.
+   */
+  async commitTerminal({ job, outboxEntry = null } = {}) {
+    const local = this.#requireLocal('commitTerminal');
+    return withStorageLock(local, () => this.#commitTerminalLocked(local, { job, outboxEntry }));
+  }
+
+  async #commitTerminalLocked(local, { job, outboxEntry }) {
+    if (!isRecord(job)) throw new StoreError('invalid_job', 'job must be an object');
+    assertNoSecretKeys(job, { label: 'job' });
+    const hasOutbox = outboxEntry !== null && outboxEntry !== undefined;
+    if (hasOutbox) {
+      if (!isRecord(outboxEntry)) {
+        throw new StoreError('invalid_outbox', 'outbox entry must be an object');
+      }
+      assertNoSecretKeys(outboxEntry, { label: 'outbox entry' });
+    }
+
+    const now = this.#now();
+    const jobId = normalizeId(job.id ?? job.jobId, 'job id');
+    const indexKeys = hasOutbox ? [JOB_INDEX_KEY, OUTBOX_INDEX_KEY] : JOB_INDEX_KEY;
+    const got = await storageGet(local, indexKeys, hasOutbox ? 'job and outbox indexes' : 'job index');
+    const jobIndex = normalizeIndex(got[JOB_INDEX_KEY]);
+    const previous = jobIndex.entries[jobId];
+
+    const record = cloneValue({
+      ...job,
+      id: jobId,
+      createdAt:
+        typeof previous?.createdAt === 'number'
+          ? previous.createdAt
+          : typeof job.createdAt === 'number'
+            ? job.createdAt
+            : now,
+      updatedAt: now,
+    });
+    const durableJob = JSON.parse(
+      jsonText(record, 'invalid_job', 'job must be JSON serializable'),
+    );
+    jobIndex.entries[jobId] = jobIndexEntry(durableJob);
+
+    const items = {
+      [`${JOB_PREFIX}${jobId}`]: durableJob,
+      [JOB_INDEX_KEY]: indexValue(jobIndex),
+    };
+
+    let durableOutbox = null;
+    if (hasOutbox) {
+      const outboxIdValue = normalizeId(outboxId(outboxEntry), 'outbox id');
+      const outboxIndex = normalizeIndex(got[OUTBOX_INDEX_KEY]);
+      const outboxRecord = cloneValue({
+        ...outboxEntry,
+        id: outboxIdValue,
+        enqueuedAt:
+          typeof outboxEntry.enqueuedAt === 'number' ? outboxEntry.enqueuedAt : now,
+        deliveredAt: outboxEntry.deliveredAt ?? null,
+        attempts: Number.isInteger(outboxEntry.attempts) ? outboxEntry.attempts : 0,
+      });
+      durableOutbox = JSON.parse(
+        jsonText(outboxRecord, 'invalid_outbox', 'outbox entry must be JSON serializable'),
+      );
+      outboxIndex.entries[outboxIdValue] = outboxIndexEntry(durableOutbox);
+      items[`${OUTBOX_PREFIX}${outboxIdValue}`] = durableOutbox;
+      items[OUTBOX_INDEX_KEY] = indexValue(outboxIndex);
+    }
+
+    await storageSet(local, items, `terminal job ${jobId}`);
+    return {
+      job: cloneValue(durableJob),
+      outbox: durableOutbox === null ? null : cloneValue(durableOutbox),
+    };
   }
 
   async getJob(id) {
@@ -2123,7 +2213,9 @@ export class JobStore {
     const durable = JSON.parse(
       jsonText(stored, 'invalid_session_state', 'session state must be JSON serializable'),
     );
-    await storageSet(session, { [`${SESSION_PREFIX}${stateKey}`]: durable }, 'session state');
+    await withStorageLock(session, () =>
+      storageSet(session, { [`${SESSION_PREFIX}${stateKey}`]: durable }, 'session state'),
+    );
     return cloneValue(durable);
   }
 

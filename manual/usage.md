@@ -1,6 +1,6 @@
 # Usage
 
-Once [installed](install.md), gemini-advice is used through six MCP tools that OpenCode agents call. Each call starts or continues one Gemini conversation in the dedicated Gemini tab and returns a compact result.
+Once [installed](install.md), gemini-advice is used through six MCP tools that OpenCode agents call. Each call starts or continues one Gemini conversation on an owned Gemini tab (up to 3 concurrent jobs in the dedicated tab pool by default) and returns a compact result.
 
 ## The six tools
 
@@ -91,7 +91,7 @@ Page through a long answer:
 
 Every call is bounded; nothing waits forever.
 
-- `wait_s` is in seconds (not milliseconds), from 0 to 3600 (`gemini_result` caps at 180 s). When omitted, the MCP server uses 30 s for asks, replies, tasks and approvals, 5 s with `detach`, 20 s for `result` (max 180 s, aligned with the 180 s chat ceiling), and a 5 s transport deadline for `status`, plus a 3 s minimum floor and a 2 s grace. The extension's Options default wait (180 s) is the Chat job ceiling and the fallback when the bridge sends no shorter bound. The shortest applicable bound wins. Pass a larger explicit `wait_s` for long Deep Research or Tasks runs.
+- `wait_s` is in seconds (not milliseconds), from 0 to 3600 (`gemini_result` caps at 180 s). When omitted, the MCP server uses 30 s for asks, replies, tasks and approvals, 5 s with `detach`, 20 s for `result` (max 180 s, aligned with the 180 s chat ceiling), and a 5 s transport deadline for `status`, plus a 3 s minimum floor. The soft timer fires at `wait_s` itself; no extra 2 s grace is added to that return. Only the separate transport safety deadline for approve/result keeps a grace. The extension's Options default wait (180 s) is the Chat job ceiling and the fallback when the bridge sends no shorter bound. The shortest applicable bound wins. Pass a larger explicit `wait_s` for long Deep Research or Tasks runs.
 - When the soft wait expires, the call returns the current state as `generating` with a `job_id` and a `soft_wait` flag - not an error, and the job keeps running. Collect it with `gemini_result`. If no job handle was available, the call returns a typed `timeout` instead.
 - A genuine transport timeout is still possible (a stalled turn or a hard deadline): it returns a typed `timeout` error, never a hang. The extension may also return `timed_out` or `partial` when it already has an incomplete answer.
 - Do not resend the prompt and do not poll. At most, make one `gemini_result` call with an explicit `wait_s`, then continue with local work or report the job as pending.
@@ -99,9 +99,10 @@ Every call is bounded; nothing waits forever.
 - `gemini_result` is the bounded "still running" path: if its wait expires it returns the current envelope with a `wait_timeout` flag instead of an error.
 - `gemini_approve` resolves a `requires_action` job: it reattaches to the conversation, clicks the page's Start research / approve control at most once and never resends the prompt. On expiry it returns the current state with `wait_timeout`; collect the outcome with `gemini_result`. Use `action: "reject"` to cancel the plan instead.
 - `gemini_status` is for a health check or a cancel, never a completion loop.
-- Keep one ask in flight per conversation. Follow-ups through `gemini_reply` are paced by the extension.
+- Keep one ask in flight per conversation. Separate new conversations can run concurrently: up to 3 jobs/tabs by default (one job per tab), with Deep Research/Tasks on a long-job lane capped at 1 and media-capture jobs serialized one at a time. Follow-ups through `gemini_reply` are paced by the extension and go to the conversation's tab. Live testing of 3 parallel Temporary Chat prompts showed TTFT 4.09-4.64 s each versus a 3.95 s single-prompt median and all three done about simultaneously at 7.38 s versus roughly 21.5 s if serialized; prefer 2-3 parallel calls and stop at the first rate-limit, CAPTCHA, or repeated busy signal.
 - A duplicate in-flight ask returns `flags: ["deduped"]`; do not send it again.
 - The default working budget is one ask plus at most three replies per task.
+- Visible foreground answers are accepted after a 250 ms settle window by default (configurable 50-3000 ms); hidden/background tabs wait a fixed 3000 ms for safety because Gemini completion markers can be deferred there.
 
 ## Reading a result
 
@@ -142,37 +143,41 @@ Modes and habits:
 - Deep Research and Tasks continue server-side even if the tab closes. Expect `parked` or `requires_action` and reconcile with `gemini_status` and `gemini_result` instead of resubmitting.
 - A Task or Deep Research plan that needs approval is surfaced as `requires_action` with approval metadata. Call `gemini_approve` with its `job_id` to approve or reject it; it clicks the page control once and never resends your prompt.
 
-## The Gemini tab
+## The Gemini tab pool
 
-gemini-advice drives exactly one Gemini tab, in its own normal browser window that is never focused or raised, inside a purple tab group titled `gemini-advice` on Chromium. The tab is pinned, muted and protected from automatic discarding. It never adopts or touches your own tabs, and it only navigates to `https://gemini.google.com`.
+gemini-advice drives an owned pool of Gemini tabs, by default up to 3, all in one normal browser window that is never focused or raised and inside one purple tab group titled `gemini-advice` on Chromium (Firefox has no tab groups and uses just the dedicated window). Tabs are created lazily as jobs need them, are muted and protected from automatic discarding, and are intentionally not pinned on Chromium because Chromium cannot keep a tab both pinned and grouped (pinning only returns as a fallback when grouping is unavailable). Each active job gets its own tab. That lets up to 3 separate conversations run concurrently while keeping one active turn per conversation, a separate long-job lane of 1 for Deep Research/Tasks, and media capture serialized to one active capture. Hidden or background pool tabs keep a 3000 ms settle window for safety; the visible foreground path uses 250 ms. Lowering the concurrency setting closes only idle owned tabs. It never adopts or touches your own tabs, and it only navigates to `https://gemini.google.com`.
 
-Open the popup's **Open Gemini** button when you want to look at the tab yourself, for example to sign in or answer a CAPTCHA.
+Open the popup's **Open Gemini** button when you want to look at a tab yourself, for example to sign in or answer a CAPTCHA. The side panel shows how many owned tabs are in the pool and lists every active job with its own Cancel button.
 
 ## Control and kill switch
 
 The toolbar popup and the side panel expose the controls:
 
-- **Pause** stops new advice requests. A running job keeps running.
-- **Cancel** cancels the active job.
-- **Stop all** cancels the active job and the queue.
+- **Pause** stops new advice requests. Running jobs keep running.
+- **Cancel** cancels the active job (in the popup, the oldest active job; when several jobs run, the popup and side panel show a Cancel button for each active job, and the side panel also cancels queued jobs individually).
+- **Stop all** cancels all active jobs and the queue.
 - **Clear** (side panel) removes queued jobs.
 - **Open Gemini**, **Side panel** and **Options** open the corresponding UI.
 
-Disabling or removing the extension is a hard stop. Closing the Gemini window also ends the work in that tab, though the next request can reopen it.
+Disabling or removing the extension is a hard stop (already-started server work may continue server-side; collect it with `gemini_result` if you have the `job_id`). Closing a Gemini pool tab ends the work in that tab, though the next request can reopen a tab; closing the whole Gemini window ends work across the pool until the next request reopens it.
 
 ## Settings
 
 Options → Advice defaults:
 
-- **Default wait timeout** - 15000 to 1800000 ms, default 180000. The Chat job ceiling and the extension fallback bound when the bridge supplies no shorter deadline; MCP calls normally use the per-tool soft defaults (30 s ask/reply/task/approve, 5 s with `detach`, 20 s result, 5 s status) plus a 3 s minimum floor and a 2 s grace instead. An expiring wait returns a `generating` handle, not a killed job.
-- **Settle window** - 300 to 3000 ms, default 1200. Extra quiet time after Gemini looks finished before the answer is accepted.
+- **Default wait timeout** - 15000 to 1800000 ms, default 180000. The Chat job ceiling and the extension fallback bound when the bridge supplies no shorter deadline; MCP calls normally use the per-tool soft defaults (30 s ask/reply/task/approve, 5 s with `detach`, 20 s result, 5 s status) plus a 3 s minimum floor instead. The MCP soft timer fires at `wait_s` itself with no extra 2 s grace; only the transport deadline keeps a safety grace. An expiring wait returns a `generating` handle, not a killed job.
+- **Settle window** - 50 to 3000 ms, default 250. Visible foreground quiet time after Gemini shows its complete footer, non-empty toolbar and final answer text before the result is accepted. Live foreground measurements found 0 ms answer-text lag after that evidence. Hidden/background tabs stay at a fixed 3000 ms settle because their completion markers can be deferred; the visible setting does not shorten hidden-tab safety.
+- **Max concurrent jobs (tabs)** - 1 to 3, default 3. Up to this many jobs run concurrently, each on its own owned Gemini tab; lowering it closes only idle owned tabs and lets running jobs finish.
+- **Max concurrent long jobs** - 1 to 3 and no greater than max concurrent jobs, default 1. Caps Deep Research/Tasks jobs on the long-running lane; when max concurrent jobs is 2 or more, scheduling reserves at least one slot for short chat work. Media capture is always serialized to one active capture.
 - **Default surface** - Chat, Tasks or Auto.
 - **Capture generated media** - opt-in saving of generated images, audio and video under `Downloads/gemini-advice/<job>/` when Gemini offers them for download. Off by default, bounded, never overwrites an existing file, and Chromium only: on Firefox the checkbox is disabled because there is no offscreen API. Files stay until you delete them.
 - **Pause advice** - same as the popup's Pause.
 
+Latency context: live logged-in Pro Temporary Chat samples (6 runs) measured median first text 3.95 s, footer complete 7.18 s, settled result 8.38 s, max 17.08 s. Parallel runs stay near single-request latency at the tested ceiling of 3 tabs (3-tab TTFT 4.09-4.64 s; all done 7.38 s versus about 21.5 s serialized). The extension is still pending a live end-to-end install against a logged-in account; these baselines came from browser-session probes and real-browser e2e uses a mock Gemini page.
+
 ## Privacy, permissions and data
 
-- **Its own tab, never yours.** The extension works in a dedicated unfocused window and tab group (see above). It never raises your browser window on its own and never touches your other tabs or conversations.
+- **Its own tabs, never yours.** The extension works in a dedicated unfocused window and tab group (see above), using up to 3 lazy owned tabs for concurrency. It never raises your browser window on its own and never touches your other tabs or conversations.
 - **No cookies or tokens.** It does not read, store or replay your Gemini cookies, session tokens or account identity. The browser's own signed-in session makes the page work; the extension only reads and drives the Gemini page it owns.
 - **Bounded waits and timeouts.** Every request has a deadline at the tool, bridge and page level. A timeout returns a typed error or an incomplete result, never a hang; a detached job or a `gemini_result` wait gives you the job handle.
 - **Kill switch.** Pause, Cancel and Stop all are always one popup away; disabling the extension stops everything.

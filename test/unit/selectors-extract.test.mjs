@@ -878,6 +878,33 @@ test("selectors: assistant body skips thoughts and footer/toolbar resolve", () =
   assert.equal(S.getAssistantToolbar(footerOnly), footerOnly.querySelector(".response-footer"));
 });
 
+test("selectors: getAssistantFooter prefers the explicit response-footer even when hidden", () => {
+  const { doc, element } = createDom();
+  const hiddenExplicit = element("div", { class: "response-footer complete", hidden: true }, ["done"]);
+  const visibleFallback = element("message-actions", {}, [element("button", {}, ["copy"])]);
+  const host = element("model-response", {}, [hiddenExplicit, visibleFallback]);
+  doc.appendChild(host);
+
+  const S = loadSelectors();
+  assert.equal(S.getAssistantFooter(host), hiddenExplicit);
+  assert.equal(S.footerIsComplete(S.getAssistantFooter(host)), true);
+
+  // No explicit footer: the visible action container is still the fallback.
+  const fallbackOnly = element("model-response", {}, [visibleFallback]);
+  doc.appendChild(fallbackOnly);
+  assert.equal(S.getAssistantFooter(fallbackOnly), visibleFallback);
+
+  // A hidden explicit footer with a visible sibling fallback must never be
+  // replaced by the sibling (live P5 finding: the fallback lacks .complete).
+  const hiddenIncomplete = element("div", { class: "response-footer animated", hidden: true }, ["thinking"]);
+  const host2 = element("model-response", {}, [hiddenIncomplete, element("message-actions", {}, [
+    element("button", {}, ["copy"]),
+  ])]);
+  doc.appendChild(host2);
+  assert.equal(S.getAssistantFooter(host2), hiddenIncomplete);
+  assert.equal(S.footerIsComplete(S.getAssistantFooter(host2)), false);
+});
+
 test("selectors: footerIsComplete requires complete and rejects streaming states", () => {
   const { element } = createDom();
   const S = loadSelectors();

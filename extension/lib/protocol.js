@@ -78,6 +78,9 @@ export const MAX_MCP_OUTPUT_BYTES = 51200;
 /** Largest chunk on the native-messaging leg (browser caps host output at 1 MiB). */
 export const NATIVE_MAX_CHUNK = 262144;
 
+/** Upper bound for `welcome.maxInflight` and UDS `auth_ok.maxInflight`. */
+export const MAX_INFLIGHT = 64;
+
 /** Largest single frame on the WebSocket fallback transport. */
 export const MAX_WS_FRAME = 8 * 1024 * 1024;
 
@@ -207,8 +210,8 @@ export const TIMEOUTS = Object.freeze({
  * for ask/reply/task/approve, `detach` the fast handle wait, `status` the
  * control-plane bound, `result` the bounded gemini_result wait (capped at
  * `resultMax`, aligned with the 180 s chat ceiling), `minimum` the floor for a
- * zero wait (above typical send acceptance), and `grace` the extra time an
- * extension-answered terminal gets before the MCP soft release fires.
+ * zero wait (above typical send acceptance), and `grace` the transport safety
+ * margin past wait_s (not added to the soft timer, which fires at wait_s).
  */
 export const WAIT_DEFAULTS = Object.freeze({
   ask: 30000,
@@ -1330,7 +1333,7 @@ const METHOD_VALUES = Object.freeze(Object.values(METHODS));
  *
  * @returns {{ok: true} | {ok: false, error: string, message: string}}
  */
-export function validateBridgeFrame(frame) {
+export function validateBridgeFrame(frame, options = undefined) {
   if (!isObject(frame)) return fail("bad_request", "frame must be an object");
   if (frame.v !== PROTOCOL_VERSION) {
     return fail("protocol_mismatch", `unsupported protocol version: ${String(frame.v)}`);
@@ -1338,7 +1341,12 @@ export function validateBridgeFrame(frame) {
   if (typeof frame.type !== "string" || !FRAME_TYPES.includes(frame.type)) {
     return fail("bad_request", "unknown frame type");
   }
-  if (jsonByteLength(frame) > MAX_WS_FRAME) {
+  const precomputedBytes =
+    isObject(options) && typeof options.bytes === "number" && Number.isFinite(options.bytes)
+      ? options.bytes
+      : null;
+  const frameBytes = precomputedBytes === null ? jsonByteLength(frame) : precomputedBytes;
+  if (frameBytes > MAX_WS_FRAME) {
     return fail("bad_request", `frame must be at most ${MAX_WS_FRAME} bytes`);
   }
   if (frame.id !== undefined) {
@@ -1362,7 +1370,7 @@ export function validateBridgeFrame(frame) {
       }
       const problem =
         stringProblem(frame.bridgeId, "bridgeId", 1, 128) ??
-        optionalNumberProblem(frame.maxInflight, "maxInflight", 1, 64, true) ??
+        optionalNumberProblem(frame.maxInflight, "maxInflight", 1, MAX_INFLIGHT, true) ??
         optionalStringArrayProblem(frame.resume, "resume", 1000, 128);
       return problem === null ? ok() : fail("bad_request", problem);
     }

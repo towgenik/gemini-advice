@@ -22,6 +22,7 @@ import {
   createReassembler,
 } from "./framing.js";
 import {
+  MAX_INFLIGHT,
   MAX_WS_FRAME,
   NATIVE_MAX_CHUNK,
   PROTOCOL_VERSION,
@@ -43,11 +44,14 @@ export const DEFAULT_HOST_NAME = "com.gemini.advice";
 /** Default extension version sent in hello. */
 export const DEFAULT_EXTENSION_VERSION = "0.2.0";
 
-/** Concurrent host requests allowed before a welcome says otherwise. */
-export const DEFAULT_MAX_INFLIGHT = 1;
+/**
+ * Concurrent host requests allowed before a welcome says otherwise. Matches
+ * the native host/config default (three prompt slots plus control headroom).
+ */
+export const DEFAULT_MAX_INFLIGHT = 8;
 
 /** Protocol validator's upper bound for welcome.maxInflight. */
-export const MAX_INFLIGHT_LIMIT = 64;
+export const MAX_INFLIGHT_LIMIT = MAX_INFLIGHT;
 
 /** hello.inflight is capped by the protocol validator at this many ids. */
 export const MAX_INFLIGHT_IDS = 1000;
@@ -163,7 +167,7 @@ function normalizeInflightIds(value) {
 /**
  * Clamp a welcome maxInflight to the protocol range. The host is authoritative
  * once it speaks, but a malformed or missing value must never disable the cap
- * or make it unbounded: fall back to DEFAULT_MAX_INFLIGHT (1, the plan/config
+ * or make it unbounded: fall back to DEFAULT_MAX_INFLIGHT (the config/host
  * default) and never exceed MAX_INFLIGHT_LIMIT.
  */
 function normalizeMaxInflight(value) {
@@ -563,12 +567,17 @@ export function createNativeBridge(options = {}) {
     if (!isObject(frame)) {
       throw new BridgeError("bad_request", "frame must be an object");
     }
-    const validation = validateBridgeFrame(frame);
+    // Size the frame once and hand the result to the validator so a large
+    // outbound request (for example with attachments) is not JSON-encoded and
+    // UTF-8-measured twice.
+    const bytes = frameBytes(frame);
+    const validation = validateBridgeFrame(
+      frame,
+      Number.isFinite(bytes) ? { bytes } : undefined,
+    );
     if (!validation.ok) {
       throw new BridgeError(validation.error, validation.message);
     }
-
-    const bytes = frameBytes(frame);
     if (!Number.isFinite(bytes)) {
       throw new BridgeError("bad_request", "frame is not JSON-serializable");
     }

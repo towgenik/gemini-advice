@@ -6,8 +6,9 @@
 //                                   |
 //                                   +-> popup / options / side panel
 //
-// It owns the single global queue (concurrency 1), the dedicated Gemini tab,
-// per-job watchdogs, and the durable journal writes. Every listener is
+// It owns the bounded job queue (up to maxConcurrentJobs active slots, default
+// 3), a pooled set of owned unfocused Gemini tabs in one window/group, the
+// legacy activeJob alias, per-job watchdogs, and durable journal writes. Every listener is
 // registered synchronously at the top level; all async setup happens behind
 // one `ensureReady()` promise that is recreated on every worker wake.
 // Correctness never assumes this worker survives: job state is persisted after
@@ -119,10 +120,13 @@ import {
 import {
   GEMINI_APP_URL,
   TabsError,
+  closeOwnTab,
   ensureGeminiTab,
+  getOwnedTabs,
   getTabState,
   isGeminiUrl,
   navigateTab,
+  openPoolTab,
 } from "./lib/tabs.js";
 
 // ---------------------------------------------------------------------------
@@ -141,15 +145,21 @@ const SESSION_TAB_KEY = "tab";
 const SETTINGS_DEFAULTS = Object.freeze({
   paused: false,
   defaultWaitMs: 180000,
-  settleMs: 1200,
+  settleMs: 250,
   surface: "chat",
   captureMedia: false,
+  maxConcurrentJobs: 3,
+  maxConcurrentLongJobs: 1,
 });
 
 const SETTINGS_LIMITS = Object.freeze({
   defaultWaitMs: Object.freeze({ min: 15000, max: 1800000 }),
-  settleMs: Object.freeze({ min: 300, max: 3000 }),
+  settleMs: Object.freeze({ min: 50, max: 3000 }),
+  maxConcurrentJobs: Object.freeze({ min: 1, max: 3 }),
+  maxConcurrentLongJobs: Object.freeze({ min: 1, max: 3 }),
 });
+
+const MAX_TAB_POOL_SIZE = 3;
 
 const SURFACE_VALUES = Object.freeze(["chat", "task", "auto"]);
 
@@ -276,10 +286,32 @@ let instanceId = null;
 
 /** All jobs of the current worker life, keyed by internal job id. */
 const jobs = new Map();
-/** FIFO ids of jobs waiting for the single execution slot. */
+/** FIFO ids of jobs waiting for an execution slot. */
 const queue = [];
-/** Internal id of the job holding the single slot, or null. */
+/**
+ * Active job slots, keyed by job id. Each active slot leases at most one owned
+ * Gemini tab. A released slot whose runner is still finishing tab work stays
+ * here until the runner exits so its tab is not reused under an in-flight GA_RUN.
+ */
+const activeSlots = new Map();
+/** Legacy compatibility alias: oldest active (non-released) job id, or null. */
 let activeJobId = null;
+
+/**
+ * Owned tab pool, keyed by tab id. One pool window holds up to
+ * MAX_TAB_POOL_SIZE tabs; each tab tracks its conversation for reply affinity.
+ */
+const tabPool = new Map();
+let poolWindowId = null;
+let poolGroupId = null;
+let poolPersistChain = Promise.resolve();
+let lastPersistedPool = "";
+/** Serializes pool selection/creation without serializing tab preparation. */
+let poolChain = Promise.resolve();
+/** Per-tab preparation chains; distinct tabs prepare concurrently. */
+const tabPrepareLocks = new Map();
+/** Weak cache so attachment persistability is checked once per array. */
+const persistableFilesCache = new WeakMap();
 
 /** Effective settings (defaults merged with storage.sync). */
 let settings = { ...SETTINGS_DEFAULTS };
@@ -315,12 +347,6 @@ const pendingTabWaits = new Map();
 const resultWaiters = new Map();
 /** Serializes queue mutation work (dispatch, cancel, finalize). */
 let dispatchChain = Promise.resolve();
-/**
- * Serializes tab preparation across dispatches. An orphaned preparation (from
- * a job cancelled mid-flight) must finish before the next job can navigate the
- * same tab, otherwise the next prompt could land in the old conversation.
- */
-let prepareChain = Promise.resolve();
 /** True while storage reconciliation runs; dispatch waits for it. */
 let reconciling = false;
 /** Backoff counter for native-bridge reconnects. */
@@ -724,8 +750,26 @@ async function initialize() {
         broadcast();
       }
     },
-    getInflight: () =>
-      [...jobs.values()].filter((rt) => !isTerminal(rt.machine.state)).map((rt) => rt.requestId),
+    getInflight: () => {
+      const ids = new Set();
+      for (const rt of jobs.values()) {
+        if (!rt.requestClosed && !isTerminal(rt.machine.state)) ids.add(rt.requestId);
+        if (
+          rt.approvalRequest &&
+          rt.approvalRequest.requestId &&
+          !rt.approvalRequest.responded &&
+          !rt.approvalRequest.cancelled
+        ) {
+          ids.add(rt.approvalRequest.requestId);
+        }
+      }
+      for (const waiters of resultWaiters.values()) {
+        for (const waiter of waiters) {
+          if (!waiter.settled && typeof waiter.requestId === "string") ids.add(waiter.requestId);
+        }
+      }
+      return [...ids];
+    },
   });
 
   if (!settings.paused) dispatchNext();
@@ -769,11 +813,7 @@ async function reconcileFromStorage() {
       }
     }
 
-    const sessionTab = await readSessionTab();
-    if (sessionTab !== null) {
-      if (Number.isInteger(sessionTab.tabId)) uiState.tabId = sessionTab.tabId;
-      if (Number.isInteger(sessionTab.groupId)) uiState.groupId = sessionTab.groupId;
-    }
+    await restoreTabPool();
     await refreshOwnedTab();
 
     for (const rt of [...jobs.values()].sort((a, b) => a.createdAt - b.createdAt)) {
@@ -798,7 +838,7 @@ async function reconcileFromStorage() {
         ["awaiting_start", "clicked", "already_running", "approved", "uncertain"].includes(rt.approval.state) &&
         (await tryReattachJob(rt))
       ) {
-        if (activeJobId === null) activeJobId = rt.id;
+        await adoptReattachedJob(rt);
         await armPersistedDeadline(rt);
         continue;
       }
@@ -816,7 +856,7 @@ async function reconcileFromStorage() {
       if (rt.runState === RUN_STATES.SENDING || rt.runState === RUN_STATES.ACCEPTED || rt.contentAccepted === true) {
         const reattached = await tryReattachJob(rt);
         if (reattached) {
-          if (activeJobId === null) activeJobId = rt.id;
+          await adoptReattachedJob(rt);
           await armPersistedDeadline(rt);
           continue;
         }
@@ -850,7 +890,7 @@ async function reconcileFromStorage() {
 
       const reattached = await tryReattachJob(rt);
       if (reattached) {
-        if (activeJobId === null) activeJobId = rt.id;
+        await adoptReattachedJob(rt);
         await armPersistedDeadline(rt);
         continue;
       }
@@ -885,6 +925,21 @@ async function reconcileFromStorage() {
 
 async function refreshOwnedTab() {
   try {
+    if (Number.isInteger(uiState.tabId) && tabPool.has(uiState.tabId)) {
+      const entry = tabPool.get(uiState.tabId);
+      const tab = await readTab(entry.tabId);
+      if (tab !== null) {
+        updatePoolEntryFromTab(tab, { groupId: entry.groupId });
+      } else {
+        tabPool.delete(entry.tabId);
+        syncActiveAlias();
+      }
+      return;
+    }
+    if (tabPool.size > 0) {
+      syncActiveAlias();
+      return;
+    }
     const snapshot = await getTabState({
       api,
       tabId: Number.isInteger(uiState.tabId) ? uiState.tabId : undefined,
@@ -917,7 +972,7 @@ async function tryReattachJob(rt) {
   );
   const health = isObject(response?.health) ? response.health : null;
   if (response?.ok === true && health !== null && health.activeJobId === rt.id) {
-    noteTabHealth(health);
+    noteTabHealth(rt.tabId, health);
     rt.contentAccepted = true;
     rt.runState = RUN_STATES.ACCEPTED;
     // Conservative write-ahead: the content job is live, so a click may
@@ -926,6 +981,33 @@ async function tryReattachJob(rt) {
     return true;
   }
   return false;
+}
+
+/** Rebuild a leased pool tab + active slot for a job reattached on wake. */
+async function adoptReattachedJob(rt) {
+  if (!Number.isInteger(rt.tabId)) return;
+  const tab = await readTab(rt.tabId);
+  if (tab !== null) {
+    const entry = registerTabPoolEntry(tab, { state: "busy", leaseJobId: rt.id });
+    if (entry && Number.isInteger(entry.groupId) && entry.groupId >= 0) {
+      poolGroupId = entry.groupId;
+    }
+    if (Number.isInteger(entry?.windowId)) poolWindowId = entry.windowId;
+  }
+  if (!activeSlots.has(rt.id)) {
+    activeSlots.set(rt.id, {
+      jobId: rt.id,
+      tabId: rt.tabId,
+      lane: jobIsLongRunning(rt) ? "long" : "short",
+      startedAt: rt.startedAt ?? now(),
+      phase: "running",
+      flowActive: false,
+      released: false,
+    });
+  }
+  rt.startedAt = rt.startedAt ?? now();
+  syncActiveAlias();
+  void persistPoolSession();
 }
 
 async function armPersistedDeadline(rt) {
@@ -1025,6 +1107,12 @@ function hydrateJob(record) {
 function normalizeSettings(raw) {
   const source = isObject(raw) ? raw : {};
   const limits = SETTINGS_LIMITS;
+  const maxConcurrentJobs = clampInteger(
+    source.maxConcurrentJobs ?? source.maxConcurrent,
+    limits.maxConcurrentJobs.min,
+    limits.maxConcurrentJobs.max,
+    SETTINGS_DEFAULTS.maxConcurrentJobs,
+  );
   return {
     paused: source.paused === true,
     defaultWaitMs: clampInteger(
@@ -1041,6 +1129,13 @@ function normalizeSettings(raw) {
     ),
     surface: SURFACE_VALUES.includes(source.surface) ? source.surface : SETTINGS_DEFAULTS.surface,
     captureMedia: source.captureMedia === true,
+    maxConcurrentJobs,
+    maxConcurrentLongJobs: clampInteger(
+      source.maxConcurrentLongJobs,
+      limits.maxConcurrentLongJobs.min,
+      maxConcurrentJobs,
+      Math.min(SETTINGS_DEFAULTS.maxConcurrentLongJobs, maxConcurrentJobs),
+    ),
   };
 }
 
@@ -1054,7 +1149,15 @@ function serializeSettings() {
 
 async function saveSettingsPatch(patch) {
   if (!isObject(patch)) return { ok: false, error: "invalid_settings" };
-  const merged = normalizeSettings({ ...settings, ...patch });
+  const normalizedPatch = { ...patch };
+  if (
+    normalizedPatch.maxConcurrent !== undefined &&
+    normalizedPatch.maxConcurrentJobs === undefined
+  ) {
+    normalizedPatch.maxConcurrentJobs = normalizedPatch.maxConcurrent;
+  }
+  delete normalizedPatch.maxConcurrent;
+  const merged = normalizeSettings({ ...settings, ...normalizedPatch });
   const previous = settings;
   const wasPaused = previous.paused;
   try {
@@ -1067,7 +1170,9 @@ async function saveSettingsPatch(patch) {
   }
   settings = merged;
   broadcast({ settingsChanged: true });
-  if (wasPaused && !settings.paused) dispatchNext();
+  if (!settings.paused) dispatchNext();
+  if (settings.maxConcurrentJobs < previous.maxConcurrentJobs) void shrinkIdlePoolTabs();
+  void wasPaused;
   return { ok: true, settings: serializeSettings(), state: snapshotState() };
 }
 
@@ -1090,9 +1195,36 @@ function jobSummary(rt) {
   };
 }
 
+function compareSlotOrder(a, b) {
+  const at = a.slot.startedAt ?? jobs.get(a.id)?.createdAt ?? 0;
+  const bt = b.slot.startedAt ?? jobs.get(b.id)?.createdAt ?? 0;
+  if (at !== bt) return at - bt;
+  const ac = jobs.get(a.id)?.createdAt ?? 0;
+  const bc = jobs.get(b.id)?.createdAt ?? 0;
+  if (ac !== bc) return ac - bc;
+  return String(a.id).localeCompare(String(b.id));
+}
+
+function activeSlotEntries({ includeReleased = false } = {}) {
+  const entries = [];
+  for (const [id, slot] of activeSlots) {
+    if (!includeReleased && slot.released) continue;
+    const rt = jobs.get(id);
+    if (!rt) continue;
+    entries.push({ id, rt, slot });
+  }
+  entries.sort(compareSlotOrder);
+  return entries;
+}
+
+function activeJobAlias() {
+  return activeSlotEntries()[0]?.id ?? null;
+}
+
 function activeJobSummary() {
-  if (activeJobId === null) return null;
-  const rt = jobs.get(activeJobId);
+  const alias = activeJobAlias();
+  if (alias === null) return null;
+  const rt = jobs.get(alias);
   return rt ? jobSummary(rt) : null;
 }
 
@@ -1105,6 +1237,12 @@ function snapshotState() {
       : uiState.geminiStatus === "ready"
         ? "signed_in"
         : "unknown";
+  const activeEntries = activeSlotEntries();
+  const activeJobs = activeEntries.map(({ id, rt, slot }) => ({
+    ...jobSummary(rt),
+    tabId: Number.isInteger(slot.tabId) ? slot.tabId : undefined,
+    lane: slot.lane,
+  }));
   return {
     bridge: {
       connected: bridgeConnected,
@@ -1117,17 +1255,27 @@ function snapshotState() {
       groupId: Number.isInteger(uiState.groupId) ? uiState.groupId : undefined,
       tabId: Number.isInteger(uiState.tabId) ? uiState.tabId : undefined,
     },
+    tabs: [...tabPool.values()].map((entry) => ({
+      tabId: entry.tabId,
+      windowId: entry.windowId ?? undefined,
+      groupId: Number.isInteger(entry.groupId) ? entry.groupId : undefined,
+      url: entry.url ?? undefined,
+      conversationId: entry.conversationId ?? undefined,
+      state: entry.state,
+      leaseJobId: entry.leaseJobId ?? undefined,
+    })),
     gemini: { status: uiState.geminiStatus },
     queue: queue
       .map((id) => jobs.get(id))
       .filter((rt) => rt !== undefined)
       .map(jobSummary),
-    activeJob: activeJobSummary(),
+    activeJob: activeJobs[0] ?? null,
+    activeJobs,
     paused: settings.paused,
     lastResult: uiState.lastResult,
     settings: serializeSettings(),
     capabilities: { taskAvailable: uiState.taskAvailable === true },
-    counts: { queued: queue.length, active: activeJobId === null ? 0 : 1, done: counts.done },
+    counts: { queued: queue.length, active: activeJobs.length, done: counts.done },
     // Flat aliases consumed by the options page; the canonical fields above
     // are what the popup and side panel render.
     bridgeConnected,
@@ -1202,39 +1350,95 @@ function updateLastResult(rt) {
   };
 }
 
-function updateTabState(tab) {
-  if (!isObject(tab)) return;
-  if (Number.isInteger(tab.id)) uiState.tabId = tab.id;
-  if (Number.isInteger(tab.groupId) && tab.groupId >= 0) uiState.groupId = tab.groupId;
-  if (typeof tab.url === "string") {
-    uiState.url = tab.url;
-    updateGeminiStatusFromUrl(tab.url);
-  }
+function geminiStatusForUrl(url) {
+  if (typeof url !== "string" || url.length === 0) return "unknown";
+  if (/\/sorry\/|captcha/i.test(url)) return "captcha_required";
+  if (/accounts\.google\.com|serviceLogin|\/signin/i.test(url)) return "login_required";
+  return isGeminiUrl(url) ? "ready" : "unknown";
 }
 
 function updateGeminiStatusFromUrl(url) {
-  if (typeof url !== "string" || url.length === 0) {
-    uiState.geminiStatus = "unknown";
-    return;
-  }
-  if (/\/sorry\/|captcha/i.test(url)) {
-    uiState.geminiStatus = "captcha_required";
-    return;
-  }
-  if (/accounts\.google\.com|serviceLogin|\/signin/i.test(url)) {
-    uiState.geminiStatus = "login_required";
-    return;
-  }
-  uiState.geminiStatus = isGeminiUrl(url) ? "ready" : "unknown";
+  uiState.geminiStatus = geminiStatusForUrl(url);
 }
 
-/** Fold a content-script GA_PING health payload into the UI capability flags. */
-function noteTabHealth(health) {
+function registerTabPoolEntry(tab, overrides = {}) {
+  if (!isObject(tab) || !Number.isInteger(tab.id) || tab.id < 0) return null;
+  let entry = tabPool.get(tab.id);
+  if (!entry) {
+    entry = {
+      tabId: tab.id,
+      windowId: Number.isInteger(tab.windowId) ? tab.windowId : null,
+      groupId: Number.isInteger(tab.groupId) && tab.groupId >= 0 ? tab.groupId : null,
+      url: typeof tab.url === "string" ? tab.url : null,
+      conversationId: conversationIdFromUrl(tab.url),
+      geminiStatus: geminiStatusForUrl(tab.url),
+      taskAvailable: null,
+      leaseJobId: null,
+      state: "idle",
+      lastUsedAt: now(),
+    };
+    tabPool.set(tab.id, entry);
+  }
+  return updatePoolEntryFromTab(tab, overrides, entry);
+}
+
+function updatePoolEntryFromTab(tab, overrides = {}, existing = null) {
+  if (!isObject(tab) || !Number.isInteger(tab.id) || tab.id < 0) return existing;
+  const entry = existing ?? registerTabPoolEntry(tab);
+  if (!entry) return null;
+  if (Number.isInteger(tab.windowId)) entry.windowId = tab.windowId;
+  if (Number.isInteger(tab.groupId) && tab.groupId >= 0) entry.groupId = tab.groupId;
+  if (Number.isInteger(overrides.groupId) && overrides.groupId >= 0) entry.groupId = overrides.groupId;
+  if (typeof tab.url === "string") {
+    entry.url = tab.url;
+    entry.conversationId = conversationIdFromUrl(tab.url);
+    entry.geminiStatus = geminiStatusForUrl(tab.url);
+  }
+  if (overrides.conversationId !== undefined) entry.conversationId = overrides.conversationId;
+  if (overrides.state !== undefined) entry.state = overrides.state;
+  if (overrides.leaseJobId !== undefined) entry.leaseJobId = overrides.leaseJobId;
+  if (overrides.url !== undefined) entry.url = overrides.url;
+  if (tab.id === uiState.tabId || uiState.tabId === null) {
+    if (uiState.tabId === null) uiState.tabId = tab.id;
+    if (Number.isInteger(entry.groupId)) uiState.groupId = entry.groupId;
+    if (typeof entry.url === "string") {
+      uiState.url = entry.url;
+      updateGeminiStatusFromUrl(entry.url);
+    }
+  }
+  return entry;
+}
+
+function updateTabState(tab, overrides = {}) {
+  if (!isObject(tab)) return null;
+  const entry = registerTabPoolEntry(tab, overrides);
+  if (entry && Number.isInteger(entry.windowId)) poolWindowId = entry.windowId;
+  if (entry && Number.isInteger(entry.groupId) && entry.groupId >= 0) poolGroupId = entry.groupId;
+  return entry;
+}
+
+/** Fold a content-script GA_PING health payload into this tab's state. */
+function noteTabHealth(tabId, health) {
   if (!isObject(health)) return;
-  if (typeof health.taskAvailable === "boolean") uiState.taskAvailable = health.taskAvailable;
-  if (typeof health.url === "string" && health.url.length > 0) {
-    uiState.url = health.url;
-    updateGeminiStatusFromUrl(health.url);
+  const entry = Number.isInteger(tabId) ? tabPool.get(tabId) ?? null : null;
+  if (entry && typeof health.url === "string" && health.url.length > 0) {
+    entry.url = health.url;
+    entry.conversationId = conversationIdFromUrl(health.url);
+    entry.geminiStatus = geminiStatusForUrl(health.url);
+  }
+  if (entry && typeof health.taskAvailable === "boolean") entry.taskAvailable = health.taskAvailable;
+  if (Number.isInteger(tabId) && tabId === uiState.tabId) {
+    if (typeof health.taskAvailable === "boolean") uiState.taskAvailable = health.taskAvailable;
+    if (typeof health.url === "string" && health.url.length > 0) {
+      uiState.url = health.url;
+      updateGeminiStatusFromUrl(health.url);
+    }
+  } else if (entry === null && Number.isInteger(tabId) && tabId === uiState.tabId) {
+    if (typeof health.taskAvailable === "boolean") uiState.taskAvailable = health.taskAvailable;
+    if (typeof health.url === "string" && health.url.length > 0) {
+      uiState.url = health.url;
+      updateGeminiStatusFromUrl(health.url);
+    }
   }
 }
 
@@ -1243,6 +1447,15 @@ function noteTabHealth(health) {
 // ---------------------------------------------------------------------------
 
 function jobRecord(rt) {
+  const rawFiles = persistableFiles(rt.rawFiles);
+  // Store attachment bytes once: when rawFiles carries them, strip the same
+  // array from params so the record does not serialize every base64 payload
+  // twice on each snapshot.
+  let params = rt.params;
+  if (rawFiles.length > 0 && isObject(rt.params)) {
+    const { files: _files, attachments: _attachments, ...rest } = rt.params;
+    params = rest;
+  }
   return {
     id: rt.id,
     requestId: rt.requestId,
@@ -1251,8 +1464,8 @@ function jobRecord(rt) {
     method: rt.method,
     surface: rt.surface,
     mode: rt.mode,
-    params: rt.params,
-    rawFiles: persistableFiles(rt.rawFiles),
+    params,
+    rawFiles,
     promptHash: rt.promptHash,
     promptPreview: rt.promptPreview,
     createdAt: rt.createdAt,
@@ -1282,17 +1495,22 @@ function jobRecord(rt) {
 /**
  * Attachments are base64 and can be huge. Persist them only while the record
  * stays small enough for storage.local; otherwise the job survives a restart
- * without them (they are never re-sent anyway).
+ * without them (they are never re-sent anyway). The serialized size is
+ * cached per array because the same array is snapshotted several times before
+ * GA_RUN releases it.
  */
 function persistableFiles(files) {
   if (!Array.isArray(files) || files.length === 0) return [];
+  if (persistableFilesCache.has(files)) return persistableFilesCache.get(files);
+  let out = [];
   try {
     const text = JSON.stringify(files);
-    if (typeof text !== "string" || text.length > 512 * 1024) return [];
-    return files;
+    if (typeof text === "string" && text.length <= 512 * 1024) out = files;
   } catch {
-    return [];
+    out = [];
   }
+  persistableFilesCache.set(files, out);
+  return out;
 }
 
 async function persistJob(rt) {
@@ -1336,16 +1554,279 @@ async function readSessionTab() {
   }
 }
 
-async function persistSessionTab({ tabId, groupId, windowId }) {
-  try {
-    await store.setSessionState(SESSION_TAB_KEY, {
-      tabId: Number.isInteger(tabId) ? tabId : null,
-      groupId: Number.isInteger(groupId) ? groupId : null,
-      windowId: Number.isInteger(windowId) ? windowId : null,
-    });
-  } catch {
-    // storage.session may be unavailable (older engine); ids stay in memory.
+function poolSessionRecord() {
+  const tabs = [...tabPool.values()]
+    .filter((entry) => Number.isInteger(entry.tabId))
+    .map((entry) => ({
+      tabId: entry.tabId,
+      windowId: Number.isInteger(entry.windowId) ? entry.windowId : null,
+      groupId: Number.isInteger(entry.groupId) ? entry.groupId : null,
+      conversationId: entry.conversationId ?? null,
+      url: typeof entry.url === "string" ? entry.url : null,
+    }));
+  const primary =
+    (Number.isInteger(uiState.tabId) && tabPool.has(uiState.tabId) ? tabPool.get(uiState.tabId) : null) ??
+    tabPool.values().next().value ??
+    null;
+  return {
+    tabId: primary ? primary.tabId : null,
+    groupId: Number.isInteger(primary?.groupId) ? primary.groupId : Number.isInteger(poolGroupId) ? poolGroupId : null,
+    windowId: Number.isInteger(poolWindowId)
+      ? poolWindowId
+      : Number.isInteger(primary?.windowId)
+        ? primary.windowId
+        : null,
+    tabs,
+  };
+}
+
+/** Persist the owned tab pool only when its serialized shape changed. */
+function persistPoolSession({ force = false } = {}) {
+  if (store === null) return Promise.resolve();
+  const record = poolSessionRecord();
+  if (record.tabs.length === 0 && !force) {
+    if (lastPersistedPool === "") return Promise.resolve();
+    lastPersistedPool = "";
+    poolPersistChain = poolPersistChain
+      .then(() => store.deleteSessionState(SESSION_TAB_KEY))
+      .catch(() => {});
+    return poolPersistChain;
   }
+  let json = "";
+  try {
+    json = JSON.stringify(record);
+  } catch {
+    return Promise.resolve();
+  }
+  if (!force && json === lastPersistedPool) return Promise.resolve();
+  lastPersistedPool = json;
+  poolPersistChain = poolPersistChain
+    .then(() => store.setSessionState(SESSION_TAB_KEY, record))
+    .catch(() => {
+      lastPersistedPool = "";
+    });
+  return poolPersistChain;
+}
+
+/** Compatibility wrapper for callers that lease/register one tab. */
+async function persistSessionTab({ tabId, groupId, windowId } = {}) {
+  if (Number.isInteger(tabId) && tabPool.has(tabId)) {
+    const entry = tabPool.get(tabId);
+    if (Number.isInteger(groupId) && groupId >= 0) entry.groupId = groupId;
+    if (Number.isInteger(windowId)) entry.windowId = windowId;
+  }
+  await persistPoolSession();
+}
+
+async function restoreTabPool() {
+  const session = await readSessionTab();
+  let owned = [];
+  try {
+    owned = await getOwnedTabs({ api });
+  } catch (error) {
+    recordError(error);
+  }
+  const geminiOwned = owned.filter((tab) => isObject(tab) && Number.isInteger(tab.id) && isGeminiUrl(tab.url));
+  const sessionWindowId = Number.isInteger(session?.windowId) ? session.windowId : null;
+  let chosenWindow = null;
+  if (sessionWindowId !== null && geminiOwned.some((tab) => tab.windowId === sessionWindowId)) {
+    chosenWindow = sessionWindowId;
+  } else if (geminiOwned.length > 0) {
+    chosenWindow = Number.isInteger(geminiOwned[0].windowId) ? geminiOwned[0].windowId : null;
+  }
+  const savedById = new Map();
+  for (const item of Array.isArray(session?.tabs) ? session.tabs : []) {
+    if (isObject(item) && Number.isInteger(item.tabId)) savedById.set(item.tabId, item);
+  }
+  for (const tab of geminiOwned) {
+    if (chosenWindow !== null && tab.windowId !== chosenWindow) continue;
+    if (tabPool.size >= MAX_TAB_POOL_SIZE) break;
+    const saved = savedById.get(tab.id) ?? null;
+    const entry = registerTabPoolEntry(tab, {
+      state: "idle",
+      leaseJobId: null,
+      conversationId:
+        typeof saved?.conversationId === "string"
+          ? saved.conversationId
+          : conversationIdFromUrl(tab.url),
+    });
+    if (entry && Number.isInteger(entry.windowId)) poolWindowId = entry.windowId;
+    if (entry && Number.isInteger(entry.groupId) && entry.groupId >= 0) poolGroupId = entry.groupId;
+  }
+  if (Number.isInteger(session?.groupId) && session.groupId >= 0 && poolGroupId === null) {
+    poolGroupId = session.groupId;
+  }
+  if (Number.isInteger(session?.tabId) && tabPool.has(session.tabId)) {
+    uiState.tabId = session.tabId;
+  }
+  syncActiveAlias();
+}
+
+// ---------------------------------------------------------------------------
+// Slot / tab-pool helpers
+// ---------------------------------------------------------------------------
+
+function slotIsActive(rt) {
+  if (!rt) return false;
+  const slot = activeSlots.get(rt.id);
+  return Boolean(slot && !slot.released);
+}
+
+function effectiveLongJobLimit() {
+  const total = Math.max(1, settings.maxConcurrentJobs | 0);
+  if (total <= 1) return 1;
+  const configured = Math.max(1, settings.maxConcurrentLongJobs | 0);
+  return Math.max(1, Math.min(configured, total - 1));
+}
+
+function isLongJob(rt) {
+  return jobIsLongRunning(rt) || rt.method === "task";
+}
+
+function pickIdlePoolTab(rt) {
+  const idle = [];
+  for (const entry of tabPool.values()) {
+    if (!Number.isInteger(entry.tabId)) continue;
+    if (entry.leaseJobId !== null) continue;
+    if (entry.state !== "idle") continue;
+    idle.push(entry);
+  }
+  if (idle.length === 0) return null;
+  const wantedConversation =
+    rt.method === "reply" && typeof rt.machine?.conversationId === "string"
+      ? rt.machine.conversationId
+      : null;
+  if (wantedConversation !== null) {
+    const affinity = idle.find(
+      (entry) =>
+        entry.conversationId === wantedConversation ||
+        (typeof entry.url === "string" && entry.url.includes(`/app/${wantedConversation}`)),
+    );
+    if (affinity) return affinity;
+  }
+  idle.sort((a, b) => {
+    if (wantedConversation === null) {
+      const aRoot = isAppRoot(a.url) ? 0 : 1;
+      const bRoot = isAppRoot(b.url) ? 0 : 1;
+      if (aRoot !== bRoot) return aRoot - bRoot;
+    }
+    const at = a.lastUsedAt ?? 0;
+    const bt = b.lastUsedAt ?? 0;
+    if (at !== bt) return at - bt;
+    return a.tabId - b.tabId;
+  });
+  return idle[0] ?? null;
+}
+
+function enqueuePoolOp(fn) {
+  const run = () => Promise.resolve().then(fn);
+  const next = poolChain.then(run, run);
+  poolChain = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
+function syncActiveAlias() {
+  const best = activeSlotEntries()[0] ?? null;
+  activeJobId = best ? best.id : null;
+  let primaryTabId = null;
+  if (best && Number.isInteger(best.slot.tabId) && tabPool.has(best.slot.tabId)) {
+    primaryTabId = best.slot.tabId;
+  }
+  if (primaryTabId === null && Number.isInteger(uiState.tabId) && tabPool.has(uiState.tabId)) {
+    primaryTabId = uiState.tabId;
+  }
+  if (primaryTabId === null) {
+    for (const entry of tabPool.values()) {
+      if (Number.isInteger(entry.tabId)) {
+        primaryTabId = entry.tabId;
+        break;
+      }
+    }
+  }
+  if (primaryTabId !== null) {
+    const entry = tabPool.get(primaryTabId);
+    uiState.tabId = primaryTabId;
+    uiState.groupId = Number.isInteger(entry?.groupId) ? entry.groupId : uiState.groupId;
+    uiState.url = typeof entry?.url === "string" ? entry.url : uiState.url;
+    updateGeminiStatusFromUrl(uiState.url);
+  } else if (activeSlots.size === 0) {
+    uiState.tabId = null;
+    uiState.groupId = null;
+    uiState.url = null;
+    uiState.geminiStatus = "unknown";
+  }
+}
+
+function freeTabLease(tabId, jobId) {
+  if (!Number.isInteger(tabId)) return;
+  const entry = tabPool.get(tabId);
+  if (!entry) return;
+  if (entry.leaseJobId !== null && jobId !== undefined && entry.leaseJobId !== jobId) return;
+  entry.leaseJobId = null;
+  entry.state = "idle";
+  entry.lastUsedAt = now();
+  void persistPoolSession();
+}
+
+/**
+ * Release one job's active slot (and tab lease). If the job's runner is still
+ * inside tab preparation / GA_RUN / approval, keep the slot as a capacity
+ * placeholder and drain the tab until that flow exits; the runner's finally
+ * clears both. `quarantine` keeps the slot for an ambiguous job.
+ */
+function releaseJobSlot(rt, { quarantine = false } = {}) {
+  const slot = activeSlots.get(rt.id);
+  if (!slot) {
+    syncActiveAlias();
+    if (!settings.paused) dispatchNext();
+    return;
+  }
+  if (quarantine) {
+    syncActiveAlias();
+    return;
+  }
+  slot.released = true;
+  if (!slot.flowActive) {
+    activeSlots.delete(rt.id);
+    if (Number.isInteger(slot.tabId)) {
+      const entry = tabPool.get(slot.tabId);
+      if (entry && rt.machine?.conversationId) entry.conversationId = rt.machine.conversationId;
+      freeTabLease(slot.tabId, rt.id);
+    }
+    syncActiveAlias();
+    if (!settings.paused) dispatchNext();
+    void shrinkIdlePoolTabs();
+  } else {
+    syncActiveAlias();
+  }
+}
+
+async function shrinkIdlePoolTabs() {
+  const maxTabs = Math.max(1, Math.min(MAX_TAB_POOL_SIZE, settings.maxConcurrentJobs | 0));
+  const idle = [...tabPool.values()]
+    .filter((entry) => entry.leaseJobId === null && entry.state === "idle")
+    .sort((a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0));
+  let excess = tabPool.size - maxTabs;
+  while (excess > 0 && idle.length > 0) {
+    const entry = idle.shift();
+    if (!entry || entry.leaseJobId !== null) continue;
+    tabPool.delete(entry.tabId);
+    excess -= 1;
+    try {
+      await closeOwnTab({ api, tabId: entry.tabId, windowId: entry.windowId });
+    } catch {
+      // The tab may already be gone; pool state is already updated.
+    }
+  }
+  if (excess > 0 || tabPool.size === 0) {
+    syncActiveAlias();
+  } else {
+    syncActiveAlias();
+  }
+  void persistPoolSession();
 }
 
 async function persistConversations() {
@@ -1609,7 +2090,7 @@ async function expireJobInternal(jobId, kind) {
     return;
   }
 
-  const wasActive = activeJobId === rt.id;
+  const wasActive = slotIsActive(rt);
   await queueJobEvent(rt, { type: "deadline", expired: true, reason: kind });
 
   const stateAfter = rt.machine.state;
@@ -1619,7 +2100,7 @@ async function expireJobInternal(jobId, kind) {
     await sendTabCancel(rt, `deadline:${kind}`);
   }
   if (wasActive && rt.machine.state === "ambiguous") {
-    // Keep the single slot until the ambiguous window reconciles.
+    // Keep this job's slot quarantined until the ambiguous window reconciles.
     broadcast();
   }
 }
@@ -1788,34 +2269,20 @@ function waitForTabComplete(tabId, timeoutMs) {
   });
 }
 
-async function prepareTab(rt) {
-  const sessionTab = await readSessionTab();
+async function prepareTab(rt, slot) {
+  const tabId = Number.isInteger(slot?.tabId) ? slot.tabId : rt.tabId;
+  if (!Number.isInteger(tabId)) throw new BackgroundError("tab_missing", "no Gemini tab leased");
   if (!stillActive(rt)) return null;
-  let ensured;
-  try {
-    ensured = await ensureGeminiTab({
-      api,
-      tabId: sessionTab?.tabId ?? (Number.isInteger(uiState.tabId) ? uiState.tabId : undefined),
-      groupId: sessionTab?.groupId ?? (Number.isInteger(uiState.groupId) ? uiState.groupId : undefined),
-      createIfMissing: true,
-    });
-  } catch (error) {
-    const code = error instanceof TabsError ? error.code : "tab_missing";
-    throw new BackgroundError(code, errorText(error));
+  let tab = await readTab(tabId);
+  if (tab === null) {
+    if (tabPool.get(tabId)?.leaseJobId === rt.id) tabPool.delete(tabId);
+    throw new BackgroundError("tab_missing", "the Gemini tab was closed");
   }
-  if (!ensured || !isObject(ensured.tab) || !Number.isInteger(ensured.tab.id)) {
-    throw new BackgroundError("tab_missing", "could not open the Gemini tab");
+  const entry = tabPool.get(tabId) ?? registerTabPoolEntry(tab);
+  if (entry) {
+    if (Number.isInteger(tab.windowId)) entry.windowId = tab.windowId;
+    if (Number.isInteger(tab.groupId) && tab.groupId >= 0) entry.groupId = tab.groupId;
   }
-  // A cancel during tab creation must not let this orphaned dispatch navigate
-  // the tab under the next job.
-  if (!stillActive(rt)) return null;
-
-  let tab = ensured.tab;
-  uiState.tabId = tab.id;
-  uiState.groupId = Number.isInteger(ensured.groupId) ? ensured.groupId : uiState.groupId;
-  uiState.url = typeof tab.url === "string" ? tab.url : uiState.url;
-  updateGeminiStatusFromUrl(uiState.url);
-  await persistSessionTab({ tabId: tab.id, groupId: ensured.groupId, windowId: ensured.windowId });
   if (!stillActive(rt)) return null;
 
   let targetUrl = null;
@@ -1850,13 +2317,17 @@ async function prepareTab(rt) {
   if (!stillActive(rt)) return null;
 
   const fresh = (await readTab(tab.id)) ?? tab;
-  updateTabState(fresh);
+  updateTabState(fresh, {
+    conversationId: rt.method === "reply" ? rt.machine.conversationId : undefined,
+  });
   if (!isGeminiUrl(fresh.url)) {
-    updateGeminiStatusFromUrl(fresh.url);
-    const code = uiState.geminiStatus === "captcha_required" ? "captcha_required" : "login_required";
+    const status = geminiStatusForUrl(fresh.url);
+    if (entry) entry.geminiStatus = status;
+    if (fresh.id === uiState.tabId) uiState.geminiStatus = status;
+    const code = status === "captcha_required" ? "captcha_required" : "login_required";
     throw new BackgroundError(code, `Gemini tab shows ${shortUrl(fresh.url) || "another page"}`);
   }
-  uiState.geminiStatus = "ready";
+  if (entry) entry.geminiStatus = "ready";
   // Probe health once before the run: it reports whether the Task toggle and
   // composer actually exist on this page (capability flags are never assumed).
   const health = await tabSend(
@@ -1864,7 +2335,8 @@ async function prepareTab(rt) {
     { type: "GA_PING" },
     { name: `ping:${rt.id}:prepare`, timeoutMs: TAB_PING_TIMEOUT_MS },
   );
-  if (health?.ok === true) noteTabHealth(health.health);
+  if (health?.ok === true) noteTabHealth(fresh.id, health.health);
+  await persistPoolSession();
   broadcast();
   return fresh;
 }
@@ -1884,6 +2356,15 @@ function buildRunMessage(rt) {
     // Extraction cap, not the preview cap: the preview is applied when the
     // result envelope is built, and the full answer is paged from the payload.
     maxAnswerBytes: MAX_EXTRACT_BYTES,
+    // Options -> background -> content per job. Clamp again so a stale or
+    // malformed persisted setting can never push the content driver out of
+    // its own accepted range.
+    settleMs: clampInteger(
+      settings.settleMs,
+      SETTINGS_LIMITS.settleMs.min,
+      SETTINGS_LIMITS.settleMs.max,
+      SETTINGS_DEFAULTS.settleMs,
+    ),
   };
   if (Array.isArray(rt.params.tools) && rt.params.tools.length > 0) {
     params.tools = rt.params.tools.slice(0, 8);
@@ -1986,14 +2467,30 @@ async function sendTabCancel(rt, reason) {
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch: the single execution slot
+// Dispatch: bounded concurrent slots over a leased tab pool
 // ---------------------------------------------------------------------------
+
+function serializePrepareForTab(tabId, fn) {
+  const key = Number.isInteger(tabId) ? tabId : 0;
+  const previous = tabPrepareLocks.get(key) ?? Promise.resolve();
+  const run = () => Promise.resolve().then(fn);
+  const next = previous.then(run, run);
+  const settled = next.then(
+    () => {},
+    () => {},
+  );
+  tabPrepareLocks.set(key, settled);
+  settled.then(() => {
+    if (tabPrepareLocks.get(key) === settled) tabPrepareLocks.delete(key);
+  });
+  return next;
+}
 
 function dispatchNext() {
   dispatchChain = dispatchChain
     .then(
-      () => dispatchNextInner(),
-      () => dispatchNextInner(),
+      () => dispatchFill(),
+      () => dispatchFill(),
     )
     .catch((error) => {
       recordError(error);
@@ -2001,115 +2498,342 @@ function dispatchNext() {
   return dispatchChain;
 }
 
-function serializePrepare(fn) {
-  const run = () => Promise.resolve().then(fn);
-  const next = prepareChain.then(run, run);
-  prepareChain = next.then(
-    () => {},
-    () => {},
-  );
-  return next;
+function conversationLockedFor(rt) {
+  const cid = rt.machine?.conversationId;
+  if (typeof cid !== "string" || cid.length === 0) return false;
+  for (const { id, rt: other } of activeSlotEntries({ includeReleased: false })) {
+    if (id === rt.id) continue;
+    if (other.machine?.conversationId === cid) return true;
+  }
+  // Also honor a leased tab whose URL/conversation affinity is already on
+  // this conversation even if the other job has not persisted its id yet.
+  for (const entry of tabPool.values()) {
+    if (entry.leaseJobId === null || entry.leaseJobId === rt.id) continue;
+    if (entry.conversationId === cid) return true;
+    if (typeof entry.url === "string" && entry.url.includes(`/app/${cid}`)) return true;
+  }
+  return false;
 }
 
-async function dispatchNextInner() {
+function laneBlocked(rt) {
+  if (conversationLockedFor(rt)) return true;
+  if (rt.params?.captureMedia === true) {
+    for (const { rt: other } of activeSlotEntries({ includeReleased: false })) {
+      if (other.params?.captureMedia === true) return true;
+    }
+  }
+  if (isLongJob(rt)) {
+    let longActive = 0;
+    for (const { rt: other } of activeSlotEntries({ includeReleased: false })) {
+      if (isLongJob(other)) longActive += 1;
+    }
+    if (longActive >= effectiveLongJobLimit()) return true;
+  }
+  return false;
+}
+
+async function dispatchFill() {
   await ensureReady();
   if (reconciling) return;
-  if (settings.paused || activeJobId !== null || queue.length === 0) return;
-
-  const jobId = queue.shift();
-  const rt = jobs.get(jobId);
-  if (
-    !rt ||
-    rt.finalized ||
-    isTerminal(rt.machine.state) ||
-    (ATTENTION_STATES.has(rt.machine.state) && !rt.approvalRequest)
-  ) {
-    return dispatchNextInner();
-  }
-
-  activeJobId = rt.id;
-  rt.startedAt = rt.startedAt ?? now();
-
-  // An approval request reattaches to the existing job: no GA_RUN, no submit
-  // intent, no attempt increment. The reducer state is only advanced after
-  // the page click is acknowledged.
-  if (rt.approvalRequest) {
-    broadcast();
-    try {
-      await runApproval(rt);
-    } catch (error) {
-      await failApprovalRequest(rt, error);
+  if (settings.paused) return;
+  const limit = Math.max(1, Math.min(MAX_TAB_POOL_SIZE, settings.maxConcurrentJobs | 0));
+  while (activeSlots.size < limit) {
+    let chosenIndex = -1;
+    for (let i = 0; i < queue.length; i += 1) {
+      const id = queue[i];
+      const rt = jobs.get(id);
+      if (
+        !rt ||
+        rt.finalized ||
+        isTerminal(rt.machine.state) ||
+        (ATTENTION_STATES.has(rt.machine.state) && !rt.approvalRequest)
+      ) {
+        queue.splice(i, 1);
+        i -= 1;
+        continue;
+      }
+      if (activeSlots.has(id)) {
+        queue.splice(i, 1);
+        i -= 1;
+        continue;
+      }
+      if (laneBlocked(rt)) continue;
+      chosenIndex = i;
+      break;
     }
-    return;
+    if (chosenIndex < 0) return;
+    const jobId = queue.splice(chosenIndex, 1)[0];
+    const rt = jobs.get(jobId);
+    if (!rt) continue;
+    const slot = {
+      jobId: rt.id,
+      tabId: null,
+      lane: isLongJob(rt) ? "long" : "short",
+      startedAt: now(),
+      phase: "allocating",
+      flowActive: false,
+      released: false,
+    };
+    activeSlots.set(rt.id, slot);
+    rt.startedAt = rt.startedAt ?? now();
+    // Claim an idle tab synchronously so two slots never pick the same tab.
+    const preferred = pickIdlePoolTab(rt);
+    if (preferred) {
+      preferred.leaseJobId = rt.id;
+      preferred.state = "busy";
+      preferred.lastUsedAt = now();
+      slot.tabId = preferred.tabId;
+      rt.tabId = preferred.tabId;
+    }
+    syncActiveAlias();
+    broadcast();
+    void runAssignedJob(rt, slot).catch(async (error) => {
+      recordError(error);
+      if (stillActive(rt)) {
+        await queueJobEvent(rt, {
+          type: "fail",
+          code: mapErrorCode(error instanceof BackgroundError ? error.code : "internal_error"),
+          definitive: true,
+          reason: errorText(error),
+        }).catch(recordError);
+      }
+    });
   }
+}
 
-  if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
-  rt.runState = RUN_STATES.PREPARED;
-  await persistJob(rt);
-  broadcast();
-
-  // Until SUBMIT_INTENT is persisted, a watchdog expiry is a definitive
-  // timeout (the content script cannot have clicked send yet). Preparation
-  // (editor, surface, attachments) gets a longer bounded window than the
-  // post-click acceptance window.
-  armJobDeadline(rt, "input", PRE_SUBMIT_TIMEOUT_MS);
-
+// Must be called inside an enqueuePoolOp section (serialized pool mutation).
+async function allocatePoolTabEntry(rt) {
+  if (!stillActive(rt)) return null;
+  let opened = null;
   try {
-    // Bound the tab work: a stuck browser API must not wedge the dispatch
-    // chain forever. No GA_RUN has been sent, so a timeout is definitive.
-    const tabOutcome = await withWatchdogDeadline(
-      serializePrepare(() => prepareTab(rt)),
-      `job:${rt.id}:tab`,
-      TIMEOUTS.input,
-    );
-    if (tabOutcome.timedOut) {
-      if (!stillActive(rt)) return;
-      await queueJobEvent(rt, {
-        type: "fail",
-        code: "timeout",
-        definitive: true,
-        reason: "tab_prepare_timeout",
+    opened = await openPoolTab({
+      api,
+      windowId: poolWindowId,
+      groupId: poolGroupId,
+      url: GEMINI_APP_URL,
+    });
+  } catch (error) {
+    // If the pool window could not be created, fall back to the single-tab
+    // ensure helper; register it so the scheduler still has a real tab.
+    try {
+      const ensured = await ensureGeminiTab({
+        api,
+        tabId: Number.isInteger(uiState.tabId) ? uiState.tabId : undefined,
+        groupId: Number.isInteger(poolGroupId) ? poolGroupId : undefined,
+        createIfMissing: true,
       });
+      if (ensured?.tab) {
+        opened = {
+          tab: ensured.tab,
+          windowId: ensured.windowId,
+          groupId: ensured.groupId,
+          created: true,
+        };
+      }
+    } catch (fallbackError) {
+      const code = fallbackError instanceof TabsError ? fallbackError.code : "tab_missing";
+      throw new BackgroundError(code, errorText(fallbackError));
+    }
+  }
+  if (!opened || !isObject(opened.tab) || !Number.isInteger(opened.tab.id)) {
+    throw new BackgroundError("tab_missing", "could not open a Gemini tab");
+  }
+  if (Number.isInteger(opened.windowId)) poolWindowId = opened.windowId;
+  if (Number.isInteger(opened.groupId) && opened.groupId >= 0) poolGroupId = opened.groupId;
+  const entry = registerTabPoolEntry(opened.tab, {
+    groupId: opened.groupId,
+    state: "busy",
+    leaseJobId: rt.id,
+  });
+  if (!entry) throw new BackgroundError("tab_missing", "could not register the Gemini tab");
+  if (tabPool.size > MAX_TAB_POOL_SIZE) shrinkIdlePoolTabsSoon();
+  return entry;
+}
+
+let shrinkTimer = null;
+function shrinkIdlePoolTabsSoon() {
+  if (shrinkTimer !== null) return;
+  shrinkTimer = scheduleSoftTimer(250, () => {
+    shrinkTimer = null;
+    void shrinkIdlePoolTabs().catch(recordError);
+  });
+}
+
+async function assignTabForSlot(rt, slot) {
+  if (!stillActive(rt) || slot.released) return null;
+  if (slot.tabId !== null) {
+    const entry = tabPool.get(slot.tabId);
+    if (entry) {
+      entry.leaseJobId = rt.id;
+      entry.state = "busy";
+      rt.tabId = entry.tabId;
+      syncActiveAlias();
+      return entry;
+    }
+    slot.tabId = null;
+  }
+  return enqueuePoolOp(async () => {
+    if (!stillActive(rt) || slot.released) return null;
+    if (slot.tabId !== null) {
+      const existing = tabPool.get(slot.tabId);
+      if (existing) return existing;
+      slot.tabId = null;
+    }
+    let entry = pickIdlePoolTab(rt);
+    if (!entry) {
+      try {
+        entry = await allocatePoolTabEntry(rt);
+      } catch (error) {
+        throw error;
+      }
+    }
+    if (!entry) throw new BackgroundError("tab_missing", "could not allocate a Gemini tab");
+    if (!stillActive(rt) || slot.released) {
+      // The slot was cancelled while the tab was being opened; keep the new
+      // tab idle in the pool for the next job rather than leaking its lease.
+      if (entry.leaseJobId === rt.id && entry.leaseJobId !== null) {
+        entry.leaseJobId = null;
+        entry.state = "idle";
+        entry.lastUsedAt = now();
+        void persistPoolSession();
+      }
+      return null;
+    }
+    entry.leaseJobId = rt.id;
+    entry.state = "busy";
+    entry.lastUsedAt = now();
+    slot.tabId = entry.tabId;
+    rt.tabId = entry.tabId;
+    syncActiveAlias();
+    void persistPoolSession();
+    return entry;
+  });
+}
+
+async function runAssignedJob(rt, slot) {
+  slot.flowActive = true;
+  try {
+    if (rt.approvalRequest) {
+      if (!stillActive(rt)) return;
+      slot.phase = "approval";
+      rt.approvalControlInFlight = true;
+      // Bind the approval request to its own leased tab before any control
+      // message; reply affinity prefers the conversation's idle tab.
+      try {
+        if (slot.tabId === null) {
+          const entry = await assignTabForSlot(rt, slot);
+          if (!entry) return;
+        } else {
+          rt.tabId = slot.tabId;
+          const existing = tabPool.get(slot.tabId);
+          if (existing) {
+            existing.leaseJobId = rt.id;
+            existing.state = "busy";
+          }
+        }
+      } catch (error) {
+        if (!stillActive(rt)) return;
+        await respondApprovalError(rt, {
+          code: mapErrorCode(error instanceof BackgroundError ? error.code : "tab_missing"),
+          message: errorText(error),
+          detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+        });
+        return;
+      }
+      broadcast();
+      try {
+        await runApproval(rt, slot);
+      } catch (error) {
+        await failApprovalRequest(rt, error);
+      }
       return;
     }
-    if (tabOutcome.error) throw tabOutcome.error;
-    const tab = tabOutcome.value;
-    // prepareTab returns null when the job was cancelled mid-preparation.
-    if (!stillActive(rt) || !tab) return;
-    rt.tabId = tab.id;
 
-    // Write-ahead: the run marker and SUBMIT_INTENT are durable before GA_RUN
-    // can reach the tab, so the click can never precede the persisted intent.
-    // GA_RUN itself is never sent a second time.
-    rt.runState = RUN_STATES.SENDING;
-    rt.runSentAt = now();
+    if (!stillActive(rt)) return;
+    if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
+    rt.runState = RUN_STATES.PREPARED;
     await persistJob(rt);
-    await enqueueJobOp(rt, async () => {
-      await runJobEvent(rt, {
-        type: "submit_intent",
-        tabId: tab.id,
-        promptHash: rt.machine.promptHash ?? undefined,
-      });
-      await persistJob(rt);
-    });
+    broadcast();
     if (!stillActive(rt)) return;
 
-    await sendRun(rt);
-  } catch (error) {
-    if (!stillActive(rt)) return;
-    const code = error instanceof BackgroundError ? error.code : "internal_error";
-    await queueJobEvent(rt, {
-      type: "fail",
-      code: mapErrorCode(code),
-      definitive: true,
-      reason: errorText(error),
-    });
+    armJobDeadline(rt, "input", PRE_SUBMIT_TIMEOUT_MS);
+
+    const entry = await assignTabForSlot(rt, slot);
+    if (!entry || !stillActive(rt)) return;
+    const tabId = slot.tabId;
+    rt.tabId = tabId;
+    slot.phase = "preparing";
+
+    try {
+      const tabOutcome = await withWatchdogDeadline(
+        serializePrepareForTab(tabId, () => prepareTab(rt, slot)),
+        `job:${rt.id}:tab`,
+        TIMEOUTS.input,
+      );
+      if (tabOutcome.timedOut) {
+        if (!stillActive(rt)) return;
+        await queueJobEvent(rt, {
+          type: "fail",
+          code: "timeout",
+          definitive: true,
+          reason: "tab_prepare_timeout",
+        });
+        return;
+      }
+      if (tabOutcome.error) throw tabOutcome.error;
+      const tab = tabOutcome.value;
+      if (!stillActive(rt) || !tab) return;
+      rt.tabId = tab.id;
+
+      // Write-ahead: the run marker and SUBMIT_INTENT are durable before
+      // GA_RUN can reach the tab. applyEffects persists the submit intent, so
+      // there is no second duplicate persist after runJobEvent.
+      rt.runState = RUN_STATES.SENDING;
+      rt.runSentAt = now();
+      await persistJob(rt);
+      await enqueueJobOp(rt, async () => {
+        await runJobEvent(rt, {
+          type: "submit_intent",
+          tabId: tab.id,
+          promptHash: rt.machine.promptHash ?? undefined,
+        });
+      });
+      if (!stillActive(rt)) return;
+
+      slot.phase = "sending";
+      await sendRun(rt);
+      slot.phase = "running";
+    } catch (error) {
+      if (!stillActive(rt)) return;
+      const code = error instanceof BackgroundError ? error.code : "internal_error";
+      await queueJobEvent(rt, {
+        type: "fail",
+        code: mapErrorCode(code),
+        definitive: true,
+        reason: errorText(error),
+      });
+    }
+  } finally {
+    slot.flowActive = false;
+    if (slot.released) {
+      if (activeSlots.get(rt.id) === slot) activeSlots.delete(rt.id);
+      if (Number.isInteger(slot.tabId)) {
+        const entry = tabPool.get(slot.tabId);
+        if (entry && rt.machine?.conversationId) entry.conversationId = rt.machine.conversationId;
+        freeTabLease(slot.tabId, rt.id);
+      }
+      syncActiveAlias();
+      broadcast();
+      if (!settings.paused) dispatchNext();
+      void shrinkIdlePoolTabs();
+    }
   }
 }
 
 function stillActive(rt) {
+  const slot = activeSlots.get(rt.id);
   return (
-    activeJobId === rt.id &&
+    Boolean(slot && !slot.released) &&
     !rt.finalized &&
     !isTerminal(rt.machine.state) &&
     rt.machine.state !== "ambiguous"
@@ -2256,12 +2980,35 @@ async function processContentResult(rt, event) {
   const answer = typeof result.answer === "string" ? result.answer : "";
   const citations = Array.isArray(result.citations) ? result.citations : [];
   const media = Array.isArray(result.media) ? result.media : [];
+  let sanitizedAnswer = answer;
+  if (answer.length > 0) {
+    // Sanitize once; the full payload and the bounded machine copy both use
+    // the same cleaned text. Start the IndexedDB write now and let it overlap
+    // the reducer/terminal storage work; finalize waits for both before
+    // resolving waiters or reporting the result.
+    try {
+      sanitizedAnswer = sanitizeMarkdown(answer, Number.MAX_SAFE_INTEGER).markdown;
+    } catch (error) {
+      recordError(error);
+    }
+    rt._payloadPromise = store === null
+      ? Promise.resolve(null)
+      : store
+          .putPayload(rt.id, "answer", { text: sanitizedAnswer, chars: sanitizedAnswer.length })
+          .then(() => sanitizedAnswer)
+          .catch((error) => {
+            recordError(error);
+            if (!rt.machine.flags.includes("full_answer_unavailable")) {
+              rt.machine.flags.push("full_answer_unavailable");
+            }
+            return null;
+          });
+  }
   if (answer.length > 0 || citations.length > 0 || media.length > 0) {
     const answerChars = Number.isInteger(result.answer_chars) ? result.answer_chars : answer.length;
-    if (answer.length > 0) await persistFullAnswer(rt, answer);
     // The machine keeps a bounded copy; the full text is in the payload and
     // paged by gemini.result. The preview cap is applied per result envelope.
-    const capped = truncateUtf8(answer, HARD_RESULT_BYTES).text;
+    const capped = truncateUtf8(sanitizedAnswer, HARD_RESULT_BYTES).text;
     await runJobEvent(rt, {
       type: "extract",
       answer: capped,
@@ -2316,21 +3063,10 @@ async function processContentResult(rt, event) {
   return { ok: true };
 }
 
-/**
- * Persist the full extracted answer outside the job record. The job record
- * keeps only the capped copy so a long answer cannot bloat storage.local.
- */
-async function persistFullAnswer(rt, answer) {
-  if (store === null || typeof answer !== "string" || answer.length === 0) return;
-  try {
-    const full = sanitizeMarkdown(answer, Number.MAX_SAFE_INTEGER).markdown;
-    await store.putPayload(rt.id, "answer", { text: full, chars: full.length });
-  } catch (error) {
-    recordError(error);
-    if (!rt.machine.flags.includes("full_answer_unavailable")) {
-      rt.machine.flags.push("full_answer_unavailable");
-    }
-  }
+function takePendingPayload(rt) {
+  const pending = rt?._payloadPromise ?? null;
+  if (rt) rt._payloadPromise = null;
+  return pending;
 }
 
 /**
@@ -2450,6 +3186,17 @@ function noteConversationFromResult(rt, result) {
     rt.machine.conversationId = rt.machine.conversationId ?? conversationId;
     rt.machine.conversationUrl = rt.machine.conversationUrl ?? conversationUrl;
     rememberConversation(conversationId, conversationUrl);
+    if (Number.isInteger(rt.tabId)) {
+      const entry = tabPool.get(rt.tabId);
+      if (entry) {
+        entry.conversationId = conversationId;
+        if (isGeminiUrl(conversationUrl) && entry.url !== conversationUrl) {
+          entry.url = conversationUrl;
+          if (rt.tabId === uiState.tabId) uiState.url = conversationUrl;
+        }
+        void persistPoolSession();
+      }
+    }
   }
 }
 
@@ -2467,6 +3214,47 @@ async function settleIfNeeded(rt) {
   }
 }
 
+/**
+ * Commit the job snapshot and (optionally) its outbox entry in one storage
+ * write, overlapping the pending full-answer IndexedDB put. Returns the
+ * committed outbox record for immediate local delivery.
+ */
+async function commitTerminalState(rt, outboxEntry) {
+  const payloadPromise = takePendingPayload(rt);
+  let result = null;
+  let commitError = null;
+  const tasks = [];
+  if (store !== null) {
+    try {
+      const commit = store.commitTerminal({ job: jobRecord(rt), outboxEntry: outboxEntry ?? null });
+      tasks.push(
+        commit.then(
+          (value) => {
+            result = value;
+          },
+          (error) => {
+            commitError = error;
+          },
+        ),
+      );
+    } catch (error) {
+      commitError = error;
+    }
+  }
+  if (payloadPromise !== null) {
+    tasks.push(Promise.resolve(payloadPromise).catch(() => null));
+  }
+  if (tasks.length > 0) await Promise.all(tasks);
+  if (commitError !== null) {
+    recordError(commitError);
+    // Preserve durability if the batched write failed: fall back to the
+    // separate job and outbox writes.
+    await persistJob(rt);
+    if (outboxEntry) await enqueueOutboxEntry(outboxEntry);
+  }
+  return { result, error: commitError };
+}
+
 async function deliverAttention(rt) {
   clearPromptSoftRelease(rt);
   // A parked job is detached from the page: stop any lingering observation
@@ -2479,6 +3267,8 @@ async function deliverAttention(rt) {
       { name: `detach:${rt.id}`, timeoutMs: 5000 },
     );
   }
+  let committedOutbox = null;
+  let outboxId = null;
   if (!rt.requestClosed) {
     const entry = buildOutboxEntry(rt);
     if (entry !== null) {
@@ -2486,9 +3276,12 @@ async function deliverAttention(rt) {
       rt.deliverToBridge = false;
       // Durable before delivery: a restart must not build a second terminal
       // frame for a request the bridge already closed.
-      await persistJob(rt);
-      await enqueueOutboxEntry(entry);
-      await deliverOutboxEntry(entry.id);
+      const { result } = await commitTerminalState(rt, entry);
+      outboxId = entry.id;
+      committedOutbox = result?.outbox ?? null;
+    } else {
+      const pending = takePendingPayload(rt);
+      if (pending !== null) await pending;
     }
   } else {
     rt.deliverToBridge = false;
@@ -2496,13 +3289,20 @@ async function deliverAttention(rt) {
   resolveResultWaiters(rt);
 
   if (rt.machine.state !== "ambiguous") {
-    if (activeJobId === rt.id) activeJobId = null;
     const index = queue.indexOf(rt.id);
     if (index >= 0) queue.splice(index, 1);
+    releaseJobSlot(rt);
     broadcast();
-    dispatchNext();
   } else {
+    releaseJobSlot(rt, { quarantine: true });
     broadcast();
+  }
+  // The bridge send is synchronous when the committed entry is supplied;
+  // markDelivered runs in the background so the slot is already free.
+  if (outboxId !== null) {
+    void deliverOutboxEntry(outboxId, { entry: committedOutbox, deferMarkDelivered: true }).catch(
+      recordError,
+    );
   }
 }
 
@@ -2512,38 +3312,51 @@ async function finalizeTerminal(rt) {
   clearPromptSoftRelease(rt);
   cancelJobDeadlines(rt);
 
+  let outboxId = null;
+  let committedOutbox = null;
   try {
     if (!rt.requestClosed) {
       const entry = buildOutboxEntry(rt);
       rt.requestClosed = true;
       rt.deliverToBridge = false;
       if (entry !== null) {
-        await enqueueOutboxEntry(entry);
         rt.outboxId = entry.id;
+        outboxId = entry.id;
+        const { result } = await commitTerminalState(rt, entry);
+        committedOutbox = result?.outbox ?? null;
+      } else {
+        await commitTerminalState(rt, null);
       }
     } else {
       rt.deliverToBridge = false;
       const late = buildOutboxEntry(rt);
       if (late !== null) {
         late.deliver = false;
-        await enqueueOutboxEntry(late);
+        await commitTerminalState(rt, late);
+      } else {
+        await commitTerminalState(rt, null);
       }
     }
   } catch (error) {
     recordError(error);
   }
 
-  await persistJob(rt);
   updateLastResult(rt);
   counts.done += 1;
   void persistCounts();
-  if (activeJobId === rt.id) activeJobId = null;
   const index = queue.indexOf(rt.id);
   if (index >= 0) queue.splice(index, 1);
   resolveResultWaiters(rt);
+  // The terminal state (and outbox entry) is durable now: release the slot
+  // and let the scheduler launch waiting work immediately, without waiting on
+  // delivery bookkeeping.
+  releaseJobSlot(rt);
   broadcast();
-  if (rt.outboxId !== null) await deliverOutboxEntry(rt.outboxId);
-  dispatchNext();
+  if (outboxId !== null) {
+    void deliverOutboxEntry(outboxId, { entry: committedOutbox, deferMarkDelivered: true }).catch(
+      recordError,
+    );
+  }
   pruneTerminalJobs();
 }
 
@@ -2556,7 +3369,7 @@ function pruneTerminalJobs({ keepId = null } = {}) {
   const terminal = [];
   for (const rt of jobs.values()) {
     if (rt.id === keepId) continue;
-    if (activeJobId === rt.id) continue;
+    if (activeSlots.has(rt.id)) continue;
     if (resultWaiters.has(rt.id)) continue;
     if (!rt.finalized || !isTerminal(rt.machine.state)) continue;
     terminal.push(rt);
@@ -2818,33 +3631,43 @@ async function enqueueOutboxEntry(entry) {
   }
 }
 
-async function deliverOutboxEntry(id) {
+async function deliverOutboxEntry(id, { entry = null, deferMarkDelivered = false } = {}) {
   if (store === null) return false;
-  let entry;
-  try {
-    entry = await store.getOutbox(id);
-  } catch (error) {
-    recordError(error);
-    return false;
+  let record = entry;
+  if (!record) {
+    try {
+      record = await store.getOutbox(id);
+    } catch (error) {
+      recordError(error);
+      return false;
+    }
   }
-  if (!entry || entry.deliveredAt) return false;
-  if (entry.deliver === false) return false;
+  if (!record || record.deliveredAt) return false;
+  if (record.deliver === false) return false;
   // An entry from a previous native-host process must never answer a reused
   // wire id in the current one.
-  if (!entryMatchesScope(entry)) return false;
+  if (!entryMatchesScope(record)) return false;
   if (bridge === null || !bridge.connected || !bridge.welcomed) return false;
   try {
-    if (entry.kind === "error") {
+    if (record.kind === "error") {
       bridge.sendError({
-        id: entry.requestId,
-        code: mapErrorCode(entry.error?.code),
-        message: typeof entry.error?.message === "string" ? entry.error.message : "request failed",
-        detail: isObject(entry.error?.detail) ? entry.error.detail : undefined,
+        id: record.requestId,
+        code: mapErrorCode(record.error?.code),
+        message: typeof record.error?.message === "string" ? record.error.message : "request failed",
+        detail: isObject(record.error?.detail) ? record.error.detail : undefined,
       });
     } else {
-      bridge.sendResult({ id: entry.requestId, result: entry.result });
+      bridge.sendResult({ id: record.requestId, result: record.result });
     }
-    await store.markDelivered(id, { deliveredAt: now() });
+    const marking = store.markDelivered(id, {
+      deliveredAt: now(),
+      entry: record,
+    });
+    if (deferMarkDelivered) {
+      marking.catch(recordError);
+      return true;
+    }
+    await marking;
     return true;
   } catch (error) {
     recordError(error);
@@ -3175,7 +3998,9 @@ async function handleBridgeRequestInner(frame) {
     surface,
     mode,
     params: normalizedParams,
-    rawFiles: normalizeFiles(params.files),
+    // normalizeXParams already validated and copied files; reuse that array
+    // instead of scanning every base64 payload a second time.
+    rawFiles: Array.isArray(normalized.files) ? normalized.files : [],
     promptHash,
     promptPreview: previewText(prompt, 160),
     machine,
@@ -3249,28 +4074,6 @@ function resolveSurface(requested) {
   if (requested === "auto") return settings.surface === "task" ? "task" : "chat";
   if (requested === "chat") return "chat";
   return settings.surface === "task" ? "task" : "chat";
-}
-
-function normalizeFiles(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
-  for (const item of value) {
-    if (out.length >= 10) break;
-    // A bare string is a path: MV3 cannot read it, so it is not forwarded.
-    if (typeof item === "string") continue;
-    if (!isObject(item)) continue;
-    if (typeof item.name !== "string" || item.name.length === 0) continue;
-    if (typeof item.dataBase64 !== "string") continue;
-    out.push({
-      name: truncateUtf8(item.name, 255).text,
-      mime:
-        typeof item.mime === "string" && item.mime.length > 0
-          ? truncateUtf8(item.mime, 128).text
-          : "application/octet-stream",
-      dataBase64: item.dataBase64,
-    });
-  }
-  return out;
 }
 
 /** Normalize a Gemini tool label for alias matching ("Deep-Research" -> "deep research"). */
@@ -3392,12 +4195,15 @@ async function redeliverExisting(rt) {
 async function handleStatusRequest(frame) {
   const action = frame?.params?.action;
   if (action === "health") {
+    const alias = activeJobAlias();
     const summary = [
       `bridge: ${bridge !== null && bridge.connected ? "connected" : "disconnected"}`,
       `queue: ${queue.length}`,
-      `active: ${activeJobId ?? "none"}`,
+      `active: ${alias ?? "none"}`,
+      `activeJobs: ${activeSlotEntries().length}/${settings.maxConcurrentJobs}`,
       `paused: ${settings.paused}`,
       `tab: ${uiState.tabId ?? "none"}`,
+      `poolTabs: ${tabPool.size}`,
     ].join("\n");
     await respondBridgeResult(
       frame.id,
@@ -3409,10 +4215,11 @@ async function handleStatusRequest(frame) {
   const requestedId = typeof frame?.params?.job_id === "string" && frame.params.job_id.length > 0
     ? frame.params.job_id
     : null;
+  const alias = activeJobAlias();
   const target = requestedId !== null
     ? await findJobByAnyId(requestedId)
-    : activeJobId
-      ? jobs.get(activeJobId) ?? null
+    : alias
+      ? jobs.get(alias) ?? null
       : null;
   if (target === null) {
     safeBridgeSend(() =>
@@ -3963,15 +4770,24 @@ function isTrustedContentSender(sender) {
 async function handleMediaMessage(message, sender) {
   await ensureReady();
   if (!isTrustedContentSender(sender)) return { ok: false, error: "unauthorized" };
+  const senderTabId = sender?.tab?.id;
+  if (message.type !== "GA_MEDIA_PREPARE") {
+    // Token messages belong to the capture session, which is bound to the
+    // tab of its own job; another job's tab can never drive it.
+    const snapshot = mediaCapture?.snapshot?.() ?? null;
+    if (snapshot !== null && snapshot.tabId !== senderTabId) {
+      return { ok: false, error: "unauthorized" };
+    }
+  }
   switch (message.type) {
     case "GA_MEDIA_PREPARE":
       return prepareMediaCapture(message, sender);
     case "GA_MEDIA_BLOB":
       return addCaptureBlob(message, sender);
     case "GA_MEDIA_WAIT":
-      return waitForMediaCapture(message);
+      return waitForMediaCapture(message, sender);
     case "GA_MEDIA_RELEASE":
-      return releaseMediaCapture(message);
+      return releaseMediaCapture(message, sender);
     default:
       return { ok: false, error: "unknown_media_message" };
   }
@@ -3980,7 +4796,7 @@ async function handleMediaMessage(message, sender) {
 async function prepareMediaCapture(message, sender) {
   const rt = typeof message.jobId === "string" ? jobs.get(message.jobId) ?? null : null;
   if (rt !== null) {
-    if (rt.tabId !== sender.tab.id) return { ok: false, error: "unauthorized" };
+    if (!slotIsActive(rt) || rt.tabId !== sender.tab.id) return { ok: false, error: "unauthorized" };
     if (rt.params?.captureMedia !== true) return { ok: false, error: "capture_unsupported" };
   }
   if (!downloadsApi || !downloadsApi.onDeterminingFilename) {
@@ -4781,7 +5597,7 @@ function isObservingApprovalStart(rt) {
     isAwaitingApprovalStart(rt) &&
     (rt.approvalRequest !== null ||
       rt.approvalControlInFlight === true ||
-      (activeJobId === rt.id && !rt.finalized))
+      (slotIsActive(rt) && !rt.finalized))
   );
 }
 
@@ -4872,7 +5688,7 @@ function withdrawApproval(rt) {
   // withdrawn. The late response still gets processed (no duplicate click).
   if (ar.approvalDispatched === true) return;
   ar.cancelled = true;
-  if (activeJobId !== rt.id) {
+  if (!slotIsActive(rt)) {
     const index = queue.indexOf(rt.id);
     if (index >= 0) queue.splice(index, 1);
     rt.approvalControlInFlight = false;
@@ -4915,7 +5731,7 @@ function releaseApprovalSlot(rt) {
   // live even though the machine is in needs_user: do not detach it when an
   // approval outcome wait expires; it transitions on the next state event or
   // parks at its attention deadline.
-  if (isAwaitingApprovalStart(rt) && activeJobId === rt.id) return;
+  if (isAwaitingApprovalStart(rt) && slotIsActive(rt)) return;
   if (rt.requestClosed === true) rt.deliverToBridge = false;
   if (ATTENTION_STATES.has(rt.machine.state) && Number.isInteger(rt.tabId)) {
     // Do not leave an observation session behind that would block the next
@@ -4926,8 +5742,7 @@ function releaseApprovalSlot(rt) {
       { name: `detach:${rt.id}:approval`, timeoutMs: 5000 },
     );
   }
-  if (activeJobId === rt.id) activeJobId = null;
-  dispatchNext();
+  releaseJobSlot(rt);
 }
 
 /**
@@ -5151,7 +5966,7 @@ async function handleApproveRequest(frame) {
   if (rt.machine.state === "needs_user") {
     await refreshApprovalDeadline(rt, rt.approvalRequest);
   }
-  if (activeJobId !== rt.id && !queue.includes(rt.id)) queue.push(rt.id);
+  if (!activeSlots.has(rt.id) && !queue.includes(rt.id)) queue.push(rt.id);
   await sendProgressFor(rt);
   dispatchNext();
 }
@@ -5170,32 +5985,20 @@ function resolveApprovalConversationUrl(rt) {
  * Ensure the extension-owned tab and put it on the job's own conversation.
  * No surface, mode, tool or editor work: approval must never resend a prompt.
  */
-async function prepareApprovalTab(rt) {
-  const sessionTab = await readSessionTab();
+async function prepareApprovalTab(rt, slot = null) {
+  const tabId = Number.isInteger(slot?.tabId) ? slot.tabId : rt.tabId;
+  if (!Number.isInteger(tabId)) throw new BackgroundError("tab_missing", "no Gemini tab leased");
   if (!stillActive(rt)) return null;
-  let ensured;
-  try {
-    ensured = await ensureGeminiTab({
-      api,
-      tabId: sessionTab?.tabId ?? (Number.isInteger(uiState.tabId) ? uiState.tabId : undefined),
-      groupId: sessionTab?.groupId ?? (Number.isInteger(uiState.groupId) ? uiState.groupId : undefined),
-      createIfMissing: true,
-    });
-  } catch (error) {
-    const code = error instanceof TabsError ? error.code : "tab_missing";
-    throw new BackgroundError(code, errorText(error));
+  let tab = await readTab(tabId);
+  if (tab === null) {
+    if (tabPool.get(tabId)?.leaseJobId === rt.id) tabPool.delete(tabId);
+    throw new BackgroundError("tab_missing", "the Gemini tab was closed");
   }
-  if (!ensured || !isObject(ensured.tab) || !Number.isInteger(ensured.tab.id)) {
-    throw new BackgroundError("tab_missing", "could not open the Gemini tab");
+  const entry = tabPool.get(tabId) ?? registerTabPoolEntry(tab);
+  if (entry) {
+    if (Number.isInteger(tab.windowId)) entry.windowId = tab.windowId;
+    if (Number.isInteger(tab.groupId) && tab.groupId >= 0) entry.groupId = tab.groupId;
   }
-  if (!stillActive(rt)) return null;
-
-  let tab = ensured.tab;
-  uiState.tabId = tab.id;
-  uiState.groupId = Number.isInteger(ensured.groupId) ? ensured.groupId : uiState.groupId;
-  uiState.url = typeof tab.url === "string" ? tab.url : uiState.url;
-  updateGeminiStatusFromUrl(uiState.url);
-  await persistSessionTab({ tabId: tab.id, groupId: ensured.groupId, windowId: ensured.windowId });
   if (!stillActive(rt)) return null;
 
   const targetUrl = resolveApprovalConversationUrl(rt);
@@ -5218,19 +6021,24 @@ async function prepareApprovalTab(rt) {
   if (!stillActive(rt)) return null;
 
   const fresh = (await readTab(tab.id)) ?? tab;
-  updateTabState(fresh);
+  updateTabState(fresh, {
+    conversationId: rt.machine.conversationId ?? undefined,
+  });
   if (!isGeminiUrl(fresh.url)) {
-    updateGeminiStatusFromUrl(fresh.url);
-    const code = uiState.geminiStatus === "captcha_required" ? "captcha_required" : "login_required";
+    const status = geminiStatusForUrl(fresh.url);
+    if (entry) entry.geminiStatus = status;
+    if (fresh.id === uiState.tabId) uiState.geminiStatus = status;
+    const code = status === "captcha_required" ? "captcha_required" : "login_required";
     throw new BackgroundError(code, `Gemini tab shows ${shortUrl(fresh.url) || "another page"}`);
   }
-  uiState.geminiStatus = "ready";
+  if (entry) entry.geminiStatus = "ready";
   const health = await tabSend(
     fresh.id,
     { type: "GA_PING" },
     { name: `ping:${rt.id}:approve`, timeoutMs: TAB_PING_TIMEOUT_MS },
   );
-  if (health?.ok === true) noteTabHealth(health.health);
+  if (health?.ok === true) noteTabHealth(fresh.id, health.health);
+  await persistPoolSession();
   broadcast();
   return fresh;
 }
@@ -5262,13 +6070,12 @@ function buildApproveMessage(rt, pending, ar, deadlineAt) {
  * Click the pending approval at most once, on the job's own conversation,
  * then resume observation on the same job id and sequence.
  */
-async function runApproval(rt) {
+async function runApproval(rt, slot = null) {
   const ar = rt.approvalRequest;
   if (ar === null || ar.responded || ar.cancelled) {
     rt.approvalControlInFlight = false;
-    if (activeJobId === rt.id && !approvalWorkState(rt.machine.state) && !isAwaitingApprovalStart(rt)) {
-      activeJobId = null;
-      dispatchNext();
+    if (slotIsActive(rt) && !approvalWorkState(rt.machine.state) && !isAwaitingApprovalStart(rt)) {
+      releaseJobSlot(rt);
     }
     return;
   }
@@ -5313,8 +6120,9 @@ async function runApproval(rt) {
 
     let tab = null;
     try {
+      const approvalTabId = Number.isInteger(slot?.tabId) ? slot.tabId : rt.tabId;
       const outcome = await withWatchdogDeadline(
-        serializePrepare(() => prepareApprovalTab(rt)),
+        serializePrepareForTab(approvalTabId, () => prepareApprovalTab(rt, slot)),
         `job:${rt.id}:approval-tab`,
         TIMEOUTS.input,
       );
@@ -5489,7 +6297,7 @@ async function runApproval(rt) {
       rt.approvalRequest.cancelled
     ) {
       if (
-        activeJobId === rt.id &&
+        slotIsActive(rt) &&
         !approvalWorkState(rt.machine.state) &&
         !isAwaitingApprovalStart(rt)
       ) {
@@ -5612,7 +6420,10 @@ async function cancelJobById(jobId, reason) {
 
 async function stopAll() {
   const ids = new Set(queue);
-  if (activeJobId !== null) ids.add(activeJobId);
+  for (const id of activeSlots.keys()) {
+    const rt = jobs.get(id);
+    if (rt && !isTerminal(rt.machine.state)) ids.add(id);
+  }
   if (ids.size === 0 && settings.paused) {
     return { ok: true, noop: true, state: snapshotState() };
   }
@@ -5660,17 +6471,19 @@ function handleTabRemoved(tabId, removeInfo) {
     (rt) => rt.tabId === tabId && !isTerminal(rt.machine.state),
   );
   const wasUiTab = tabId === uiState.tabId;
+  const wasPoolTab = tabPool.has(tabId);
+  if (wasPoolTab) tabPool.delete(tabId);
   if (wasUiTab) {
     uiState.tabId = null;
     uiState.groupId = null;
     uiState.url = null;
     uiState.geminiStatus = "unknown";
   }
-  if (affected.length === 0 && !wasUiTab) return;
+  if (affected.length === 0 && !wasUiTab && !wasPoolTab) return;
+  if (wasPoolTab) syncActiveAlias();
 
   void ensureReady()
     .then(async () => {
-      if (wasUiTab) await store.deleteSessionState(SESSION_TAB_KEY).catch(() => {});
       if (mediaCapture !== null && mediaCapture.snapshot()?.tabId === tabId) {
         await releaseMediaForTab(tabId);
       }
@@ -5687,6 +6500,7 @@ function handleTabRemoved(tabId, removeInfo) {
         }
         if (rt.machine.state === "needs_user" || rt.machine.state === "parked") {
           await persistJob(rt);
+          releaseJobSlot(rt);
           continue;
         }
         await queueJobEvent(rt, {
@@ -5696,6 +6510,13 @@ function handleTabRemoved(tabId, removeInfo) {
           reason: "tab_closed",
         });
       }
+      if (tabPool.size === 0) {
+        await store.deleteSessionState(SESSION_TAB_KEY).catch(() => {});
+        lastPersistedPool = "";
+      } else {
+        await persistPoolSession({ force: true });
+      }
+      syncActiveAlias();
       broadcast();
       dispatchNext();
     })
@@ -5712,32 +6533,53 @@ function handleTabUpdated(tabId, changeInfo, tab) {
     waiter.resolve();
   }
 
-  if (tabId !== uiState.tabId) return;
-  if (isObject(tab)) {
+  const entry = tabPool.get(tabId) ?? null;
+  const affected = [...jobs.values()].filter(
+    (rt) => rt.tabId === tabId && !isTerminal(rt.machine.state),
+  );
+  if (!entry && affected.length === 0 && tabId !== uiState.tabId) return;
+  if (entry && isObject(tab)) {
+    updatePoolEntryFromTab({ ...tab, id: tabId });
+  } else if (!entry && tabId === uiState.tabId && isObject(tab)) {
+    // Legacy single-tab fallback before the pool was restored.
     updateTabState({ ...tab, id: tabId });
   }
-  if (typeof changeInfo?.url === "string") updateGeminiStatusFromUrl(changeInfo.url);
+  if (entry && typeof changeInfo?.url === "string") {
+    entry.url = changeInfo.url;
+    entry.conversationId = conversationIdFromUrl(changeInfo.url);
+    entry.geminiStatus = geminiStatusForUrl(changeInfo.url);
+    if (tabId === uiState.tabId) {
+      uiState.url = changeInfo.url;
+      updateGeminiStatusFromUrl(changeInfo.url);
+    }
+  } else if (typeof changeInfo?.url === "string" && tabId === uiState.tabId) {
+    updateGeminiStatusFromUrl(changeInfo.url);
+  }
 
   void ensureReady()
     .then(async () => {
-      if (typeof changeInfo?.url === "string" && activeJobId !== null) {
-        const rt = jobs.get(activeJobId);
-        if (rt) {
+      if (typeof changeInfo?.url === "string") {
+        for (const rt of affected) {
           await enqueueJobOp(rt, async () => {
+            const before = rt.machine.conversationId;
+            const beforeUrl = rt.machine.conversationUrl;
             noteConversationFromUrl(rt, changeInfo.url);
-            await persistJob(rt);
+            if (rt.machine.conversationId !== before || rt.machine.conversationUrl !== beforeUrl) {
+              await persistJob(rt);
+            }
           }).catch(recordError);
         }
       }
-      if (tab?.discarded === true && activeJobId !== null) {
-        const rt = jobs.get(activeJobId);
-        if (rt && !isTerminal(rt.machine.state)) {
-          await queueJobEvent(rt, {
-            type: "fail",
-            code: "tab_missing",
-            definitive: true,
-            reason: "tab_discarded",
-          });
+      if (tab?.discarded === true) {
+        for (const rt of affected) {
+          if (!isTerminal(rt.machine.state)) {
+            await queueJobEvent(rt, {
+              type: "fail",
+              code: "tab_missing",
+              definitive: true,
+              reason: "tab_discarded",
+            });
+          }
         }
       }
       broadcast();
@@ -5751,11 +6593,21 @@ function noteConversationFromUrl(rt, url) {
   rt.machine.conversationId = rt.machine.conversationId ?? conversationId;
   rt.machine.conversationUrl = rt.machine.conversationUrl ?? url;
   rememberConversation(conversationId, url);
+  if (Number.isInteger(rt.tabId)) {
+    const entry = tabPool.get(rt.tabId);
+    if (entry) {
+      entry.conversationId = conversationId;
+      entry.url = url;
+      void persistPoolSession();
+    }
+  }
 }
 
 async function handleTabActivated(info) {
   await ensureReady();
-  if (!info || info.tabId !== uiState.tabId) return;
+  if (!info) return;
+  const entry = tabPool.get(info.tabId) ?? null;
+  if (!entry && info.tabId !== uiState.tabId) return;
   const tab = await readTab(info.tabId);
   if (tab !== null) updateTabState(tab);
   broadcast();
@@ -5948,6 +6800,10 @@ function buildDiagnostics() {
     taskAvailable: uiState.taskAvailable === true,
     mediaCaptureActive: mediaCapture !== null && mediaCapture.outcome().pending,
     activeJobs: [...jobs.values()].filter((rt) => !isTerminal(rt.machine.state)).length,
+    runningJobs: activeSlotEntries().length,
+    maxConcurrentJobs: settings.maxConcurrentJobs,
+    maxConcurrentLongJobs: settings.maxConcurrentLongJobs,
+    poolTabs: tabPool.size,
     queuedJobs: queue.length,
     paused: settings.paused,
     lastError: lastErrorText ?? undefined,

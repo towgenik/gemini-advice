@@ -173,7 +173,8 @@
  * turn-scoped assistant host, generation seen, stop absent, no thinking or
  * progress, non-empty answer (or media), footer `.complete` without
  * `animated`, non-empty toolbar, no latched error, no stopped marker, stable
- * fingerprint for the settle window (1200 ms visible / 3000 ms hidden).
+ * fingerprint for the settle window (250 ms visible / 3000 ms hidden defaults,
+ * per-job override via params.settleMs / params.hiddenSettleMs).
  * A stopped marker ends the turn as partial; an error ends it as an error or
  * a partial result when text already exists; the hard deadline ends it as a
  * partial result when text exists, otherwise a "timeout" error.
@@ -270,18 +271,46 @@
     mediaPrepareMs: 5000,
     mediaWaitSlackMs: 1000,
     settleBudgetMs: 10000,
-    settleWindowMs: 1200,
+    settleWindowMs: 250,
     hiddenSettleWindowMs: 3000,
     streamStallMs: 120000,
     chatHardMs: 180000,
     taskHardMs: 1800000
   });
 
-  // Mutation batches arrive far faster than a snapshot can be built while the
-  // answer streams. One-shot coalescing keeps the watch event-driven (the timer
-  // is only scheduled by a mutation and never repeats) while making the
-  // per-batch snapshot cost independent of the token rate.
-  const MUTATION_DEBOUNCE_MS = 60;
+  const SETTLE_LIMITS = Object.freeze({
+    settleMs: Object.freeze({min: 50, max: 3000}),
+    hiddenSettleMs: Object.freeze({min: 100, max: 5000})
+  });
+
+  function clampSettleMs(value, limits, fallback) {
+    if (!isFiniteNumber(value)) return fallback;
+    return Math.min(limits.max, Math.max(limits.min, Math.round(value)));
+  }
+
+  function resolveSettleSettings(params) {
+    const source = isObject(params) ? params : {};
+    const explicitForeground = isFiniteNumber(source.settleMs) ? source.settleMs : null;
+    const explicitHidden = isFiniteNumber(source.hiddenSettleMs)
+      ? source.hiddenSettleMs
+      : (isFiniteNumber(source.hiddenSettleWindowMs) ? source.hiddenSettleWindowMs : null);
+    const settleMs = clampSettleMs(explicitForeground, SETTLE_LIMITS.settleMs, TIMEOUTS.settleWindowMs);
+    const hiddenFallbackRaw = explicitForeground !== null
+      ? Math.max(settleMs, TIMEOUTS.hiddenSettleWindowMs)
+      : TIMEOUTS.hiddenSettleWindowMs;
+    const hiddenFallback = Math.min(
+      SETTLE_LIMITS.hiddenSettleMs.max,
+      Math.max(SETTLE_LIMITS.hiddenSettleMs.min, hiddenFallbackRaw)
+    );
+    const hiddenSettleMs = clampSettleMs(explicitHidden, SETTLE_LIMITS.hiddenSettleMs, hiddenFallback);
+    return {settleMs: settleMs, hiddenSettleMs: hiddenSettleMs};
+  }
+
+  // Mutation batches arrive far faster than a full snapshot can be built while
+  // the answer streams. Coalesce them in a trailing microtask (or a 0 ms
+  // one-shot fallback timer) and use lightweight evidence until the turn looks
+  // complete, so detection is immediate without per-mutation hashing.
+  const MUTATION_COALESCE_MS = 0;
 
   const ERROR_CODES = Object.freeze([
     'bad_request',
@@ -933,10 +962,13 @@
   function createJob(message, env, driver) {
     const params = isObject(message.params) ? message.params : {};
     const files = normalizeBase64Records(params.files, params.attachments);
+    const settleSettings = resolveSettleSettings(params);
     return {
       jobId: message.jobId,
       method: message.method,
       params: params,
+      settleMs: settleSettings.settleMs,
+      hiddenSettleMs: settleSettings.hiddenSettleMs,
       env: env,
       driver: driver,
       startedAt: nowOf(env),
@@ -1035,6 +1067,19 @@
     }
     if (params.captureMedia !== undefined && params.captureMedia !== null && typeof params.captureMedia !== 'boolean') {
       return invalid('captureMedia must be a boolean');
+    }
+    if (params.settleMs !== undefined && params.settleMs !== null && !isFiniteNumber(params.settleMs)) {
+      return invalid('settleMs must be milliseconds');
+    }
+    if (params.hiddenSettleMs !== undefined && params.hiddenSettleMs !== null && !isFiniteNumber(params.hiddenSettleMs)) {
+      return invalid('hiddenSettleMs must be milliseconds');
+    }
+    if (
+      params.hiddenSettleWindowMs !== undefined &&
+      params.hiddenSettleWindowMs !== null &&
+      !isFiniteNumber(params.hiddenSettleWindowMs)
+    ) {
+      return invalid('hiddenSettleWindowMs must be milliseconds');
     }
     const files = normalizeBase64Records(params.files, params.attachments);
     if (!files.ok) return invalid(files.message);
@@ -1656,12 +1701,13 @@
   // Snapshot construction (DOM evidence -> completion.js inputs)
   // ---------------------------------------------------------------------------
 
-  function buildSnapshot(job) {
+  function buildSnapshot(job, options) {
     const env = job.env;
     const doc = getDocument(env) || {};
     const selectors = getSelectors(env);
     const now = nowOf(env);
     const baseline = job.baseline;
+    const full = !options || options.full !== false;
 
     let byTurn = null;
     if (selectors && isFunction(selectors.findByTurnBaseline) && baseline) {
@@ -1775,15 +1821,24 @@
 
     const completion = getCompletionApi(env);
     let fingerprint = null;
-    if (host && completion && isFunction(completion.fingerprintTurn)) {
-      try {
-        fingerprint = completion.fingerprintTurn(host);
-      } catch (_) {
-        fingerprint = null;
+    if (full) {
+      if (host && completion && isFunction(completion.fingerprintTurn)) {
+        try {
+          fingerprint = completion.fingerprintTurn(host);
+        } catch (_) {
+          fingerprint = null;
+        }
       }
-    }
-    if (!fingerprint) {
-      fingerprint = 'ga-fallback:' + answerText.length + ':' + (mediaHost ? 1 : 0) + ':' + (footer ? 1 : 0);
+      if (!fingerprint) {
+        fingerprint = 'ga-fallback:' + answerText.length + ':' + (mediaHost ? 1 : 0) + ':' + (footer ? 1 : 0);
+      }
+    } else {
+      // Lightweight evidence fingerprint: no text concatenation, no hashing.
+      // Every mutation resets the settle anchor via lastMutationAt, and the
+      // full fingerprint is computed once strong evidence appears.
+      fingerprint = 'ga-light:' + answerText.length + ':' + (thoughtsLength || 0) + ':' +
+        (mediaHost ? 1 : 0) + ':' + (footer ? 1 : 0) + ':' + (stoppedMarker ? 1 : 0) + ':' +
+        (errorText ? 1 : 0);
     }
 
     const taskRunning = job.surface === 'task' && selectors && isFunction(selectors.taskIsRunning)
@@ -1827,7 +1882,7 @@
       : 0;
     let reportText = '';
     let reportTextCleaned = false;
-    if (reportContent) {
+    if (full && reportContent) {
       const extractApi = getExtractApi(job.env);
       if (extractApi && isFunction(extractApi.cleanedText)) {
         try {
@@ -1845,9 +1900,9 @@
         reportText = typeof reportContent.textContent === 'string' ? reportContent.textContent : '';
       }
     }
-    const reportTextLen = reportTextCleaned ? reportText.length : reportTextLenRaw;
+    const reportTextLen = full && reportTextCleaned ? reportText.length : reportTextLenRaw;
     let reportFingerprint = null;
-    if (reportContent) {
+    if (full && reportContent) {
       // Hash the cleaned report body only: collapsed `thinking-panel`
       // scratchpads, toolbar labels and processing UI never move the
       // fingerprint or completion settle window.
@@ -1912,6 +1967,7 @@
       reportFingerprint: reportFingerprint,
       reportCompleted: reportCompleted,
       reportRunning: reportRunning,
+      lastMutationAt: job.lastMutationAt,
       now: now
     };
   }
@@ -1963,7 +2019,7 @@
   // Completion watching (event-driven)
   // ---------------------------------------------------------------------------
 
-  function createFallbackTracker() {
+  function createFallbackTracker(job) {
     let lastFingerprint = null;
     let fingerprintSince = null;
     let lastNow = 0;
@@ -1977,7 +2033,12 @@
           lastFingerprint = fingerprint;
           fingerprintSince = now;
         }
-        const windowMs = snapshot.hidden ? TIMEOUTS.hiddenSettleWindowMs : TIMEOUTS.settleWindowMs;
+        if (isFiniteNumber(snapshot.lastMutationAt) && (fingerprintSince === null || snapshot.lastMutationAt > fingerprintSince)) {
+          fingerprintSince = snapshot.lastMutationAt;
+        }
+        const windowMs = snapshot.hidden
+          ? (job && isFiniteNumber(job.hiddenSettleMs) ? job.hiddenSettleMs : TIMEOUTS.hiddenSettleWindowMs)
+          : (job && isFiniteNumber(job.settleMs) ? job.settleMs : TIMEOUTS.settleWindowMs);
         const stable = fingerprintSince !== null && now - fingerprintSince >= windowMs;
         const complete = !snapshot.stopVisible &&
           !snapshot.thinking &&
@@ -2156,7 +2217,11 @@
 
   function settleWindowMs(job) {
     const doc = getDocument(job.env);
-    return doc && doc.visibilityState === 'hidden' ? TIMEOUTS.hiddenSettleWindowMs : TIMEOUTS.settleWindowMs;
+    const hidden = !!(doc && doc.visibilityState === 'hidden');
+    if (hidden) {
+      return job && isFiniteNumber(job.hiddenSettleMs) ? job.hiddenSettleMs : TIMEOUTS.hiddenSettleWindowMs;
+    }
+    return job && isFiniteNumber(job.settleMs) ? job.settleMs : TIMEOUTS.settleWindowMs;
   }
 
   function planGraceMs(job, snapshot) {
@@ -2191,6 +2256,21 @@
     return snapshot.reportTextLen > 0;
   }
 
+  // Strong positive evidence means the expensive full snapshot (full-answer
+  // fingerprint hash and cleaned report body) is worth building. During
+  // active streaming only the lightweight snapshot runs, while stopped/error
+  // markers stay terminal immediately.
+  function needsFullSnapshot(job, snapshot) {
+    if (!snapshot) return true;
+    if (snapshot.stoppedMarker || snapshot.errorText) return false;
+    if (snapshot.planPresent) return true;
+    if (snapshot.stopVisible || snapshot.progress || snapshot.thinking || snapshot.taskRunning) return false;
+    if (snapshot.footerComplete && snapshot.toolbarNonEmpty) return true;
+    if (job.surface === 'task') return true;
+    if (snapshot.reportPresent && !snapshot.reportRunning && snapshot.reportTextLen > 0) return true;
+    return false;
+  }
+
   function startCompletionWatch(job) {
     return new Promise(function (resolve) {
       const env = job.env;
@@ -2205,6 +2285,7 @@
 
       let observer = null;
       let batchTimer = null;
+      let batchPending = false;
       let settleTimer = null;
       let stallTimer = null;
       let hardTimer = null;
@@ -2212,9 +2293,16 @@
       let done = false;
 
       function clearBatchTimer() {
+        batchPending = false;
         if (batchTimer === null) return;
         if (clearFn) clearFn(batchTimer);
         batchTimer = null;
+      }
+
+      function clearSettleTimer() {
+        if (settleTimer === null) return;
+        if (clearFn) clearFn(settleTimer);
+        settleTimer = null;
       }
 
       function clearPlanTimer() {
@@ -2289,7 +2377,7 @@
             cleanup();
             return;
           }
-          const outcome = evaluateNow();
+          const outcome = evaluateNow(true);
           if (handle(outcome.snapshot, outcome.evaluation)) return;
           if (outcome.snapshot.planPresent && isFiniteNumber(job.planSeenAt)) {
             const grace = planGraceMs(job, outcome.snapshot);
@@ -2301,8 +2389,11 @@
         }, Math.max(200, isFiniteNumber(delay) ? delay : planGraceMs(job, null)));
       }
 
-      function evaluateNow() {
-        const snapshot = buildSnapshot(job);
+      function evaluateNow(forceFull) {
+        let snapshot = buildSnapshot(job, {full: forceFull === true});
+        if (forceFull !== true && needsFullSnapshot(job, snapshot)) {
+          snapshot = buildSnapshot(job, {full: true});
+        }
         const tracker = job.tracker;
         const evaluation = tracker
           ? tracker.observe(snapshot.now, snapshot)
@@ -2332,7 +2423,9 @@
           cleanup();
           return;
         }
-        const outcome = evaluateNow();
+        // One final full evaluation after the quiet window: fingerprint hash
+        // and report cleanup happen here, not on every streaming mutation.
+        const outcome = evaluateNow(true);
         if (handle(outcome.snapshot, outcome.evaluation)) return;
         trackSettleBudget(outcome.snapshot);
         if (outcome.evaluation.state === 'settling' && outcome.snapshot.footerComplete && outcome.snapshot.toolbarNonEmpty) {
@@ -2376,10 +2469,18 @@
         retarget();
         job.lastMutationAt = nowOf(env);
         armStall();
-        const outcome = evaluateNow();
+        // Any mutation restarts the quiet window; re-arm only on strong
+        // evidence so streaming does not accumulate a stray settle timer.
+        clearSettleTimer();
+        const outcome = evaluateNow(false);
         if (handle(outcome.snapshot, outcome.evaluation)) return;
         trackSettleBudget(outcome.snapshot);
-        if (outcome.evaluation.state === 'settling') {
+        const strongFooter = outcome.snapshot.footerComplete &&
+          outcome.snapshot.toolbarNonEmpty &&
+          !outcome.snapshot.stopVisible &&
+          !outcome.snapshot.progress &&
+          !outcome.snapshot.thinking;
+        if (strongFooter) {
           if (job.settlingSince === null || job.settlingSince === undefined) {
             job.settlingSince = outcome.snapshot.now;
           } else if (outcome.snapshot.now - job.settlingSince > TIMEOUTS.settleBudgetMs) {
@@ -2388,27 +2489,36 @@
             return;
           }
           armSettle(settleWindowMs(job));
-        } else {
+        } else if (outcome.evaluation.state !== 'settling' || !outcome.snapshot.footerComplete) {
           job.settlingSince = null;
-          if (outcome.snapshot.footerComplete && outcome.snapshot.toolbarNonEmpty) armSettle(settleWindowMs(job));
         }
         if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs(job, outcome.snapshot));
         else clearPlanTimer();
         if (shouldTrackReport(job, outcome.snapshot)) armSettle(settleWindowMs(job));
       }
 
-      // One-shot coalescing: a burst of mutations schedules exactly one
-      // evaluation; a terminal outcome cancels the pending timer in cleanup().
+      // One-shot trailing coalescing: a burst of mutations in the same task
+      // schedules exactly one evaluation in a microtask (0 ms fallback timer).
+      // A terminal outcome cancels the pending evaluation in cleanup().
       function scheduleMutations() {
+        if (done || batchPending) return;
+        batchPending = true;
+        const run = function () {
+          if (!batchPending || done) return;
+          batchPending = false;
+          batchTimer = null;
+          onMutations();
+        };
+        if (typeof global.queueMicrotask === 'function') {
+          global.queueMicrotask(run);
+          return;
+        }
         if (!timerFn) {
+          batchPending = false;
           onMutations();
           return;
         }
-        if (batchTimer !== null) return;
-        batchTimer = timerFn(function () {
-          batchTimer = null;
-          onMutations();
-        }, MUTATION_DEBOUNCE_MS);
+        batchTimer = timerFn(run, MUTATION_COALESCE_MS);
       }
 
       job.requestEvaluate = onMutations;
@@ -2455,9 +2565,18 @@
       }
       armStall();
 
-      const initial = evaluateNow();
+      const initial = evaluateNow(true);
       if (handle(initial.snapshot, initial.evaluation)) return;
-      if (initial.evaluation.state === 'settling') armSettle(settleWindowMs(job));
+      if (
+        initial.evaluation.state === 'settling' &&
+        initial.snapshot.footerComplete &&
+        initial.snapshot.toolbarNonEmpty &&
+        !initial.snapshot.stopVisible &&
+        !initial.snapshot.progress &&
+        !initial.snapshot.thinking
+      ) {
+        armSettle(settleWindowMs(job));
+      }
       if (initial.snapshot.planPresent) armPlanCheck(planGraceMs(job, initial.snapshot));
       if (shouldTrackReport(job, initial.snapshot)) armSettle(settleWindowMs(job));
     });
@@ -2473,15 +2592,18 @@
     const baselineAssistantCount = job.baseline && isFiniteNumber(job.baseline.assistantCount)
       ? job.baseline.assistantCount
       : 0;
+    const settleSettings = resolveSettleSettings(job.params);
+    if (!isFiniteNumber(job.settleMs)) job.settleMs = settleSettings.settleMs;
+    if (!isFiniteNumber(job.hiddenSettleMs)) job.hiddenSettleMs = settleSettings.hiddenSettleMs;
     if (completion && isFunction(completion.createTurnTracker)) {
       job.tracker = completion.createTurnTracker({
         baseline: {assistantCount: baselineAssistantCount},
         hidden: !!(doc && doc.visibilityState === 'hidden'),
-        settleMs: TIMEOUTS.settleWindowMs,
-        hiddenSettleMs: TIMEOUTS.hiddenSettleWindowMs
+        settleMs: job.settleMs,
+        hiddenSettleMs: job.hiddenSettleMs
       });
     } else {
-      job.tracker = createFallbackTracker();
+      job.tracker = createFallbackTracker(job);
     }
     await startCompletionWatch(job);
   }
@@ -4607,6 +4729,12 @@
     ) {
       return invalid('maxAnswerBytes must be a positive number');
     }
+    if (message.settleMs !== undefined && message.settleMs !== null && !isFiniteNumber(message.settleMs)) {
+      return invalid('settleMs must be milliseconds');
+    }
+    if (message.hiddenSettleMs !== undefined && message.hiddenSettleMs !== null && !isFiniteNumber(message.hiddenSettleMs)) {
+      return invalid('hiddenSettleMs must be milliseconds');
+    }
     if (message.tools !== undefined && message.tools !== null) {
       if (!Array.isArray(message.tools)) return invalid('tools must be an array');
       if (message.tools.length > MAX_TOOLS) return invalid('too many tools (max ' + MAX_TOOLS + ')');
@@ -4857,6 +4985,8 @@
     const pseudo = {jobId: message.jobId, method: 'gemini.approve', params: {}};
     pseudo.params.deadlineAt = freshDeadlineAt;
     if (isFiniteNumber(message.maxAnswerBytes)) pseudo.params.maxAnswerBytes = message.maxAnswerBytes;
+    if (isFiniteNumber(message.settleMs)) pseudo.params.settleMs = message.settleMs;
+    if (isFiniteNumber(message.hiddenSettleMs)) pseudo.params.hiddenSettleMs = message.hiddenSettleMs;
     if (surface === 'task') pseudo.params.surface = 'task';
     if (Array.isArray(message.tools)) pseudo.params.tools = message.tools.slice(0, MAX_TOOLS);
     const job = createJob(pseudo, driver.env, driver);

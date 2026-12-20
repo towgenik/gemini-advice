@@ -2,12 +2,17 @@
 //
 // Dedicated Gemini tab and tab-group ownership.
 //
-// The extension drives exactly one Gemini tab. It lives in its own normal
-// window that is never focused, and on Chromium it lives in its own tab group
-// titled "gemini-advice". Nothing here adopts a user tab: a tab is ours only
-// when this module tracked it or it belongs to our titled group, and
-// `ensureGeminiTab()` additionally requires the https://gemini.google.com
-// origin before reusing one.
+// The extension drives a small bounded pool of Gemini tabs (default max 3)
+// inside one owned normal window that is never focused; on Chromium all pool
+// tabs live in one tab group titled "gemini-advice". `ensureGeminiTab()` keeps
+// the single-tab API while `openPoolTab()` adds/reuses tabs in the owned window.
+// Chrome cannot keep a tab both pinned and grouped (grouping unpins, pinning
+// ungroups), so grouped tabs are muted, non-discardable and active within the
+// owned window where possible but are never pinned; pinning is only a fallback
+// when tabGroups is unavailable or grouping fails (for example Firefox).
+// Nothing here adopts a user tab: a tab is ours only when this module tracked
+// it or it belongs to our titled group, and `ensureGeminiTab()` additionally
+// requires the https://gemini.google.com origin before reusing one.
 //
 // Browser APIs are injected (`api`), so the module runs in the MV3 service
 // worker with `browser.tabs` / `browser.windows` / `browser.tabGroups` and in
@@ -26,6 +31,10 @@ export const TAB_GROUP_COLOR = "purple";
 
 /** The Gemini web app entry point. */
 export const GEMINI_APP_URL = "https://gemini.google.com/app";
+
+/** Bounded pool defaults: at most three concurrent leased Gemini tabs. */
+export const DEFAULT_TAB_POOL_SIZE = 3;
+export const MAX_TAB_POOL_SIZE = 3;
 
 /** Fixed error codes carried by `TabsError`. */
 export const TABS_ERROR_CODES = Object.freeze([
@@ -328,15 +337,17 @@ export async function getTabState({ api, tabId, groupId } = {}) {
 }
 
 /**
- * True when a tab already has the dedicated configuration: pinned, muted and
- * not auto-discardable.
+ * True when a tab already has the dedicated configuration: muted and not
+ * auto-discardable. Pinning is deliberately not required: Chromium unpins
+ * tabs placed in a group and pinning would ungroup them, so grouped pool tabs
+ * are always unpinned; pinning is only used in the no-group fallback.
  *
  * @param {object|null|undefined} tab
  * @returns {boolean}
  */
 export function isPinnedConfig(tab) {
   if (!tab || typeof tab !== "object") return false;
-  return tab.pinned === true && mutedValue(tab) && tab.autoDiscardable === false;
+  return mutedValue(tab) && tab.autoDiscardable === false;
 }
 
 /**
@@ -422,12 +433,16 @@ async function windowIsUnfocused(api, windowId) {
  * Apply the dedicated tab configuration without ever stealing focus.
  *
  * `activate` must only be true for a window this extension owns and that is
- * currently unfocused. `autoDiscardable` is Chrome-specific, so a rejection of
- * that one property is tolerated on engines that do not know it.
+ * currently unfocused. `pin` is reserved for the no-group fallback (no
+ * tabGroups API or grouping unavailable/failed): pinning a grouped tab in
+ * Chromium ungroups it, and grouping a pinned tab unpins it, so the grouped
+ * path must never touch `pinned` after grouping. `autoDiscardable` is
+ * Chrome-specific, so a rejection of that one property is tolerated on engines
+ * that do not know it.
  */
-async function configureTab(api, tab, { activate = false } = {}) {
+async function configureTab(api, tab, { activate = false, pin = false } = {}) {
   const patch = {};
-  if (tab.pinned !== true) patch.pinned = true;
+  if (pin && tab.pinned !== true) patch.pinned = true;
   if (!mutedValue(tab)) patch.muted = true;
   if (activate && tab.active !== true) patch.active = true;
   if (tab.autoDiscardable !== false) patch.autoDiscardable = false;
@@ -458,7 +473,7 @@ async function configureTab(api, tab, { activate = false } = {}) {
  * title/color. Group APIs are optional: a missing or failing tabGroups API
  * leaves the tab usable and returns null instead of failing the whole claim.
  */
-async function ensureTabGroup(api, tab, { windowId, allowCreate = true } = {}) {
+async function ensureTabGroup(api, tab, { windowId, groupId: wantedGroupId, allowCreate = true } = {}) {
   if (!tab || !Number.isInteger(tab.id)) return null;
   const groups = api.tabGroups;
   let groupId = Number.isInteger(tab.groupId) && tab.groupId >= 0 ? tab.groupId : null;
@@ -471,18 +486,38 @@ async function ensureTabGroup(api, tab, { windowId, allowCreate = true } = {}) {
     groups &&
     typeof groups.update === "function"
   ) {
+    let targetGroupId = null;
+    if (
+      Number.isInteger(wantedGroupId) &&
+      wantedGroupId >= 0 &&
+      (await isOwnedGroup(api, wantedGroupId))
+    ) {
+      targetGroupId = wantedGroupId;
+    }
     const options = { tabIds: [tab.id] };
     try {
       let created;
-      if (Number.isInteger(windowId)) {
+      if (targetGroupId !== null) {
+        // Join our existing group in the owned window instead of creating a
+        // second gemini-advice group per tab.
         try {
-          created = await api.tabs.group({ ...options, createProperties: { windowId } });
+          created = await api.tabs.group({ ...options, groupId: targetGroupId });
+          if (!(Number.isInteger(created) && created >= 0)) created = targetGroupId;
         } catch {
-          // createProperties.windowId is optional; the tab is already in a window.
+          created = null;
+        }
+      }
+      if (created === null || created === undefined) {
+        if (Number.isInteger(windowId)) {
+          try {
+            created = await api.tabs.group({ ...options, createProperties: { windowId } });
+          } catch {
+            // createProperties.windowId is optional; the tab is already in a window.
+            created = await api.tabs.group(options);
+          }
+        } else {
           created = await api.tabs.group(options);
         }
-      } else {
-        created = await api.tabs.group(options);
       }
       if (Number.isInteger(created) && created >= 0) {
         groupId = created;
@@ -511,6 +546,42 @@ async function ensureTabGroup(api, tab, { windowId, allowCreate = true } = {}) {
   }
 
   return groupId;
+}
+
+/**
+ * Group first, then configure, so grouping never fights pinning.
+ *
+ * On Chromium, grouped tabs are never pinned (grouping unpins, pinning
+ * ungroups); `pin` is set only when the tab ended up ungrouped because
+ * tabGroups is unavailable (Firefox), grouping failed, or grouping was not
+ * allowed in a window this extension does not own. A tab already sitting in a
+ * foreign group is left in that group and not pinned.
+ */
+async function applyOwnedTabConfig(
+  api,
+  tab,
+  { activate = false, windowId, groupId: wantedGroupId, allowCreate = true } = {},
+) {
+  let claimedGroupId = null;
+  if (allowCreate) {
+    claimedGroupId = await ensureTabGroup(api, tab, {
+      windowId,
+      groupId: wantedGroupId,
+      allowCreate: true,
+    });
+  } else if (
+    Number.isInteger(tab.groupId) &&
+    tab.groupId >= 0 &&
+    (await isOwnedGroup(api, tab.groupId))
+  ) {
+    claimedGroupId = tab.groupId;
+  }
+
+  const inForeignGroup =
+    claimedGroupId === null && Number.isInteger(tab.groupId) && tab.groupId >= 0;
+  const pin = claimedGroupId === null && !inForeignGroup;
+  const configured = await configureTab(api, tab, { activate, pin });
+  return { tab: configured, groupId: claimedGroupId };
 }
 
 /**
@@ -568,15 +639,142 @@ async function createWindowTab(api, url) {
   return { windowId, tab };
 }
 
+async function windowExists(api, windowId) {
+  if (!Number.isInteger(windowId)) return false;
+  if (api.windows && typeof api.windows.get === "function") {
+    try {
+      const win = await api.windows.get(windowId);
+      return win !== null && win !== undefined;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const tabs = await api.tabs.query({ windowId });
+    return Array.isArray(tabs) && tabs.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open one additional tab in the extension-owned pool window, or create the
+ * owned unfocused window when none is usable.
+ *
+ * Only a window this module owns can receive extra tabs; a user window is
+ * never touched. Extra tabs are created inactive so opening a second job does
+ * not flip the active tab, then muted, non-discardable and placed in the
+ * `gemini-advice` group (joining the existing group when possible). Pinning is
+ * applied only when the browser has no usable tabGroups/grouping fallback, so
+ * tab group membership is never broken by a pin.
+ *
+ * @param {object} [options]
+ * @param {object} [options.api]
+ * @param {number|null} [options.windowId]
+ * @param {number|null} [options.groupId]
+ * @param {string} [options.url]
+ * @returns {Promise<{tab: object|null, windowId: number|null, groupId: number|null,
+ *   created: boolean, createdWindow: boolean}>}
+ */
+export async function openPoolTab({
+  api,
+  windowId,
+  groupId,
+  url,
+} = {}) {
+  const runtime = runtimeApi(api);
+  const targetUrl = assertGeminiUrl(url ?? GEMINI_APP_URL, "url");
+
+  let usableWindowId = null;
+  if (Number.isInteger(windowId) && windowId >= 0) {
+    if ((await windowIsOurs(runtime, windowId)) && (await windowExists(runtime, windowId))) {
+      usableWindowId = windowId;
+    }
+  }
+
+  if (usableWindowId !== null) {
+    if (typeof runtime.tabs.create !== "function") {
+      throw new TabsError("api_missing", "tabs.create is required to extend the Gemini pool");
+    }
+    let tab;
+    try {
+      tab = await runtime.tabs.create({ windowId: usableWindowId, url: targetUrl, active: false });
+    } catch (error) {
+      throw apiFailure("tabs.create", error);
+    }
+    if (!tab || !Number.isInteger(tab.id)) {
+      throw new TabsError("api_failed", "tabs.create did not return a tab");
+    }
+    if (Number.isInteger(tab.windowId) && tab.windowId !== usableWindowId) {
+      throw new TabsError("api_failed", "tabs.create returned a tab in another window");
+    }
+    trackedTabIds.add(tab.id);
+    const applied = await applyOwnedTabConfig(runtime, tab, {
+      activate: false,
+      windowId: usableWindowId,
+      groupId,
+      allowCreate: true,
+    });
+    let configured = applied.tab;
+    const refreshed = await getTabOrNull(runtime, configured.id);
+    if (refreshed !== null) configured = refreshed;
+    return {
+      tab: configured,
+      windowId: Number.isInteger(configured.windowId) ? configured.windowId : usableWindowId,
+      groupId: applied.groupId,
+      created: true,
+      createdWindow: false,
+    };
+  }
+
+  const opened = await createWindowTab(runtime, targetUrl);
+  if (!opened || !opened.tab || !Number.isInteger(opened.tab.id)) {
+    if (opened && Number.isInteger(opened.windowId)) {
+      trackedWindowIds.delete(opened.windowId);
+      if (runtime.windows && typeof runtime.windows.remove === "function") {
+        try {
+          await runtime.windows.remove(opened.windowId);
+        } catch {
+          // already gone
+        }
+      }
+    }
+    throw new TabsError("api_failed", "could not open an owned Gemini window");
+  }
+  const ownWindow = opened.windowId;
+  trackedWindowIds.add(ownWindow);
+  const activate = await windowIsUnfocused(runtime, ownWindow);
+  const applied = await applyOwnedTabConfig(runtime, opened.tab, {
+    activate,
+    windowId: ownWindow,
+    groupId,
+    allowCreate: true,
+  });
+  let configured = applied.tab;
+  trackedTabIds.add(configured.id);
+  const refreshed = await getTabOrNull(runtime, configured.id);
+  if (refreshed !== null) configured = refreshed;
+  return {
+    tab: configured,
+    windowId: Number.isInteger(configured.windowId) ? configured.windowId : ownWindow,
+    groupId: applied.groupId,
+    created: true,
+    createdWindow: true,
+  };
+}
+
 /**
  * Claim or create the dedicated Gemini tab.
  *
  * An existing tab is reused only when it is already ours (tracked id or our
  * titled group) and shows a gemini.google.com URL. Otherwise a new normal
- * window is opened with `focused: false` and its tab is made active, pinned,
- * muted and non-discardable, then grouped under `TAB_GROUP_TITLE`. This never
- * calls `windows.update()` and never activates a tab in a window it does not
- * own.
+ * window is opened with `focused: false` and its tab is made active within that
+ * unfocused owned window, muted and non-discardable, then grouped under
+ * `TAB_GROUP_TITLE` when tabGroups is available. Pinning is only a fallback
+ * when grouping is unavailable, fails, or is not allowed in a window this
+ * extension does not own, because Chromium cannot keep a tab both pinned and
+ * grouped. This never calls `windows.update()` and never activates a tab in a
+ * window it does not own.
  *
  * When `createIfMissing` is false and nothing valid exists, all returned ids
  * are null and `created` is false.
@@ -607,17 +805,19 @@ export async function ensureGeminiTab({
     trackedTabIds.add(existing.id);
     const ownWindow = await windowIsOurs(runtime, existing.windowId);
     const activate = ownWindow && (await windowIsUnfocused(runtime, existing.windowId));
-    let tab = await configureTab(runtime, existing, { activate });
-    const claimedGroupId = await ensureTabGroup(runtime, tab, {
-      windowId: tab.windowId,
+    const applied = await applyOwnedTabConfig(runtime, existing, {
+      activate,
+      windowId: existing.windowId,
+      groupId,
       allowCreate: ownWindow,
     });
+    let tab = applied.tab;
     const refreshed = await getTabOrNull(runtime, tab.id);
     if (refreshed !== null) tab = refreshed;
     return {
       tab,
       windowId: Number.isInteger(tab.windowId) ? tab.windowId : null,
-      groupId: claimedGroupId,
+      groupId: applied.groupId,
       created: false,
     };
   }
@@ -660,19 +860,20 @@ export async function ensureGeminiTab({
   }
 
   const activate = ownWindow && (await windowIsUnfocused(runtime, tab.windowId));
-  let configured = await configureTab(runtime, tab, { activate });
-  trackedTabIds.add(configured.id);
-  const claimedGroupId = await ensureTabGroup(runtime, configured, {
-    windowId: configured.windowId ?? windowId,
+  const applied = await applyOwnedTabConfig(runtime, tab, {
+    activate,
+    windowId: tab.windowId ?? windowId,
     allowCreate: ownWindow,
   });
+  let configured = applied.tab;
+  trackedTabIds.add(configured.id);
   const refreshed = await getTabOrNull(runtime, configured.id);
   if (refreshed !== null) configured = refreshed;
 
   return {
     tab: configured,
     windowId: Number.isInteger(configured.windowId) ? configured.windowId : windowId,
-    groupId: claimedGroupId,
+    groupId: applied.groupId,
     created: true,
   };
 }

@@ -437,10 +437,17 @@
     '.model-response-text'
   ]);
 
-  const ASSISTANT_FOOTER_SELECTORS = freezeList([
+  // Explicit response footer first: it carries the authoritative `.complete`
+  // state. Fallback action/toolbar containers are only used when no explicit
+  // footer exists in this turn, so a hidden/animating footer is never replaced
+  // by a visible sibling `message-actions` (live P5 finding).
+  const ASSISTANT_EXPLICIT_FOOTER_SELECTORS = freezeList([
     '.response-footer',
     'response-footer',
-    '[data-test-id="response-footer"]',
+    '[data-test-id="response-footer"]'
+  ]);
+
+  const ASSISTANT_FOOTER_FALLBACK_SELECTORS = freezeList([
     'message-actions',
     '.message-actions',
     '[data-test-id="message-actions"]',
@@ -448,6 +455,10 @@
     '.action-bar',
     '.buttons-container'
   ]);
+
+  const ASSISTANT_FOOTER_SELECTORS = freezeList(
+    ASSISTANT_EXPLICIT_FOOTER_SELECTORS.concat(ASSISTANT_FOOTER_FALLBACK_SELECTORS)
+  );
 
   const ASSISTANT_TOOLBAR_SELECTORS = freezeList([
     'message-actions',
@@ -1550,7 +1561,17 @@
 
   function getAssistantFooter(host) {
     if (!isElement(host)) return null;
-    return queryFirstVisible(host, ASSISTANT_FOOTER_SELECTORS) || queryFirst(host, ASSISTANT_FOOTER_SELECTORS);
+    // Resolve the explicit `.response-footer` node inside this assistant turn
+    // regardless of its current visibility. A hidden/zero-opacity animated
+    // footer must not fall through to a visible sibling `message-actions`
+    // node, which lacks the authoritative `.complete` class and can become the
+    // footer without any later DOM mutation. Fall back to action/toolbar
+    // containers only when the turn has no explicit footer node.
+    const explicit = queryFirstVisible(host, ASSISTANT_EXPLICIT_FOOTER_SELECTORS) ||
+      queryFirst(host, ASSISTANT_EXPLICIT_FOOTER_SELECTORS);
+    if (explicit) return explicit;
+    return queryFirstVisible(host, ASSISTANT_FOOTER_FALLBACK_SELECTORS) ||
+      queryFirst(host, ASSISTANT_FOOTER_FALLBACK_SELECTORS);
   }
 
   function footerIsComplete(footer) {

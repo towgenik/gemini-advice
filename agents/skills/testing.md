@@ -57,7 +57,7 @@ Browser end-to-end tests live in `test/extension.d/` and are deliberately not re
 
 ### Live smoke
 
-Driving the real Gemini `/app` is manual and gated (for example `GEMINI_ADVICE_LIVE=1`) with a disposable logged-in profile and no CI. Use Temporary Chat where possible, keep one browser and one tab, record an evidence bundle with commands, timestamps, editor variant and transport, confirm cleanup, and set no fake pass thresholds.
+Driving the real Gemini `/app` is manual and gated (for example `GEMINI_ADVICE_LIVE=1`) with a disposable logged-in profile and no CI. Use Temporary Chat where possible, keep one browser, and use one tab for single-flow checks or up to 3 dedicated tabs only for explicit parallel trials; close them afterward. Record an evidence bundle with commands, timestamps, editor variant and transport, confirm cleanup, and set no fake pass thresholds. Live browser-session latency baselines so far: 6 Temporary Chat samples with median first text 3.95 s, footer 7.18 s, settled 8.38 s, max 17.08 s; 5 foreground prompts with 0 ms post-footer answer-text lag (250 ms visible settle recommended); 3 parallel tabs with TTFT 4.09-4.64 s and all stop-gone 7.38 s versus about 21.5 s serialized. Hidden/background tabs can defer DOM completion markers until woken and keep a 3000 ms settle; the extension itself has not yet been installed end-to-end against a logged-in account. If `shellcheck` is absent locally the shell test skips with an explicit reason; do not report that check as executed.
 
 ## Non-cheating rules
 

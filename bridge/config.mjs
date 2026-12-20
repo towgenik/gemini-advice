@@ -74,14 +74,25 @@ const O_DIRECTORY = constants.O_DIRECTORY ?? 0;
 /** Minimum meaningful token: 32 printable ASCII characters. */
 const MIN_TOKEN_CHARS = 32;
 
-/** Bridge-runtime limits. Wire/frame caps live in `protocol.mjs`. */
+/**
+ * Bridge-runtime limits. Wire/frame caps live in `protocol.mjs`.
+ *
+ * Concurrency defaults follow the tested multi-request budget: three prompt
+ * slots plus control-plane headroom. `controlReserveSlots` is reserved for
+ * status/result/approve so a full prompt lane cannot starve control calls.
+ */
 export const LIMITS = Object.freeze({
-  maxInflight: 1,
+  maxInflight: 8,
+  maxInflightPerClient: 6,
+  controlReserveSlots: 2,
   socketBacklog: 16,
   minTokenChars: MIN_TOKEN_CHARS,
   maxTokenBytes: 4096,
   defaultLogMaxBytes: 1024 * 1024,
 });
+
+/** Hard upper bound accepted by the bridge frame validator for maxInflight. */
+export const MAX_INFLIGHT_CEILING = 64;
 
 /**
  * Typed configuration error. `code` is a stable machine-readable string such
@@ -573,6 +584,62 @@ export function writeTokenAtomic({ tokenPath, token, mode = 0o600 } = {}) {
   return value;
 }
 
+function boundedEnvInteger(env, name, fallback, min, max) {
+  const raw = nonEmptyString(env?.[name]);
+  if (raw === undefined || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+/**
+ * Resolve runtime limits, honoring optional environment overrides while
+ * keeping the safe defaults when a value is absent or malformed. The returned
+ * object is the shared frozen `LIMITS` when no override is present.
+ */
+function resolveLimits(env) {
+  const maxInflight = boundedEnvInteger(
+    env,
+    "GEMINI_ADVICE_MAX_INFLIGHT",
+    LIMITS.maxInflight,
+    1,
+    MAX_INFLIGHT_CEILING,
+  );
+  const maxInflightPerClient = Math.min(
+    maxInflight,
+    boundedEnvInteger(
+      env,
+      "GEMINI_ADVICE_MAX_INFLIGHT_PER_CLIENT",
+      LIMITS.maxInflightPerClient,
+      1,
+      MAX_INFLIGHT_CEILING,
+    ),
+  );
+  const controlReserveSlots = Math.min(
+    maxInflight,
+    boundedEnvInteger(
+      env,
+      "GEMINI_ADVICE_CONTROL_RESERVE_SLOTS",
+      LIMITS.controlReserveSlots,
+      0,
+      MAX_INFLIGHT_CEILING,
+    ),
+  );
+  if (
+    maxInflight === LIMITS.maxInflight &&
+    maxInflightPerClient === LIMITS.maxInflightPerClient &&
+    controlReserveSlots === LIMITS.controlReserveSlots
+  ) {
+    return LIMITS;
+  }
+  return Object.freeze({
+    ...LIMITS,
+    maxInflight,
+    maxInflightPerClient,
+    controlReserveSlots,
+  });
+}
+
 /**
  * Assemble the bridge configuration for one process.
  *
@@ -585,6 +652,10 @@ export function writeTokenAtomic({ tokenPath, token, mode = 0o600 } = {}) {
  * (`GEMINI_ADVICE_EXTENSION_ID`) or the public `key` in the Chromium manifest
  * template. When no manifest is available (for example a copied bridge
  * directory) it is `null` and the host falls back to a warning.
+ *
+ * Optional concurrency overrides are read from `GEMINI_ADVICE_MAX_INFLIGHT`,
+ * `GEMINI_ADVICE_MAX_INFLIGHT_PER_CLIENT` and
+ * `GEMINI_ADVICE_CONTROL_RESERVE_SLOTS` and clamped to the safe bounds.
  *
  * @param {Record<string, string | undefined>} [env]
  * @param {{home?: string, extensionId?: string, extensionManifestPath?: string}} [options]
@@ -626,6 +697,6 @@ export function loadConfig(env = process.env, options = {}) {
     paths,
     token,
     extensionId,
-    limits: LIMITS,
+    limits: resolveLimits(env),
   };
 }

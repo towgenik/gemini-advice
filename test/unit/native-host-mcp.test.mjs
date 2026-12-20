@@ -564,7 +564,9 @@ describe("native host UDS authentication", () => {
     const authOk = await client.nextJson(2000, "auth_ok");
     assert.equal(authOk.type, "auth_ok");
     assert.equal(authOk.protocol, 1);
-    assert.equal(typeof authOk.maxInflight, "number");
+    assert.equal(authOk.maxInflight, 8);
+    assert.equal(authOk.maxInflightPerClient, 6);
+    assert.equal(authOk.controlReserveSlots, 2);
 
     client.send({ v: 1, type: "ping" });
     const pong = await client.nextJson(2000, "pong");
@@ -801,8 +803,9 @@ describe("MCP server over stdio against a live native host", () => {
     assert.equal(JSON.stringify(progress).includes("SECRET-PROGRESS"), false);
     assert.equal(JSON.stringify(progress).includes("gj_soft_1"), false);
 
-    // wait_s:0 has a 3 s floor plus the 2 s grace: the MCP releases the request
-    // softly instead of waiting for the one-hour transport deadline.
+    // wait_s:0 has a 3 s minimum floor: the MCP soft timer fires at that floor
+    // itself (no added 2 s grace) instead of waiting for the one-hour transport
+    // deadline.
     const cancel = await harness.native.waitFor(
       (frame) => frame.type === "cancel" && frame.id === request.id,
       { label: "soft release cancel", timeoutMs: 8000 },
@@ -868,6 +871,54 @@ describe("MCP server over stdio against a live native host", () => {
     const resultEnvelope = extractAdvicePayload(resultResponse.result.content[0].text);
     assert.equal(resultEnvelope.meta.state, "complete");
     assert.match(resultEnvelope.answer, /final answer/);
+  });
+
+  test("the MCP soft timer fires at wait_s without adding the transport grace", { timeout: 18000 }, async (t) => {
+    const harness = await createHarness();
+    t.after(() => harness.cleanup());
+    const mcp = harness.spawnMcp();
+
+    await mcp.rpc("initialize", INIT_PARAMS);
+    harness.native.send(HELLO);
+    await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
+
+    const callPromise = mcp.rpc("tools/call", {
+      name: "ask",
+      // Above the 3 s minimum floor so the distinction from wait_s + 2 s grace is observable.
+      arguments: { prompt: "soft timer prompt", wait_s: 3.5 },
+    });
+    const request = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "ask request",
+    });
+    // Start the clock once the request is on the wire; the soft timer starts
+    // after send, so it can fire a hair before this timestamp.
+    const started = Date.now();
+    harness.native.send({
+      v: 1,
+      type: "progress",
+      id: request.id,
+      state: "thinking",
+      seq: 1,
+      detail: { job_id: "gj_timer_1" },
+    });
+    const cancel = await harness.native.waitFor(
+      (frame) => frame.type === "cancel" && frame.id === request.id,
+      { label: "soft release cancel", timeoutMs: 6000 },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(cancel.reason, "soft_wait");
+    assert.ok(elapsed >= 3000, `soft release fired before wait_s (${elapsed}ms)`);
+    assert.ok(
+      elapsed < 4600,
+      `soft release added the 2 s transport grace (${elapsed}ms for wait_s=3.5, expected ~3500ms)`,
+    );
+
+    const response = await callPromise;
+    assert.equal(response.error, undefined);
+    const envelope = extractAdvicePayload(response.result.content[0].text);
+    assert.equal(envelope.meta.state, "generating");
+    assert.equal(envelope.meta.job_id, "gj_timer_1");
+    assert.deepEqual(envelope.meta.flags, ["soft_wait"]);
   });
 
   test("prompt calls use the job ceiling as transport deadline regardless of wait_s", { timeout: 30000 }, async (t) => {

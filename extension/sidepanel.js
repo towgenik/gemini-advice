@@ -6,10 +6,11 @@
  * state message arrives. Both the canonical `STATE_SNAPSHOT` / `STATE_PATCH`
  * pair and the compatibility aliases `STATE` / `STATE_UPDATE` are accepted,
  * plus `SETTINGS_CHANGED`; the state is the canonical background shape
- * ({bridge, tab, gemini, queue: [jobSummary], activeJob, paused, lastResult,
- * settings, capabilities, counts}). There is no recurring timer or polling
- * loop; the only timer is a one-shot exponential-backoff reconnect after the
- * port disconnects.
+ * ({bridge, tab, tabs: [tabSummary], gemini, queue: [jobSummary],
+ * activeJobs: [jobSummary], activeJob (legacy alias for the oldest active
+ * job), paused, lastResult, settings, capabilities, counts}). There is no
+ * recurring timer or polling loop; the only timer is a one-shot
+ * exponential-backoff reconnect after the port disconnects.
  *
  * UI -> background messages (over the port):
  *   {type: "GET_STATE"}
@@ -205,10 +206,32 @@ function normalizeJob(raw) {
     id: cleanText(raw.id, 64),
     state: cleanText(raw.state, 32) || "unknown",
     surface: raw.surface === "task" ? "task" : "chat",
+    lane: raw.lane === "long" ? "long" : raw.lane === "short" ? "short" : null,
+    tabId: toFinite(raw.tabId),
     promptPreview: cleanText(raw.promptPreview, MAX_PROMPT_PREVIEW),
     createdAt: toMillis(raw.createdAt),
     startedAt: toMillis(raw.startedAt),
   };
+}
+
+function normalizeTabs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 8)) {
+    if (!isObject(item)) continue;
+    const tabId = toFinite(item.tabId ?? item.id);
+    if (tabId === null) continue;
+    out.push({
+      tabId: Math.trunc(tabId),
+      windowId: toFinite(item.windowId),
+      groupId: normalizeGroupId(item.groupId),
+      url: cleanText(item.url, 300),
+      state: cleanText(item.state, 24) || "unknown",
+      conversationId: cleanText(item.conversationId, 120),
+      leaseJobId: cleanText(item.leaseJobId, 64),
+    });
+  }
+  return out;
 }
 
 function normalizeResult(raw) {
@@ -244,7 +267,7 @@ function countValue(value, fallback) {
   return Math.max(0, Math.trunc(number));
 }
 
-function normalizeCounts(source, queueLength, hasActive) {
+function normalizeCounts(source, queueLength, activeCount) {
   const counts = isObject(source.counts) ? source.counts : {};
   const queueSource = isObject(source.queueCounts) ? source.queueCounts : {};
 
@@ -259,7 +282,7 @@ function normalizeCounts(source, queueLength, hasActive) {
 
   return {
     queued: countValue(counts.queued ?? queueSource.pending ?? queueSource.queued, queueLength),
-    active: countValue(counts.active ?? queueSource.active, hasActive ? 1 : 0),
+    active: countValue(counts.active ?? queueSource.active, activeCount),
     completed: countValue(counts.done ?? counts.completed ?? queueSource.completed, 0),
     failed: countValue(counts.failed ?? queueSource.failed, 0),
     audit: auditCount,
@@ -290,7 +313,18 @@ function normalizeState(raw) {
     .filter((job) => job !== null && job.id !== "")
     .slice(0, MAX_QUEUE_ACCEPT);
 
-  const activeJob = normalizeJob(source.activeJob);
+  const activeJobs = Array.isArray(source.activeJobs)
+    ? source.activeJobs
+        .map(normalizeJob)
+        .filter((job) => job !== null && job.id !== "")
+        .slice(0, 20)
+    : [];
+  const legacyActiveJob = normalizeJob(source.activeJob);
+  if (activeJobs.length === 0 && legacyActiveJob && legacyActiveJob.id !== "") {
+    activeJobs.push(legacyActiveJob);
+  }
+  const activeJob = (legacyActiveJob && legacyActiveJob.id !== "" ? legacyActiveJob : activeJobs[0]) ?? null;
+  const tabs = normalizeTabs(source.tabs);
   const lastResult = normalizeResult(source.lastResult);
   const paused =
     typeof source.paused === "boolean"
@@ -310,14 +344,16 @@ function normalizeState(raw) {
       groupId: normalizeGroupId(tab.groupId),
       paused: tab.paused === true,
     },
+    tabs,
     gemini: {
       status: cleanText(gemini.status, 40) || "unknown",
     },
     queue,
     activeJob,
+    activeJobs,
     lastResult,
     settings: { paused },
-    counts: normalizeCounts(source, queue.length, activeJob !== null),
+    counts: normalizeCounts(source, queue.length, activeJobs.length),
     capabilities: {
       taskAvailable: capabilities.taskAvailable === true,
     },
@@ -353,6 +389,9 @@ function mergePatch(base, patch) {
     ) {
       output[key] = value;
       continue;
+    }
+    if (key === "activeJob" && !Array.isArray(patch.activeJobs)) {
+      output.activeJobs = isObject(value) ? [value] : [];
     }
     output[key] = isObject(value) && isObject(current) ? mergePatch(current, value) : value;
   }
@@ -541,8 +580,11 @@ function renderConnection() {
   const tabParts = [state.tab.ready ? "ready" : "not ready"];
   const urlLabel = shortUrl(state.tab.url);
   if (urlLabel) tabParts.push(urlLabel);
+  if (state.tabs.length > 0) {
+    tabParts.push(`${state.tabs.length} ${state.tabs.length === 1 ? "tab" : "tabs"} in pool`);
+  }
   tabParts.push(state.tab.groupId === null ? "not grouped" : `group ${state.tab.groupId}`);
-  if (state.tab.paused) tabParts.push("paused");
+  if (state.settings.paused) tabParts.push("paused");
   setTone(ui.tabDot, state.tab.ready ? "ok" : state.bridge.connected ? "warn" : "idle");
   ui.tabDetail.textContent = tabParts.join(" · ");
 
@@ -651,28 +693,46 @@ function makeCancelButton(job, label, keyPrefix) {
 
 function renderActiveJob() {
   ui.activeJob.replaceChildren();
-  const job = state.activeJob;
+  const jobs =
+    state.activeJobs.length > 0
+      ? state.activeJobs
+      : state.activeJob !== null
+        ? [state.activeJob]
+        : [];
 
-  if (job === null) {
+  if (jobs.length === 0) {
     ui.activeJob.append(element("p", "empty", "No advice running."));
     return;
   }
 
-  const header = element("div", "job-header");
-  const title = element("h3", "job-title", job.id ? `Job ${job.id}` : "Active advice");
-  const badges = element("div", "badge-row");
-  badges.append(makeBadge(humanizeStatus(job.state), jobStateTone(job.state)));
-  if (job.surface === "task") badges.append(makeBadge("Task surface", "task"));
-  header.append(title, badges);
-  ui.activeJob.append(header);
+  if (jobs.length > 1) {
+    ui.activeJob.append(
+      element("p", "muted small", `${jobs.length} active jobs across the owned Gemini tab pool`),
+    );
+  }
 
-  if (job.promptPreview) ui.activeJob.append(element("p", "job-preview", job.promptPreview));
+  for (const job of jobs) {
+    const card = element("div", "job-row");
+    const main = element("div", "job-main");
+    const header = element("div", "job-header");
+    const title = element("h3", "job-title", job.id ? `Job ${job.id}` : "Active advice");
+    const badges = element("div", "badge-row");
+    badges.append(makeBadge(humanizeStatus(job.state), jobStateTone(job.state)));
+    if (job.surface === "task") badges.append(makeBadge("Task surface", "task"));
+    if (job.lane === "long") badges.append(makeBadge("Long lane", "warn"));
+    header.append(title, badges);
+    main.append(header);
 
-  ui.activeJob.append(buildStageRail(job.state));
-  ui.activeJob.append(element("p", "muted small", describeJobTiming(job)));
+    if (job.promptPreview) main.append(element("p", "job-preview", job.promptPreview));
 
-  if (job.id) {
-    ui.activeJob.append(makeCancelButton(job, `Cancel active job ${job.id}`, "cancel-active"));
+    main.append(buildStageRail(job.state));
+    main.append(element("p", "muted small", describeJobTiming(job)));
+    card.append(main);
+
+    if (job.id) {
+      card.append(makeCancelButton(job, `Cancel active job ${job.id}`, "cancel-active"));
+    }
+    ui.activeJob.append(card);
   }
 }
 
@@ -793,7 +853,15 @@ function stateSummary() {
   parts.push(state.tab.ready ? "Gemini tab ready" : "Gemini tab not ready");
   parts.push(`sign-in ${humanizeStatus(state.gemini.status)}`);
   if (state.settings.paused) parts.push("queue paused");
-  if (state.activeJob !== null) parts.push(`active job ${humanizeStatus(state.activeJob.state)}`);
+  if (state.activeJobs.length > 0) {
+    const states = [...new Set(state.activeJobs.map((job) => humanizeStatus(job.state)))].join("/");
+    parts.push(
+      `${state.activeJobs.length} active ${state.activeJobs.length === 1 ? "job" : "jobs"} ${states}`,
+    );
+  }
+  if (state.tabs.length > 0) {
+    parts.push(`${state.tabs.length} ${state.tabs.length === 1 ? "tab" : "tabs"} in pool`);
+  }
   parts.push(state.queue.length === 0 ? "no advice queued" : `${state.queue.length} advice queued`);
   return parts.join(", ");
 }
