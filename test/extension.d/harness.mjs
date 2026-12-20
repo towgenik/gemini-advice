@@ -273,6 +273,30 @@ function removeScratch(root) {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 }
 
+/**
+ * Seed profile Preferences before launch so Chromium writes downloads into
+ * the scratch directory and permits the mock flow's automatic downloads.
+ * Do not use CDP Browser.setDownloadBehavior instead: its download override
+ * writes the browser's default filename and suppresses
+ * downloads.onDeterminingFilename, so page-initiated extension capture is
+ * never invoked.
+ */
+export function seedDownloadPreferences(layout) {
+  const defaultDir = path.join(layout.profile, "Default");
+  fs.mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
+  const preferences = {
+    download: {
+      default_directory: layout.downloads,
+      prompt_for_download: false,
+      directory_upgrade: true,
+    },
+    savefile: { default_directory: layout.downloads },
+    profile: { default_content_setting_values: { automatic_downloads: 1 } },
+  };
+  fs.writeFileSync(path.join(defaultDir, "Preferences"), JSON.stringify(preferences, null, 2));
+  return preferences;
+}
+
 // ---------------------------------------------------------------------------
 // Browser discovery
 // ---------------------------------------------------------------------------
@@ -1572,6 +1596,7 @@ export async function launchBrowser(options = {}) {
 
   try {
     layout = createScratchLayout("browser");
+    seedDownloadPreferences(layout);
     const staged = options.extensionDir
       ? { dir: path.resolve(options.extensionDir) }
       : await stageExtension({ browser: "chrome", outDir: layout.stage, repoRoot: options.repoRoot });
@@ -1621,16 +1646,10 @@ export async function launchBrowser(options = {}) {
     });
     session.attachCdp(cdp);
     await cdp.send("Target.setDiscoverTargets", { discover: true });
-    // Real downloads (media capture e2e) land inside the scratch layout. The
-    // command is best-effort: a browser without the Browser domain still runs
-    // every test that does not download.
-    await cdp
-      .send("Browser.setDownloadBehavior", {
-        behavior: "allow",
-        downloadPath: layout.downloads,
-        eventsEnabled: true,
-      })
-      .catch(() => {});
+    // Downloads are routed into the scratch layout by seedDownloadPreferences,
+    // not Browser.setDownloadBehavior: the CDP override bypasses extension
+    // filename determination (downloads.onDeterminingFilename is not
+    // dispatched) and saves page downloads under their page-provided name.
     return session;
   } catch (error) {
     if (session) {
@@ -2060,6 +2079,21 @@ async function runSelfCheck() {
     assert.equal(isExtensionWorkerTarget({ type: "page", url: `chrome-extension://${id}/popup.html` }, id), false);
     assert.equal(isExtensionWorkerTarget({ type: "service_worker", url: `chrome-extension://${id}/background.js` }, null), true);
     assert.equal(isExtensionWorkerTarget({ type: "service_worker", url: "https://example.test/background.js" }, null), false);
+  });
+
+  check("profile download preferences stay inside scratch and allow automatic downloads", () => {
+    const layout = createScratchLayout("selfcheck-downloads");
+    try {
+      const seeded = seedDownloadPreferences(layout);
+      const onDisk = JSON.parse(fs.readFileSync(path.join(layout.profile, "Default", "Preferences"), "utf8"));
+      assert.equal(onDisk.download.default_directory, layout.downloads);
+      assert.equal(onDisk.download.prompt_for_download, false);
+      assert.equal(onDisk.profile.default_content_setting_values.automatic_downloads, 1);
+      assert.equal(assertInside(layout.root, onDisk.download.default_directory, "download directory"), layout.downloads);
+      assert.deepEqual(seeded, onDisk);
+    } finally {
+      removeScratch(layout.root);
+    }
   });
 
   check("browser env points HOME and XDG into scratch and drops the desktop", () => {

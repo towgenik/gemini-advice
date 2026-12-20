@@ -1840,3 +1840,468 @@ test("selectors: an upsell row is never chosen as the approval control", () => {
   const S = loadSelectors();
   assert.equal(S.findTaskApprovalButton(doc), start, "an upsell row matching 'continue' must be skipped");
 });
+
+test("selectors: live tool specs place Deep research under More tools and Canvas top-level", () => {
+  const S = loadSelectors();
+  const deep = S.resolveToolSpec("Deep research");
+  assert.equal(deep.parent, "More tools");
+  assert.equal(deep.nestedParent, null);
+  const canvas = S.resolveToolSpec("Canvas");
+  assert.equal(canvas.parent, null);
+  assert.equal(canvas.nestedParent, "More tools");
+  assert.equal(S.resolveToolSpec("Search Google").jslog, "259027");
+  assert.equal(S.resolveToolSpec("Create image").jslog, "271906");
+  assert.equal(S.resolveToolSpec("Create video").jslog, "255043");
+  assert.equal(S.resolveToolSpec("Create music").jslog, "297655");
+  assert.equal(S.resolveToolSpec("Guided learning").jslog, "272446");
+  assert.equal(S.resolveToolSpec("More tools").jslog, "308513");
+
+  // Live Search Google row: jslog 259027 is the fallback when the text differs.
+  const searchDom = createDom();
+  const menu = searchDom.element("div", { role: "menu" });
+  searchDom.append(searchDom.doc, menu);
+  const searchRow = searchDom.element(
+    "gem-menu-item",
+    { role: "menuitemcheckbox", jslog: "259027" },
+    ["Different text"],
+  );
+  searchDom.append(menu, searchRow);
+  const resolved = S.resolveToolMenuItem(searchDom.doc, "Search Google");
+  assert.equal(resolved.status, "ok");
+  assert.equal(resolved.item, searchRow);
+  assert.equal(
+    S.resolveToolMenuItem(searchDom.doc, "Canvas").status,
+    "missing",
+    "one tool's jslog never satisfies another tool",
+  );
+
+  // Normal menu: Deep research is absent top-level until More tools exists.
+  const normal = createDom();
+  const normalMenu = normal.element("div", { role: "menu" });
+  normal.append(normal.doc, normalMenu);
+  const more = normal.element(
+    "gem-menu-item",
+    { role: "menuitem", jslog: "308513", "aria-haspopup": "menu" },
+    ["More tools"],
+  );
+  normal.append(normalMenu, more);
+  assert.equal(S.resolveToolMenuItem(normal.doc, "Deep research").status, "missing");
+  const submenu = normal.element("div", { role: "menu" });
+  normal.append(normalMenu, submenu);
+  const nestedDeep = normal.element(
+    "gem-menu-item",
+    { role: "menuitemcheckbox", jslog: "251250" },
+    ["Deep research"],
+  );
+  normal.append(submenu, nestedDeep);
+  const nestedResolved = S.resolveToolMenuItem(normal.doc, "Deep research");
+  assert.equal(nestedResolved.status, "ok");
+  assert.equal(nestedResolved.item, nestedDeep);
+
+  // Canvas is top-level live; a legacy row nested under More tools still works.
+  const canvasTop = createDom();
+  const topMenu = canvasTop.element("div", { role: "menu" });
+  canvasTop.append(canvasTop.doc, topMenu);
+  const topCanvas = canvasTop.element(
+    "gem-menu-item",
+    { role: "menuitemcheckbox", jslog: "251249" },
+    ["Canvas"],
+  );
+  canvasTop.append(topMenu, topCanvas);
+  assert.equal(S.resolveToolMenuItem(canvasTop.doc, "Canvas").item, topCanvas);
+
+  const legacy = createDom();
+  const legacyMenu = legacy.element("div", { role: "menu" });
+  legacy.append(legacy.doc, legacyMenu);
+  legacy.append(legacyMenu, legacy.element("gem-menu-item", { role: "menuitem" }, ["More tools"]));
+  const legacyCanvas = legacy.element("gem-menu-item", { role: "menuitemcheckbox" }, ["Canvas"]);
+  legacy.append(legacyMenu, legacyCanvas);
+  assert.equal(S.resolveToolMenuItem(legacy.doc, "Canvas").item, legacyCanvas);
+});
+
+test("selectors: tool menu identity prefers live exact rows and refuses mixed upsell/disabled rows", () => {
+  const { doc, element, append } = createDom();
+  const menu = element("div", { role: "menu" });
+  append(doc, menu);
+  const disabledExact = element(
+    "gem-menu-item",
+    { role: "menuitemcheckbox", "aria-disabled": "true" },
+    ["Deep research"],
+  );
+  const liveExact = element("gem-menu-item", { role: "menuitemcheckbox" }, ["Deep research"]);
+  let liveClicks = 0;
+  liveExact.click = () => {
+    liveClicks += 1;
+  };
+  append(menu, disabledExact, liveExact);
+  const S = loadSelectors();
+
+  let resolved = S.resolveToolMenuItem(doc, "Deep research");
+  assert.equal(resolved.status, "ok");
+  assert.equal(resolved.item, liveExact, "a disabled exact duplicate must not shadow a live row");
+  assert.equal(S.clickToolMenuItem(doc, "Deep research").ok, true);
+  assert.equal(liveClicks, 1);
+
+  liveExact.setAttribute("hidden", "true");
+  resolved = S.resolveToolMenuItem(doc, "Deep research");
+  assert.equal(resolved.status, "disabled", "when only a disabled exact row exists it is reported disabled");
+  assert.equal(S.clickToolMenuItem(doc, "Deep research").reason, "item_disabled");
+  disabledExact.setAttribute("hidden", "true");
+
+  // Upsell text in a second line/child classifies the whole row as upsell.
+  const upsell = element("gem-menu-item", { role: "menuitemcheckbox" }, [
+    element("span", {}, ["Canvas"]),
+    element("span", {}, ["Try Ultra"]),
+  ]);
+  let upsellClicks = 0;
+  upsell.click = () => {
+    upsellClicks += 1;
+  };
+  append(menu, upsell);
+  resolved = S.resolveToolMenuItem(doc, "Canvas");
+  assert.equal(resolved.status, "upsell");
+  assert.equal(S.clickToolMenuItem(doc, "Canvas").reason, "item_upsell");
+  assert.equal(upsellClicks, 0);
+  upsell.setAttribute("hidden", "true");
+
+  // An upsell duplicate before a live exact row must not shadow the live row.
+  const upsellFirst = element("gem-menu-item", { "aria-label": "Search Google" }, [
+    "Search Google",
+    "Upgrade to Ultra",
+  ]);
+  const liveSearch = element("gem-menu-item", {}, ["Search Google"]);
+  append(menu, upsellFirst, liveSearch);
+  assert.equal(S.resolveToolMenuItem(doc, "Search Google").item, liveSearch);
+
+  // Search chip matching is per tool as well.
+  const chipDom = createDom();
+  append(chipDom.doc, chipDom.element("button", { "aria-label": "Deselect Search Google" }, ["Search Google"]));
+  const chipSelectors = loadSelectors();
+  assert.equal(chipSelectors.isToolActive(chipDom.doc, "Search Google"), true);
+  assert.equal(chipSelectors.isToolActive(chipDom.doc, "Deep research"), false);
+  assert.equal(chipSelectors.isToolActive(chipDom.doc, "Canvas"), false);
+  assert.equal(chipSelectors.isToolActive(chipDom.doc, "Create image"), false);
+});
+
+test("selectors: live Temporary Chat class evidence and the normal toggle do not collide", () => {
+  const S = loadSelectors({ URLSearchParams });
+
+  const normal = createDom({ location: pageLocation("https://gemini.google.com/app") });
+  normal.append(normal.doc, normal.element("div", { contenteditable: "true" }));
+  const onToggle = normal.element("button", { "aria-label": "Turn on temporary chat" });
+  normal.append(normal.doc, onToggle);
+  assert.equal(S.findTemporaryChatOnControl(normal.doc), onToggle);
+  assert.equal(S.temporaryChatEvidence(normal.doc), "none");
+  assert.equal(S.isTemporaryChat(normal.doc), false, "Turn on temporary chat is normal-chat evidence");
+
+  const temporary = createDom({ location: pageLocation("https://gemini.google.com/app") });
+  temporary.append(
+    temporary.doc,
+    temporary.element("chat-window", { class: "center-input-layout show-lm-background is-temporary-chat" }, [
+      temporary.element("rich-textarea", {}, [
+        temporary.element("div", { class: "ql-editor", contenteditable: "true" }),
+      ]),
+      temporary.element("button", { "aria-label": "Turn off temporary chat" }),
+    ]),
+  );
+  assert.equal(S.temporaryChatEvidence(temporary.doc), "explicit");
+  assert.equal(S.isTemporaryChat(temporary.doc), true);
+
+  // Live evidence survives after send even though the Turn off button is gone.
+  const afterSend = createDom({ location: pageLocation("https://gemini.google.com/app") });
+  afterSend.append(
+    afterSend.doc,
+    afterSend.element("chat-window", { class: "is-temporary-chat" }, [
+      afterSend.element("model-response", {}, [
+        afterSend.element("div", { class: "response-footer complete" }, ["Done"]),
+      ]),
+      afterSend.element("rich-textarea", {}, [
+        afterSend.element("div", { class: "ql-editor", contenteditable: "true" }),
+      ]),
+    ]),
+  );
+  assert.equal(S.temporaryChatEvidence(afterSend.doc), "explicit");
+  assert.equal(S.findTemporaryChatExit(afterSend.doc), null);
+});
+
+test("selectors: safe New chat anchor requires the opt-in option and a safe /app href", () => {
+  const S = loadSelectors();
+  const dom = createDom();
+  const anchor = dom.element("a", { "aria-label": "New chat", href: "/app" });
+  dom.append(dom.doc, anchor);
+  assert.equal(S.findNewChatControl(dom.doc), null, "anchors are refused by default");
+  assert.equal(S.findNewChatControl(dom.doc, { allowSafeNewChatAnchor: true }), anchor);
+
+  const absolute = createDom();
+  const abs = absolute.element("a", { "aria-label": "Start a new chat", href: "https://gemini.google.com/app?x=1" });
+  absolute.append(absolute.doc, abs);
+  assert.equal(S.findNewChatControl(absolute.doc, { allowSafeNewChatAnchor: true }), abs);
+
+  for (const href of [
+    "https://evil.example/app",
+    "//evil.example/app",
+    "/app/abc",
+    "javascript:alert(1)",
+    "/app/../x",
+    "https://gemini.google.com.evil/app",
+  ]) {
+    const unsafe = createDom();
+    unsafe.append(unsafe.doc, unsafe.element("a", { "aria-label": "New chat", href }));
+    assert.equal(
+      S.findNewChatControl(unsafe.doc, { allowSafeNewChatAnchor: true }),
+      null,
+      `unsafe href must be refused: ${href}`,
+    );
+  }
+
+  const wrongLabel = createDom();
+  wrongLabel.append(wrongLabel.doc, wrongLabel.element("a", { "aria-label": "Open settings", href: "/app" }));
+  assert.equal(S.findNewChatControl(wrongLabel.doc, { allowSafeNewChatAnchor: true }), null);
+
+  const disabled = createDom();
+  const disabledAnchor = disabled.element("a", { "aria-label": "New chat", href: "/app" });
+  disabledAnchor.disabled = true;
+  disabled.append(disabled.doc, disabledAnchor);
+  assert.equal(S.findNewChatControl(disabled.doc, { allowSafeNewChatAnchor: true }), null);
+});
+
+test("selectors: live Deep Research report prefers the immersive panel body and processing cards", () => {
+  const { doc, element, append } = createDom();
+  const body = element("div", { class: "presented-response-container" }, [
+    element("h2", { class: "title-text gds-title-s" }, ["Arithmetic Sum of 2 + 2"]),
+    element("p", {}, ["2 + 2 = 4"]),
+  ]);
+  const report = element("deep-research-immersive-panel", {}, [
+    element("div", { class: "toolbar" }, [
+      element("button", { "aria-label": "Table of contents menu" }, ["Contents"]),
+      element("button", {}, ["Share & Export"]),
+      element("button", {}, ["Show thinking"]),
+    ]),
+    element("div", { "data-test-id": "scroll-container" }, [
+      element("response-container", {}, [element("response-element", {}, [body])]),
+    ]),
+    element("div", { class: "thinking-content" }, ["hidden scratchpad"]),
+  ]);
+  append(doc, element("immersive-panel", {}, [report]));
+  const S = loadSelectors();
+
+  assert.equal(S.getDeepResearchReport(doc), report);
+  assert.equal(S.getDeepResearchReportContent(doc), body);
+  assert.equal(S.getDeepResearchReportContent(report), body);
+
+  const running = element("gem-processing-card", { role: "status" }, ["Creating your report..."]);
+  append(doc, running);
+  assert.deepEqual(plain(S.getDeepResearchReportState(doc)), {
+    present: true,
+    completed: false,
+    running: true,
+  });
+  running.setAttribute("class", "selected ng-star-inserted completed");
+  assert.deepEqual(plain(S.getDeepResearchReportState(doc)), {
+    present: true,
+    completed: true,
+    running: false,
+  });
+
+  const legacy = createDom();
+  const old = legacy.element("immersive-panel", {}, [legacy.element("p", {}, ["legacy"])]);
+  legacy.append(legacy.doc, old);
+  assert.equal(loadSelectors().getDeepResearchReport(legacy.doc), old);
+  assert.equal(loadSelectors().getDeepResearchReportContent(old), old);
+});
+
+test("extract: Deep Research report body excludes toolbar/thinking and collects source anchors", () => {
+  const dom = createDom();
+  const body = dom.element("div", { class: "presented-response-container" }, [
+    dom.element("h2", { class: "title-text gds-title-s" }, ["Arithmetic Sum of 2 + 2"]),
+    dom.element("p", {}, ["The answer is 4."]),
+    dom.element("model-thoughts", {}, ["inline scratchpad must not leak"]),
+  ]);
+  const report = dom.element("deep-research-immersive-panel", {}, [
+    dom.element("button", { "aria-label": "Close panel" }, ["Close"]),
+    dom.element("button", {}, ["Share & Export"]),
+    dom.element("div", { "data-test-id": "scroll-container" }, [
+      dom.element("response-container", {}, [dom.element("response-element", {}, [body])]),
+    ]),
+    dom.element("div", { class: "thinking-content" }, ["Show thinking scratchpad"]),
+    dom.element("a", { "data-test-id": "browse-web-item-link", href: "https://example.org/source-a" }, ["Source A"]),
+    dom.element("a", { "data-test-id": "browse-chip-link", href: "https://example.net/source-b" }, ["Source B"]),
+  ]);
+  dom.append(dom.doc, report);
+  const { S, E } = loadBoth(dom.doc);
+  const host = S.getDeepResearchReport(dom.doc);
+  assert.equal(host, report);
+  const result = E.extractAnswer(host, { sourcesHost: host, includeSourcesPanel: true });
+  assert.match(result.markdown, /Arithmetic Sum of 2 \+ 2/);
+  assert.match(result.markdown, /The answer is 4\./);
+  for (const leaked of ["Share & Export", "Close panel", "Show thinking", "scratchpad"]) {
+    assert.equal(result.markdown.includes(leaked), false, `report markdown leaked: ${leaked}`);
+  }
+  assert.deepEqual(
+    plain(result.citations).map((citation) => citation.url),
+    ["https://example.org/source-a", "https://example.net/source-b"],
+  );
+});
+
+test("selectors: parked task resume selection stays scoped and ignores deny/upsell", () => {
+  const { doc, element, append } = createDom();
+  append(doc, element("gem-segmented-button", {}, [
+    element("button", { "aria-pressed": "false" }, ["Chat"]),
+    element("button", { "aria-pressed": "true" }, ["Task"]),
+  ]));
+  const resume = element("button", { "aria-label": "Resume task" });
+  const cancel = element("button", { "aria-label": "Cancel task" });
+  const upsell = element("button", { "aria-label": "Upgrade to resume" });
+  const parked = element("div", { "data-test-id": "task-parked" }, [cancel, upsell, resume]);
+  append(doc, parked);
+  const S = loadSelectors();
+  assert.equal(S.findTaskResumeButton(doc), resume);
+  const attention = S.getTaskAttention(doc);
+  assert.equal(attention.parked, true);
+  assert.equal(attention.resumeButton, resume);
+
+  const outside = createDom();
+  outside.append(outside.doc, outside.element("button", { "aria-label": "Resume task" }));
+  assert.equal(loadSelectors().findTaskResumeButton(outside.doc), null, "unscoped Resume buttons are ignored");
+
+  resume.disabled = true;
+  assert.equal(S.findTaskResumeButton(doc), null, "disabled resume is never returned");
+  resume.disabled = false;
+  resume.setAttribute("hidden", "true");
+  const iconResume = element("button", { "data-test-id": "resume-task" });
+  append(parked, iconResume);
+  assert.equal(S.findTaskResumeButton(doc), iconResume, "an explicit resume hint inside the parked scope is accepted");
+  iconResume.setAttribute("hidden", "true");
+  assert.equal(S.findTaskResumeButton(doc), null, "deny and upsell controls are never returned as resume");
+});
+
+test("selectors: Create image live overflow controls and strict download labels", () => {
+  const { doc, element, append } = createDom();
+  const near = element("button", {
+    class: "mdc-icon-button",
+    "aria-label": "More options",
+    "aria-haspopup": "menu",
+    jslog: "357040",
+  });
+  const container = element("div", { class: "image-container" }, [
+    element("img", { src: "blob:https://gemini.google.com/x", class: "image loaded", width: "1024", height: "1024" }),
+    near,
+  ]);
+  const bottom = element(
+    "button",
+    { "aria-label": "Show more options", "aria-haspopup": "true", jslog: "305704" },
+    ["Show more options"],
+  );
+  const single = element("single-image", { class: "generated-image large luminous-layout" }, [container]);
+  append(doc, single, bottom);
+  const S = loadSelectors();
+
+  assert.equal(S.findMediaMenuButton(container), near);
+  assert.equal(S.findMediaMenuButton(single), near);
+  assert.equal(S.findMediaMenuButton(doc), near, "near-image More options wins over bottom toolbar");
+  assert.equal(S.findMediaDownloadButton(doc), null, "live UI has no direct download button");
+
+  const bottomOnly = createDom();
+  const onlyBottom = bottomOnly.element("button", { "aria-label": "Show more options" }, ["Show more options"]);
+  bottomOnly.append(bottomOnly.doc, onlyBottom);
+  assert.equal(loadSelectors().findMediaMenuButton(bottomOnly.doc), onlyBottom);
+
+  const re = S.MEDIA_DOWNLOAD_MENU_LABEL_RE;
+  for (const label of ["Download", "Download image", "Download full size image", "download video", "Download audio"]) {
+    assert.equal(re.test(label), true, label);
+  }
+  for (const label of ["Download app", "Download Gemini", "Upgrade to download", "Download all", "Try Ultra"]) {
+    assert.equal(re.test(label), false, label);
+  }
+  assert.ok(S.SELECTORS.mediaDownloadMenuItem.some((selector) => selector.includes('jslog="185865"')));
+  assert.ok(S.SELECTORS.mediaDownloadMenuItem.some((selector) => selector.includes('image-download-button')));
+  assert.ok(S.SELECTORS.mediaMenuButton.includes('button[aria-label="More options"]'));
+});
+
+test("extract: media controls prefer the live overflow menu and refuse Download app", () => {
+  const dom = createDom();
+  const { element, append, doc } = dom;
+  const near = element("button", {
+    class: "mdc-icon-button",
+    "aria-label": "More options",
+    "aria-haspopup": "menu",
+    jslog: "357040",
+  });
+  const img = element("img", {
+    src: "blob:https://gemini.google.com/img-1",
+    alt: "generated",
+    width: "1024",
+    height: "1024",
+    class: "image loaded",
+  });
+  const container = element("div", { class: "image-container" }, [img, near]);
+  const single = element("single-image", { class: "generated-image large luminous-layout" }, [container]);
+  const host = element("div", { class: "markdown-main-panel" }, [single]);
+  append(doc, host);
+  const E = loadExtract(doc);
+
+  const result = E.extractAnswer(host, { includeMediaHandles: true });
+  assert.equal(result.media.length, 1);
+  assert.equal(result.media[0].url, "blob:https://gemini.google.com/img-1");
+  assert.equal(result.media[0].kind, "image");
+  assert.equal(result.media[0].downloadSelector, undefined);
+  assert.equal(result.mediaHandles.length, 1);
+  assert.equal(result.mediaHandles[0].control.kind, "menu");
+  assert.equal(result.mediaHandles[0].control.element, near);
+  assert.match(result.mediaHandles[0].control.selector, /More options/);
+
+  // A same-container "Download app" button is never paired with media.
+  const appDom = createDom();
+  const appNear = appDom.element("button", { "aria-label": "More options", "aria-haspopup": "menu" });
+  const appImg = appDom.element("img", {
+    src: "blob:https://gemini.google.com/img-2",
+    alt: "generated",
+    width: "512",
+    height: "512",
+  });
+  const appContainer = appDom.element("div", { class: "image-container" }, [
+    appImg,
+    appDom.element("button", { "aria-label": "Download app" }, ["Download app"]),
+    appNear,
+  ]);
+  const appHost = appDom.element("div", { class: "markdown-main-panel" }, [
+    appDom.element("generated-image", {}, [appContainer]),
+  ]);
+  appDom.append(appDom.doc, appHost);
+  const appResult = loadExtract(appDom.doc).extractAnswer(appHost, { includeMediaHandles: true });
+  assert.equal(appResult.mediaHandles[0].control.kind, "menu");
+  assert.equal(appResult.mediaHandles[0].control.element, appNear);
+
+  // Only Download app and no safe menu: no control, never the app download.
+  const refusedDom = createDom();
+  const refusedContainer = refusedDom.element("div", { class: "image-container" }, [
+    refusedDom.element("img", {
+      src: "blob:https://gemini.google.com/img-3",
+      alt: "generated",
+      width: "256",
+      height: "256",
+    }),
+    refusedDom.element("button", { "aria-label": "Download app" }, ["Download app"]),
+  ]);
+  const refusedHost = refusedDom.element("div", { class: "markdown-main-panel" }, [
+    refusedDom.element("generated-image", {}, [refusedContainer]),
+  ]);
+  refusedDom.append(refusedDom.doc, refusedHost);
+  const refused = loadExtract(refusedDom.doc).extractAnswer(refusedHost, { includeMediaHandles: true });
+  assert.equal(refused.mediaHandles[0].control, null);
+
+  // Legacy strict direct buttons still win when present.
+  const legacy = createDom();
+  const legacyButton = legacy.element("button", { "aria-label": "Download full size image" });
+  const legacyHost = legacy.element("div", { class: "markdown-main-panel" }, [
+    legacy.element("figure", {}, [
+      legacy.element("img", { src: "https://cdn.example/legacy.png", alt: "legacy", width: "64", height: "64" }),
+      legacyButton,
+    ]),
+  ]);
+  legacy.append(legacy.doc, legacyHost);
+  const legacyResult = loadExtract(legacy.doc).extractAnswer(legacyHost, { includeMediaHandles: true });
+  assert.equal(legacyResult.mediaHandles[0].control.kind, "button");
+  assert.equal(legacyResult.mediaHandles[0].control.element, legacyButton);
+  assert.equal(legacyResult.media[0].downloadSelector, 'button[aria-label="Download full size image"]');
+});

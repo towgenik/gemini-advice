@@ -86,13 +86,13 @@ export const SERVER_VERSION = "0.2.0";
 /** MCP protocol revisions this server understands, newest first. */
 export const MCP_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
-/** Default bridge deadline when a caller omits `wait_s` (2 minutes). */
+/** Default bridge deadline when a caller omits `wait_s` (30 seconds). */
 export const DEFAULT_WAIT_MS = WAIT_DEFAULTS.ask;
 
-/** Shorter default for `detach:true`, which should return a job handle fast. */
+/** Shorter default for `detach:true`, which should return a job handle fast (5 seconds). */
 export const DETACH_WAIT_MS = WAIT_DEFAULTS.detach;
 
-/** Short bound for control-plane `status` calls. */
+/** Short bound for control-plane `status` calls (5 seconds). */
 export const STATUS_WAIT_MS = WAIT_DEFAULTS.status;
 
 /** Default soft wait for `result` when the caller omits `wait_s`. */
@@ -108,7 +108,7 @@ export const RESULT_WAIT_MAX_MS = WAIT_DEFAULTS.resultMax;
  */
 export const DEFAULT_WAIT_GRACE_MS = WAIT_DEFAULTS.grace;
 
-/** A zero or tiny `wait_s` still gets this much time to complete a round trip. */
+/** A zero or tiny `wait_s` still gets this much time to complete a round trip (3 seconds). */
 export const MIN_WAIT_MS = WAIT_DEFAULTS.minimum;
 
 /** Transport hard deadline for job-scoped calls: the job ceiling, not wait_s. */
@@ -354,7 +354,7 @@ const WAIT_S_PROPERTY = Object.freeze({
   minimum: 0,
   maximum: TIMEOUTS.hardCeiling / 1000,
   description:
-    "Soft wait bound in seconds (not milliseconds), 0-3600; the bridge converts it to a millisecond deadline. Default 120 s. On expiry the call returns state \"generating\" with a job_id and the job keeps running - collect it once with result; do not resend and do not poll.",
+    "Soft wait bound in seconds (not milliseconds), 0-3600; the bridge converts it to a millisecond deadline. Default 30 s (5 s with detach:true). On expiry the call returns state \"generating\" with a job_id and the job keeps running - collect it once with result; do not resend and do not poll.",
 });
 
 const RESULT_WAIT_S_PROPERTY = Object.freeze({
@@ -362,7 +362,7 @@ const RESULT_WAIT_S_PROPERTY = Object.freeze({
   minimum: 0,
   maximum: RESULT_WAIT_MAX_MS / 1000,
   description:
-    "Soft wait bound in seconds, 0-300 (default 30). On expiry you get the current state with wait_timeout and the job_id; page or collect later with offset/next_offset - do not poll.",
+    "Soft wait bound in seconds, 0-180 (default 20). On expiry you get a live handle with state generating (or the current attention state), soft_wait and wait_timeout flags, and job_id; page or collect later with offset/next_offset - do not poll.",
 });
 
 const APPROVE_WAIT_S_PROPERTY = Object.freeze({
@@ -370,7 +370,7 @@ const APPROVE_WAIT_S_PROPERTY = Object.freeze({
   minimum: 0,
   maximum: TIMEOUTS.hardCeiling / 1000,
   description:
-    "Soft wait bound in seconds for the next outcome after the approval (default 120). On expiry you get the current state with wait_timeout and the job_id; use result - do not resend approve.",
+    "Soft wait bound in seconds for the next outcome after the approval (default 30). On expiry you get the current state with wait_timeout (and generating plus soft_wait while work continues) and the job_id; use result - do not resend approve.",
 });
 
 const MAX_CHARS_PROPERTY = Object.freeze({
@@ -1241,6 +1241,44 @@ export function createUdsClient({
 
 const META_BUDGET_BYTES = 1800;
 const ERROR_STATES = new Set(["failed", "cancelled", "timed_out", "ambiguous"]);
+/** Largest materialized media size a result may claim (2 GiB). */
+const MEDIA_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+/** Content hash is exactly one lowercase hex SHA-256 digest. */
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Bounded, sanitized compact form of one captured-media entry. Only the
+ * documented local-file fields survive; page-controlled URLs, filenames and
+ * arbitrary keys are dropped and control/bidi/ANSI sequences are stripped.
+ */
+export function formatMediaMeta(item) {
+  if (!isObject(item) || typeof item.path !== "string") return undefined;
+  const path = truncateUtf8(sanitizeText(item.path), 160).text;
+  if (path.length === 0) return undefined;
+  const kind = truncateUtf8(sanitizeText(typeof item.kind === "string" ? item.kind : "file"), 32).text;
+  const mime = truncateUtf8(
+    sanitizeText(typeof item.mime === "string" ? item.mime : "application/octet-stream"),
+    128,
+  ).text;
+  const media = {
+    kind: kind.length > 0 ? kind : "file",
+    path,
+    mime: mime.length > 0 ? mime : "application/octet-stream",
+  };
+  if (typeof item.width === "number" && Number.isFinite(item.width)) {
+    media.width = Math.max(0, Math.floor(item.width));
+  }
+  if (typeof item.height === "number" && Number.isFinite(item.height)) {
+    media.height = Math.max(0, Math.floor(item.height));
+  }
+  if (Number.isSafeInteger(item.bytes) && item.bytes >= 0 && item.bytes <= MEDIA_MAX_BYTES) {
+    media.bytes = item.bytes;
+  }
+  if (typeof item.sha256 === "string" && SHA256_HEX_RE.test(item.sha256)) {
+    media.sha256 = item.sha256;
+  }
+  return media;
+}
 
 /**
  * Bounded, sanitized approval metadata for the compact result meta. Page text
@@ -1332,11 +1370,11 @@ function buildCompactMeta(result, { previewTruncated = false } = {}) {
     const media = [];
     for (const item of result.media) {
       if (media.length >= 10) break;
-      if (!isObject(item) || typeof item.path !== "string") continue;
-      const mediaPath = truncateUtf8(sanitizeText(item.path), 160).text;
-      const next = [...media, mediaPath];
+      const compact = formatMediaMeta(item);
+      if (compact === undefined) continue;
+      const next = [...media, compact];
       if (jsonSize({ ...meta, media: next }) > META_BUDGET_BYTES) break;
-      media.push(mediaPath);
+      media.push(compact);
     }
     if (media.length > 0) meta.media = media;
   }
@@ -1344,7 +1382,7 @@ function buildCompactMeta(result, { previewTruncated = false } = {}) {
   return meta;
 }
 
-function formatResultText(result, { maxChars } = {}) {
+export function formatResultText(result, { maxChars } = {}) {
   const answer = typeof result.answer === "string" ? result.answer : "";
   const budget =
     typeof maxChars === "number" && Number.isFinite(maxChars)
@@ -1364,7 +1402,7 @@ function formatResultText(result, { maxChars } = {}) {
   return text;
 }
 
-function formatToolResult(result, { maxChars } = {}) {
+export function formatToolResult(result, { maxChars } = {}) {
   const envelope = isObject(result) ? result : {};
   const content = [{ type: "text", text: formatResultText(envelope, { maxChars }) }];
   const out = { content };

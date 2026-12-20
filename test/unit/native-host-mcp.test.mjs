@@ -20,7 +20,13 @@ import { fileURLToPath } from "node:url";
 import { generateToken, writeTokenAtomic } from "../../bridge/config.mjs";
 import { createNativeFrameDecoder, encodeNativeFrame } from "../../bridge/framing.mjs";
 import { TIMEOUTS, WAIT_DEFAULTS, extractAdvicePayload } from "../../bridge/protocol.mjs";
-import { MCP_PROTOCOL_VERSIONS } from "../../bridge/mcp-server.mjs";
+import {
+  MCP_PROTOCOL_VERSIONS,
+  buildSoftWaitResult,
+  formatMediaMeta,
+  formatResultText,
+  formatToolResult,
+} from "../../bridge/mcp-server.mjs";
 import { startHost } from "../../bridge/native-host.mjs";
 
 const TEST_ROOT = "/tmp/opencode";
@@ -419,6 +425,125 @@ async function createHarness(startOptions = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// MCP result formatting (pure exported helpers)
+// ---------------------------------------------------------------------------
+
+describe("MCP compact result and soft-wait builders", () => {
+  test("buildSoftWaitResult marks result waits with soft_wait and wait_timeout", () => {
+    const result = buildSoftWaitResult({
+      jobId: "gj_res",
+      method: "gemini.result",
+      surface: "task",
+      startedAt: Date.now() - 25,
+    });
+    assert.equal(result.isError, undefined);
+    assert.equal(result.content.length, 1);
+    const parsed = extractAdvicePayload(result.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.meta.state, "generating");
+    assert.equal(parsed.meta.job_id, "gj_res");
+    assert.equal(parsed.meta.surface, "task");
+    assert.deepEqual(parsed.meta.flags, ["soft_wait", "wait_timeout"]);
+    assert.ok(parsed.meta.timing.elapsed_ms >= 20);
+    assert.equal(parsed.answer, "");
+
+    const ask = buildSoftWaitResult({ jobId: "gj_ask", method: "gemini.ask", startedAt: Date.now() });
+    const askMeta = extractAdvicePayload(ask.content[0].text).meta;
+    assert.equal(askMeta.state, "generating");
+    assert.deepEqual(askMeta.flags, ["soft_wait"]);
+  });
+
+  test("formatToolResult preserves bounded media metadata objects", () => {
+    const sha = "d".repeat(64);
+    const tool = formatToolResult({
+      schema: "gemini.result.v1",
+      state: "complete",
+      job_id: "gj_media",
+      answer: "done",
+      media: [
+        {
+          kind: "image",
+          path: "/home/user/Downloads/gemini-advice/gj_media/00-image.png",
+          mime: "image/png",
+          width: 1024.9,
+          height: 1024,
+          bytes: 4096,
+          sha256: sha,
+          url: "https://lh3.googleusercontent.com/secret.png",
+          filename: "page-name.png",
+          extra: "drop-me",
+        },
+        {
+          kind: "video",
+          path: "/tmp/out/01-video.mp4",
+          mime: "video/mp4",
+          width: "bad",
+          bytes: -5,
+          sha256: "not-a-hash",
+        },
+        { kind: "image", path: "" },
+        "not-an-object",
+      ],
+    });
+    assert.equal(tool.isError, undefined);
+    const parsed = extractAdvicePayload(tool.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.meta.media.length, 2);
+    assert.deepEqual(parsed.meta.media[0], {
+      kind: "image",
+      path: "/home/user/Downloads/gemini-advice/gj_media/00-image.png",
+      mime: "image/png",
+      width: 1024,
+      height: 1024,
+      bytes: 4096,
+      sha256: sha,
+    });
+    for (const forbidden of ["url", "filename", "extra"]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed.meta.media[0], forbidden), false, forbidden);
+    }
+    assert.equal(parsed.meta.media[1].kind, "video");
+    assert.equal(parsed.meta.media[1].mime, "video/mp4");
+    assert.equal("width" in parsed.meta.media[1], false);
+    assert.equal("bytes" in parsed.meta.media[1], false);
+    assert.equal("sha256" in parsed.meta.media[1], false);
+
+    const bounded = formatToolResult({
+      state: "complete",
+      media: Array.from({ length: 12 }, (_, index) => ({
+        kind: "image",
+        path: `/tmp/${index}-${"x".repeat(120)}.png`,
+        mime: "image/png",
+        width: 1,
+        height: 1,
+        bytes: 1,
+        sha256: sha,
+      })),
+    });
+    const boundedMeta = extractAdvicePayload(bounded.content[0].text).meta;
+    assert.ok(boundedMeta.media.length > 0 && boundedMeta.media.length <= 10);
+    assert.ok(
+      new TextEncoder().encode(JSON.stringify(boundedMeta)).byteLength <= 1800,
+      "compact media metadata stays inside the meta budget",
+    );
+
+    const dirty = formatMediaMeta({
+      kind: "image\u001b[31m",
+      path: "/tmp/a\u001b[31m\u0000.png",
+      mime: "image/png\u0000",
+      width: -4,
+    });
+    assert.equal(dirty.path.includes("\u001b"), false);
+    assert.equal(dirty.path.includes("\u0000"), false);
+    assert.equal(dirty.mime.includes("\u0000"), false);
+    assert.equal(dirty.width, 0);
+    assert.equal(formatMediaMeta({ kind: "image" }), undefined);
+    const text = formatResultText({ state: "complete", media: [{ path: "/tmp/x.png" }] });
+    assert.equal(extractAdvicePayload(text).meta.media[0].kind, "file");
+    assert.equal(extractAdvicePayload(text).meta.media[0].mime, "application/octet-stream");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // UDS authentication at the host
 // ---------------------------------------------------------------------------
 
@@ -506,11 +631,21 @@ describe("MCP server over stdio against a live native host", () => {
     assert.deepEqual(approve.inputSchema.properties.action.enum, ["approve", "reject"]);
     assert.equal(approve.inputSchema.properties.job_id.type, "string");
     assert.equal(approve.inputSchema.additionalProperties, false);
+    assert.equal(approve.inputSchema.properties.wait_s.type, "number");
+    assert.equal(approve.inputSchema.properties.wait_s.minimum, 0);
+    assert.equal(approve.inputSchema.properties.wait_s.maximum, TIMEOUTS.hardCeiling / 1000);
+    assert.equal(approve.inputSchema.properties.wait_s.maximum, 3600);
+    assert.match(approve.inputSchema.properties.wait_s.description, /default 30/i);
+    assert.match(approve.inputSchema.properties.wait_s.description, /wait_timeout/);
 
     const ask = list.result.tools.find((tool) => tool.name === "ask");
     assert.equal(ask.inputSchema.properties.wait_s.maximum, TIMEOUTS.hardCeiling / 1000);
+    assert.match(ask.inputSchema.properties.wait_s.description, /Default 30 s/i);
     const resultTool = list.result.tools.find((tool) => tool.name === "result");
     assert.equal(resultTool.inputSchema.properties.wait_s.maximum, WAIT_DEFAULTS.resultMax / 1000);
+    assert.equal(resultTool.inputSchema.properties.wait_s.maximum, 180);
+    assert.match(resultTool.inputSchema.properties.wait_s.description, /default 20/i);
+    assert.match(resultTool.inputSchema.properties.wait_s.description, /soft_wait and wait_timeout/);
 
     const started = Date.now();
     const call = await mcp.rpc("tools/call", { name: "ask", arguments: { prompt: "is anyone there?" } });
@@ -615,12 +750,12 @@ describe("MCP server over stdio against a live native host", () => {
     assert.equal(call.error.code, -32000);
     assert.equal(call.error.data.code, "timeout");
     assert.equal(call.error.data.detail.reason, "job_id_unavailable");
-    assert.ok(elapsed < 8000, `timeout took ${elapsed}ms`);
+    assert.ok(elapsed < 10000, `timeout took ${elapsed}ms`);
 
     // The soft release closes the request but must not look like a hard kill.
     const cancel = await harness.native.waitFor(
       (frame) => frame.type === "cancel" && frame.id === request.id,
-      { label: "soft release cancel", timeoutMs: 6000 },
+      { label: "soft release cancel", timeoutMs: 8000 },
     );
     assert.equal(cancel.reason, "soft_wait");
   });
@@ -666,11 +801,11 @@ describe("MCP server over stdio against a live native host", () => {
     assert.equal(JSON.stringify(progress).includes("SECRET-PROGRESS"), false);
     assert.equal(JSON.stringify(progress).includes("gj_soft_1"), false);
 
-    // wait_s:0 has a 1 s floor plus the 2 s grace: the MCP releases the request
+    // wait_s:0 has a 3 s floor plus the 2 s grace: the MCP releases the request
     // softly instead of waiting for the one-hour transport deadline.
     const cancel = await harness.native.waitFor(
       (frame) => frame.type === "cancel" && frame.id === request.id,
-      { label: "soft release cancel", timeoutMs: 6000 },
+      { label: "soft release cancel", timeoutMs: 8000 },
     );
     assert.equal(cancel.reason, "soft_wait", "a soft release must not look like a hard timeout");
 
@@ -779,14 +914,14 @@ describe("MCP server over stdio against a live native host", () => {
     await harness.native.waitFor((frame) => frame.type === "welcome", { label: "welcome" });
 
     const cases = [
-      { args: { job_id: "gj_r1" }, wait_s: WAIT_DEFAULTS.result / 1000, minDeadline: 40000, maxDeadline: 42000 },
+      { args: { job_id: "gj_r1" }, wait_s: WAIT_DEFAULTS.result / 1000, minDeadline: 31000, maxDeadline: 33000 },
       {
         args: { job_id: "gj_r1", wait_s: 600 },
         wait_s: WAIT_DEFAULTS.resultMax / 1000,
-        minDeadline: 310000,
-        maxDeadline: 312000,
+        minDeadline: 191000,
+        maxDeadline: 193000,
       },
-      { args: { job_id: "gj_r1", wait_s: 0 }, wait_s: 1, minDeadline: 12000, maxDeadline: 13000 },
+      { args: { job_id: "gj_r1", wait_s: 0 }, wait_s: WAIT_DEFAULTS.minimum / 1000, minDeadline: 14000, maxDeadline: 16000 },
     ];
     for (const { args, wait_s, minDeadline, maxDeadline } of cases) {
       const callPromise = mcp.rpc("tools/call", { name: "result", arguments: args });
@@ -818,11 +953,18 @@ describe("MCP server over stdio against a live native host", () => {
 
     await mcp.rpc("initialize", INIT_PARAMS);
 
-    // Missing job_id is rejected locally: nothing reaches the bridge.
+    // Missing job_id and over-cap wait_s are rejected locally: nothing reaches the bridge.
     const invalid = await mcp.rpc("tools/call", { name: "approve", arguments: {} });
     assert.equal(invalid.result, undefined);
     assert.equal(invalid.error.code, -32602);
     assert.equal(invalid.error.data.code, "bad_request");
+    const overCap = await mcp.rpc("tools/call", {
+      name: "approve",
+      arguments: { job_id: "gj_1", wait_s: TIMEOUTS.hardCeiling / 1000 + 1 },
+    });
+    assert.equal(overCap.result, undefined);
+    assert.equal(overCap.error.code, -32602);
+    assert.equal(overCap.error.data.code, "bad_request");
     assert.equal(harness.native.frames.filter((frame) => frame.type === "request").length, 0);
 
     harness.native.send(HELLO);
@@ -882,6 +1024,29 @@ describe("MCP server over stdio against a live native host", () => {
     assert.equal(envelope.meta.approval.auto_start, false);
     assert.ok(envelope.meta.approval.plan.startsWith("Plan step"));
     assert.ok(new TextEncoder().encode(envelope.meta.approval.plan).byteLength <= 200);
+
+    // The schema maximum is accepted and the transport deadline is bounded by
+    // the hard ceiling (the background approval cap is aligned with it).
+    const maxCall = mcp.rpc("tools/call", {
+      name: "approve",
+      arguments: { job_id: "gj_max", action: "approve", wait_s: TIMEOUTS.hardCeiling / 1000 },
+    });
+    const maxRequest = await harness.native.waitFor((frame) => frame.type === "request", {
+      label: "max approve request",
+    });
+    assert.equal(maxRequest.method, "gemini.approve");
+    assert.equal(maxRequest.params.wait_s, TIMEOUTS.hardCeiling / 1000);
+    assert.equal(maxRequest.deadlineMs, TIMEOUTS.hardCeiling);
+    harness.native.send({
+      v: 1,
+      type: "result",
+      id: maxRequest.id,
+      result: { schema: "gemini.result.v1", state: "complete", job_id: "gj_max", answer: "approved done" },
+    });
+    const maxResponse = await maxCall;
+    assert.equal(maxResponse.error, undefined);
+    const maxEnvelope = extractAdvicePayload(maxResponse.result.content[0].text);
+    assert.equal(maxEnvelope.meta.state, "complete");
   });
 
   test("host error detail is allowlisted before it reaches the MCP client", { timeout: 20000 }, async (t) => {

@@ -74,7 +74,7 @@ The extension owns exactly one Gemini tab. It is non-intrusive by design: an age
 No call may stay unresolved. Every layer has a deadline and a terminal outcome, and the shortest applicable deadline wins.
 
 - Outer: the OpenCode MCP `timeout.execution` in object form (900000 ms for normal asks, 1800000+ for Deep Research or Tasks). A scalar timeout can silently shorten execution; always use the object.
-- MCP proxy: `wait_s` (default 120 s, 30 s with `detach: true`, 15 s for status, clamped 0-3600) plus a 2 s grace period on the bridge deadline so the extension's soft-wait result can arrive first. One bounded connect attempt (3 s connect, 3 s auth); never retry in a loop.
+- MCP proxy: `wait_s` (default 30 s for ask/reply/task/approve, 5 s with `detach: true`, 5 s for status, 20 s for result capped at 180 s, minimum floor 3 s, clamped 0-3600) plus a 2 s grace period on the bridge deadline so the extension's soft-wait result can arrive first. One bounded connect attempt (3 s connect, 3 s auth); never retry in a loop.
 - Native host: a per-request deadline (15 min default, 1 h hard ceiling). Expiry sends `cancel` to the extension and `timeout` to the proxy; a proxy disconnect sends `cancel` with `client_disconnected`.
 - Extension: stage budgets from `extension/lib/protocol.js` - 30 s input, 15 s send acceptance, 5 min queue, 5 min thinking stall (10 min Deep Think), 120 s stream stall, 10 s settle, 10 min user/parked, 1 h hard ceiling. These are deadlines, never poll intervals.
 - A soft wait that expires is not an error: return `ok: true` with `state: "generating"` (or `parked`, `requires_action`) and a `job_id`. Do not resend, sleep or poll; at most one more bounded `gemini_result` call is reasonable.

@@ -507,6 +507,9 @@
     '[class*="attachment"]'
   ]);
 
+  // Legacy direct download buttons remain supported (older surface/mock).
+  // The live Create-image UI has no direct button: Download lives in the
+  // near-image "More options" menu and/or the bottom "Show more options" menu.
   const DOWNLOAD_IMAGE_BUTTON_SELECTORS = freezeList([
     'button[aria-label="Download full size image"]',
     '[data-test-id="download-generated-image-button"]',
@@ -514,8 +517,15 @@
   ]);
 
   // Overflow control next to a generated image/video/audio: the real download
-  // is often one menu item deeper. The item label is verified before clicking.
+  // is one menu item deeper. Live near-image trigger is
+  // `button.mdc-icon-button[aria-label="More options"][aria-haspopup="menu"]`
+  // (jslog 357040); the bottom toolbar trigger is
+  // `button[aria-label="Show more options"]` (aria-haspopup="true").
   const MEDIA_MENU_BUTTON_SELECTORS = freezeList([
+    'button.mdc-icon-button[aria-label="More options"]',
+    'button[aria-label="More options"]',
+    'button[aria-haspopup="menu"][aria-label*="More" i]',
+    'button[aria-label="Show more options"]',
     'button[aria-haspopup="menu"]',
     'button[aria-label*="More" i]',
     '[data-test-id*="more-options"]',
@@ -530,15 +540,43 @@
     'figure',
     '.media-container',
     '.image-container',
+    'div.image-container',
     'video-container',
     '.video-container',
     'audio-container',
     '.audio-container'
   ]);
 
+  // Menu items that can carry the real media download action. Identity is
+  // still checked by exact visible label; jslog/test-id are supporting hints,
+  // never permission to click an unrelated "Download app" row.
+  // Live jslog values carry `;track:...` suffixes, so prefix matching is
+  // required (exact `[jslog="185865"]` never matches live). Near-image menu:
+  // `button[role="menuitem"][jslog^="185865"]` text "Download"; bottom toolbar
+  // menu: `gem-menu-item[data-test-id="image-download-button"]` text
+  // "Download image". Generic `[role="menuitem"]` stays last so label matching
+  // in a menu-scoped query can find either row.
+  const MEDIA_DOWNLOAD_MENU_ITEM_SELECTORS = freezeList([
+    'button[jslog^="185865"]',
+    '[jslog^="185865"]',
+    'button.mat-mdc-menu-item[role="menuitem"][jslog^="185865"]',
+    'button[role="menuitem"][jslog^="185865"]',
+    'gem-menu-item[role="menuitem"][data-test-id="image-download-button"]',
+    'gem-menu-item[data-test-id="image-download-button"]',
+    '[data-test-id="image-download-button"]',
+    '[role="menuitem"]',
+    'button.mat-mdc-menu-item',
+    'gem-menu-item',
+    // Legacy exact-equality rungs remain as harmless fallbacks for mocks.
+    'button.mat-mdc-menu-item[role="menuitem"][jslog="185865"]',
+    'button[role="menuitem"][jslog="185865"]'
+  ]);
+
   // The downloadable label is checked strictly: "Download app" or
   // "Download Gemini" must never be clicked from a media overflow menu.
-  const MEDIA_DOWNLOAD_MENU_LABEL_RE = /^download(?:\s+full\s+size\s+image)?$/i;
+  // Live near-image item text is "Download"; bottom toolbar item text is
+  // "Download image".
+  const MEDIA_DOWNLOAD_MENU_LABEL_RE = /^download(?:\s+(?:full\s+size\s+)?(?:image|video|audio))?$/i;
 
   const MODE_MENU_BUTTON_SELECTORS = freezeList([
     '[data-test-id="mode-menu-button"]',
@@ -597,9 +635,10 @@
   ]);
 
   // Tool menus ("Upload & tools"): the live menu exposes Search Google,
-  // Create image/video/music, Canvas (under More tools), Deep research and
-  // Guided learning. Item identity is the exact visible label plus the jslog
-  // code from the research; upsell entries are never clicked.
+  // Create image/video/music, Canvas (top-level), More tools, and inside the
+  // More tools submenu Deep research / Guided learning / Personal Intelligence.
+  // Item identity is the exact visible label plus live jslog codes; upsell
+  // entries are never clicked.
   const TOOL_MENU_CONTAINER_SELECTORS = freezeList([
     '[role="menu"]',
     '[role="listbox"]',
@@ -637,54 +676,59 @@
   // Identity is layered, never one exact English string: canonical label,
   // aliases (menu text), chip aliases (the removable chip's "Deselect X" text),
   // data-test-id fragments and the researched jslog code.
+  // `parent` is the primary nested-menu fallback; `nestedParent` is an
+  // optional secondary fallback for layouts where an item moved. Resolution
+  // always tries the current menu (top-level) first, so both old top-level and
+  // new nested live layouts work. Live 2026-12-20: Deep research + Guided
+  // learning are under More tools; Canvas is top-level (older mock nested it).
   const TOOL_SPECS = Object.freeze([
     Object.freeze({
       id: 'search', label: 'Search Google',
       aliases: freezeList(['search google', 'google search', 'search']),
       chipAliases: freezeList(['search', 'search google']),
-      testIds: freezeList(['search']), jslog: null, parent: null, requiresNewChat: false
+      testIds: freezeList(['search']), jslog: '259027', parent: null, nestedParent: null, requiresNewChat: false
     }),
     Object.freeze({
       id: 'deep_research', label: 'Deep research',
       aliases: freezeList(['deep research', 'deep-research']),
       chipAliases: freezeList(['deep research']),
-      testIds: freezeList(['deep-research', 'deep_research']), jslog: '251250', parent: null, requiresNewChat: true
+      testIds: freezeList(['deep-research', 'deep_research']), jslog: '251250', parent: 'More tools', nestedParent: null, requiresNewChat: true
     }),
     Object.freeze({
       id: 'canvas', label: 'Canvas',
       aliases: freezeList(['canvas']),
       chipAliases: freezeList(['canvas']),
-      testIds: freezeList(['canvas']), jslog: '251249', parent: 'More tools', requiresNewChat: false
+      testIds: freezeList(['canvas']), jslog: '251249', parent: null, nestedParent: 'More tools', requiresNewChat: false
     }),
     Object.freeze({
       id: 'create_image', label: 'Create image',
       aliases: freezeList(['create image', 'create images', 'image', 'images', 'create image, video or music']),
       chipAliases: freezeList(['image', 'images', 'create image']),
-      testIds: freezeList(['create-image', 'image']), jslog: '271906', parent: null, requiresNewChat: false
+      testIds: freezeList(['create-image', 'image']), jslog: '271906', parent: null, nestedParent: null, requiresNewChat: false
     }),
     Object.freeze({
       id: 'create_video', label: 'Create video',
       aliases: freezeList(['create video', 'video', 'videos']),
       chipAliases: freezeList(['video', 'videos']),
-      testIds: freezeList(['create-video']), jslog: null, parent: null, requiresNewChat: false
+      testIds: freezeList(['create-video']), jslog: '255043', parent: null, nestedParent: null, requiresNewChat: false
     }),
     Object.freeze({
       id: 'create_music', label: 'Create music',
       aliases: freezeList(['create music', 'music']),
       chipAliases: freezeList(['music']),
-      testIds: freezeList(['create-music']), jslog: null, parent: null, requiresNewChat: false
+      testIds: freezeList(['create-music']), jslog: '297655', parent: null, nestedParent: null, requiresNewChat: false
     }),
     Object.freeze({
       id: 'guided_learning', label: 'Guided learning',
       aliases: freezeList(['guided learning']),
       chipAliases: freezeList(['guided learning']),
-      testIds: freezeList(['guided-learning']), jslog: '272446', parent: null, requiresNewChat: false
+      testIds: freezeList(['guided-learning']), jslog: '272446', parent: 'More tools', nestedParent: null, requiresNewChat: false
     }),
     Object.freeze({
       id: 'more_tools', label: 'More tools',
       aliases: freezeList(['more tools', 'more', 'other tools']),
       chipAliases: freezeList([]),
-      testIds: freezeList(['more-tools']), jslog: null, parent: null, requiresNewChat: false
+      testIds: freezeList(['more-tools']), jslog: '308513', parent: null, nestedParent: null, requiresNewChat: false
     })
   ]);
 
@@ -717,15 +761,49 @@
     'button[aria-label*="Try again" i]'
   ]);
 
-  // Deep Research report host: the live proof saw a Canvas-style
-  // `immersive-panel` instead of a normal model-response turn, so completion
-  // and extraction need this ladder as a fallback.
+  // Deep Research report host: live 2026-12-20 report is rendered in
+  // `deep-research-immersive-panel` inside `immersive-panel`, outside
+  // `model-response`. The specific host comes first; generic `immersive-panel`
+  // stays as a legacy fallback. Prefer the report content container
+  // (`.presented-response-container`) for text/fingerprints/extraction so
+  // toolbar labels and "Show thinking" scratchpad are excluded.
   const DEEP_RESEARCH_REPORT_SELECTORS = freezeList([
-    'immersive-panel',
-    '.immersive-panel',
+    'deep-research-immersive-panel',
+    '.deep-research-immersive-panel',
+    'immersive-panel deep-research-immersive-panel',
     '[data-test-id*="deep-research-report"]',
     '[data-test-id*="research-report"]',
-    '.deep-research-report'
+    '.deep-research-report',
+    'immersive-panel',
+    '.immersive-panel'
+  ]);
+
+  const DEEP_RESEARCH_REPORT_CONTENT_SELECTORS = freezeList([
+    '.presented-response-container',
+    '[data-test-id="scroll-container"] .presented-response-container',
+    'response-container .presented-response-container',
+    'presented-response-container',
+    '.presented-response-container markdown',
+    '[data-test-id="scroll-container"] response-container',
+    'model-response',
+    'response-element'
+  ]);
+
+  // Live completion marker for the Deep Research processing card:
+  // `gem-processing-card[role="status"].completed` text includes the title and
+  // completion time. A visible non-completed processing card means the run is
+  // still in progress even if a report panel has started rendering.
+  const DEEP_RESEARCH_PROCESSING_CARD_SELECTORS = freezeList([
+    'gem-processing-card[role="status"]',
+    'gem-processing-card'
+  ]);
+
+  // Positive normal-chat evidence: the visible "Turn on temporary chat"
+  // control only exists outside Temporary Chat.
+  const TEMPORARY_CHAT_ON_CONTROL_SELECTORS = freezeList([
+    'button[aria-label*="Turn on temporary chat" i]',
+    '[role="button"][aria-label*="Turn on temporary chat" i]',
+    'button[aria-label*="Start temporary chat" i]'
   ]);
 
   const ALERT_SELECTORS = freezeList([
@@ -848,13 +926,24 @@
 
   const CHAT_SURFACE_LABEL_WORDS = freezeList(['chat', 'chats']);
 
+  // Positive Temporary Chat indicators only. Never match a generic
+  // aria-label containing "Temporary chat": the normal chat header's
+  // "Turn on temporary chat" button contains that substring and is the
+  // opposite state. Live Temporary Chat retains `chat-window.is-temporary-chat`
+  // after send even when the "Turn off temporary chat" header button is gone.
   const TEMPORARY_CHAT_INDICATORS = freezeList([
+    'chat-window.is-temporary-chat',
+    'chat-window.is-temporary_chat',
+    '.is-temporary-chat',
+    '.is-temporary_chat',
+    '[class*="is-temporary-chat"]',
+    '[class*="is-temporary_chat"]',
     '[data-test-id*="temporary-chat"]',
-    '[data-test-id*="temporary"]',
+    '[data-test-id*="temporary_chat"]',
     '[data-test-id="temp-chat"]',
-    '[aria-label*="Temporary chat" i]',
-    'button[aria-label*="Temporary chat" i]',
-    'a[aria-label*="Temporary chat" i]',
+    '[aria-label*="Turn off temporary chat" i]',
+    '[aria-label*="Exit temporary chat" i]',
+    '[aria-label*="Leave temporary chat" i]',
     '[class*="temporary-chat"]',
     '[class*="temporary_chat"]',
     'gem-chip[aria-label*="Temporary" i]'
@@ -880,7 +969,9 @@
     '[data-test-id="new-chat-button"]',
     'button[aria-label*="New chat" i]',
     '[role="button"][aria-label*="New chat" i]',
-    'button[aria-label*="Start a new chat" i]'
+    'button[aria-label*="Start a new chat" i]',
+    'a[aria-label="New chat" i]',
+    'a[aria-label="Start a new chat" i]'
   ]);
 
   const TASKS_SIDEBAR_LINK_SELECTORS = freezeList([
@@ -990,6 +1081,9 @@
     '[role="dialog"] [data-test-id*="approval"]'
   ]);
 
+  // Approval buttons are only ever resolved inside a positive approval host
+  // (see getTaskAttention / findTaskApprovalButton). These selectors document
+  // the explicit rungs; they are never applied to the whole document.
   const TASK_APPROVAL_BUTTON_SELECTORS = freezeList([
     'gem-button[data-test-id="confirm-button"] > button',
     'gem-button[data-test-id="confirm-button"] button',
@@ -1000,6 +1094,18 @@
     'button[aria-label*="Confirm" i]',
     '[data-test-id*="approval"] button',
     '[data-test-id*="confirm"] button'
+  ]);
+
+  // A parked task resumes through a positive control inside a parked/attention
+  // host. The hint ladder catches icon-only data-test-id controls; every hit is
+  // still label-checked against deny/upsell semantics before it can be clicked.
+  const TASK_RESUME_BUTTON_HINT_SELECTORS = freezeList([
+    'button[data-test-id*="resume" i]',
+    '[data-test-id*="resume"] button',
+    'button[aria-label*="Resume" i]',
+    'button[aria-label*="Continue task" i]',
+    'button[aria-label*="Proceed" i]',
+    'button[aria-label*="Unpause" i]'
   ]);
 
   const TASK_CONVERSATION_SELECTORS = freezeList([
@@ -1100,6 +1206,7 @@
     filePreviews: FILE_PREVIEW_SELECTORS,
     downloadImageButton: DOWNLOAD_IMAGE_BUTTON_SELECTORS,
     mediaMenuButton: MEDIA_MENU_BUTTON_SELECTORS,
+    mediaDownloadMenuItem: MEDIA_DOWNLOAD_MENU_ITEM_SELECTORS,
     mediaContainer: MEDIA_CONTAINER_SELECTORS,
     modeMenuButton: MODE_MENU_BUTTON_SELECTORS,
     modeMenuItems: MODE_MENU_ITEM_SELECTORS,
@@ -1119,9 +1226,12 @@
     surfaceSwitchHost: SURFACE_SWITCH_HOST_SELECTORS,
     surfaceOptions: SURFACE_OPTION_SELECTORS,
     temporaryChat: TEMPORARY_CHAT_INDICATORS,
+    temporaryChatOnControl: TEMPORARY_CHAT_ON_CONTROL_SELECTORS,
     temporaryChatExit: TEMPORARY_CHAT_EXIT_SELECTORS,
     newChatControl: NEW_CHAT_CONTROL_SELECTORS,
     deepResearchReport: DEEP_RESEARCH_REPORT_SELECTORS,
+    deepResearchReportContent: DEEP_RESEARCH_REPORT_CONTENT_SELECTORS,
+    deepResearchProcessingCard: DEEP_RESEARCH_PROCESSING_CARD_SELECTORS,
     tasksSidebarLinks: TASKS_SIDEBAR_LINK_SELECTORS,
     taskSurfaceRoots: TASK_SURFACE_ROOT_SELECTORS,
     taskComposer: TASK_COMPOSER_SELECTORS,
@@ -1817,8 +1927,9 @@
 
     function classify(entry) {
       if (toolItemDisabled(entry.item)) return 'disabled';
-      const primary = entry.lines[0] || '';
-      if (TOOL_UPSELL_RE.test(primary)) return 'upsell';
+      for (let lineIndex = 0; lineIndex < entry.lines.length; lineIndex++) {
+        if (TOOL_UPSELL_RE.test(entry.lines[lineIndex] || '')) return 'upsell';
+      }
       return 'ok';
     }
 
@@ -1844,9 +1955,16 @@
       return false;
     }
 
+    // Prefer a live exact match over a disabled/upsell duplicate row. If only
+    // non-ok exact rows exist, remember the first so the caller gets the
+    // precise disabled/upsell status instead of a generic missing.
+    let exactFallback = null;
     for (let i = 0; i < entries.length; i++) {
-      if (matches(entries[i], 'exact')) return settle(entries[i]);
+      if (!matches(entries[i], 'exact')) continue;
+      if (classify(entries[i]) === 'ok') return settle(entries[i]);
+      if (!exactFallback) exactFallback = entries[i];
     }
+    if (exactFallback) return settle(exactFallback);
     for (let i = 0; i < entries.length; i++) {
       if (classify(entries[i]) !== 'ok') continue;
       if (matches(entries[i], 'prefix')) return settle(entries[i]);
@@ -1929,21 +2047,36 @@
     if (!d) return { present: false };
     const host = queryFirstVisible(d, DEEP_RESEARCH_PLAN_SELECTORS) || queryFirst(d, DEEP_RESEARCH_PLAN_SELECTORS);
     if (!host) return { present: false };
-    // The generic "Start" rung must never select an upsell row or a
-    // cancel/edit control: reject those labels before accepting a candidate.
+    // The generic "Start" rung must never select an upsell row, a deny/edit
+    // control or any other non-start control: the label must positively read
+    // as an approval/start action.
     const startCandidates = visibleFirst(queryAll(host, DEEP_RESEARCH_START_SELECTORS));
     let start = null;
     for (let i = 0; i < startCandidates.length; i++) {
       const candidate = startCandidates[i];
       const label = getElementLabel(candidate);
-      if (label && APPROVAL_DENY_RE.test(label)) continue;
-      if (label && TOOL_UPSELL_RE.test(label)) continue;
+      if (!isApprovalCandidateLabel(label)) continue;
+      if (isDisabledControl(candidate)) continue;
       start = candidate;
       break;
     }
     const edit = queryFirstVisible(host, DEEP_RESEARCH_EDIT_SELECTORS);
     const cancel = queryFirstVisible(host, DEEP_RESEARCH_CANCEL_SELECTORS);
     const tryAgain = queryFirstVisible(host, DEEP_RESEARCH_TRY_AGAIN_SELECTORS);
+    // Live plan widget carries style="--fuse-duration: 15000ms" and auto-starts
+    // without a click. Expose the fuse so the driver's auto-start grace covers
+    // the real countdown instead of surfacing requires_action too early.
+    let fuseDurationMs = 0;
+    const styleAttr = attrOf(host, 'style') || '';
+    const fuseMatch = /--fuse-duration\s*:\s*(\d+(?:\.\d+)?)\s*ms/i.exec(styleAttr);
+    if (fuseMatch) {
+      const parsed = Number(fuseMatch[1]);
+      if (isFinite(parsed) && parsed > 0 && parsed <= 120000) fuseDurationMs = Math.round(parsed);
+    }
+    if (!fuseDurationMs) {
+      const fuseAttr = Number(attrOf(host, 'data-fuse-duration'));
+      if (isFinite(fuseAttr) && fuseAttr > 0 && fuseAttr <= 120000) fuseDurationMs = Math.round(fuseAttr);
+    }
     return {
       present: true,
       host: host,
@@ -1952,6 +2085,7 @@
       editButton: edit,
       cancelButton: cancel,
       tryAgainButton: tryAgain,
+      fuseDurationMs: fuseDurationMs,
       planText: readText(host, 600)
     };
   }
@@ -1962,6 +2096,53 @@
     const d = resolveDoc(doc);
     if (!d) return null;
     return queryFirstVisible(d, DEEP_RESEARCH_REPORT_SELECTORS);
+  }
+
+  // The rendered report body inside the report host (live:
+  // `.presented-response-container`), excluding toolbar labels and the
+  // "Show thinking" scratchpad when present. Falls back to the host itself for
+  // legacy/mock report nodes.
+  function getDeepResearchReportContent(hostOrDoc) {
+    if (!hostOrDoc) return null;
+    let host = null;
+    if (isElement(hostOrDoc)) host = hostOrDoc;
+    else host = getDeepResearchReport(hostOrDoc);
+    if (!host) return null;
+    // Respect selector priority: prefer the report body container even when a
+    // broader fallback later in the ladder also matches an outer wrapper.
+    for (let i = 0; i < DEEP_RESEARCH_REPORT_CONTENT_SELECTORS.length; i++) {
+      const selector = DEEP_RESEARCH_REPORT_CONTENT_SELECTORS[i];
+      let matches = [];
+      try {
+        matches = Array.from(host.querySelectorAll(selector));
+      } catch (_) {
+        matches = [];
+      }
+      const visible = matches.filter(isVisible);
+      if (visible.length) return visible[visible.length - 1];
+    }
+    return host;
+  }
+
+  // Live Deep Research processing-card state. `completed` is positive
+  // evidence (`gem-processing-card[role="status"].completed`); `running` is a
+  // visible processing card that is not completed yet.
+  function getDeepResearchReportState(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return {present: false, completed: false, running: false};
+    const cards = queryAll(d, DEEP_RESEARCH_PROCESSING_CARD_SELECTORS).filter(isVisible);
+    if (!cards.length) return {present: false, completed: false, running: false};
+    let completed = false;
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i];
+      const className = typeof card.className === 'string' ? card.className : '';
+      if (classListContains(card, 'completed') ||
+          /(?:^|\s)completed(?:\s|$)/.test(className) ||
+          attrOf(card, 'data-completed') === 'true') {
+        completed = true;
+      }
+    }
+    return {present: true, completed: completed, running: !completed};
   }
 
   function toElementArray(input) {
@@ -2317,16 +2498,27 @@
   // alone. 'explicit' and 'url' are positive evidence; 'heuristic' is the
   // documented /app composer shape that is also true while a normal new chat
   // is still rendering.
+  function findTemporaryChatOnControl(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    return queryFirstVisible(d, TEMPORARY_CHAT_ON_CONTROL_SELECTORS);
+  }
+
   function temporaryChatEvidence(doc) {
     const d = resolveDoc(doc);
     if (!d) return 'none';
+    // Live `chat-window.is-temporary-chat` survives after send even when the
+    // header "Turn off temporary chat" button disappears.
     if (queryFirstVisible(d, TEMPORARY_CHAT_INDICATORS)) return 'explicit';
     if (temporaryChatQueryParam(d)) return 'url';
+    // Positive normal-chat evidence: the "Chat/Task" toggle or the
+    // "Turn on temporary chat" control only exist outside Temporary Chat.
     const buttons = getSurfaceButtons(d);
     if (buttons.chat || buttons.task) return 'none';
+    if (findTemporaryChatOnControl(d)) return 'none';
     // The toggle only exists in a normal new chat. Toggle absence plus an /app
     // composer is the observed Temporary Chat shape; never extend this guess
-    // to conversation URLs or other pages.
+    // to conversation URLs, /image or other pages.
     const path = d.location && typeof d.location.pathname === 'string' ? d.location.pathname : '';
     if (path !== '/app' && path !== '/app/') return 'none';
     return findEditorInfo(d).el ? 'heuristic' : 'none';
@@ -2337,13 +2529,36 @@
   }
 
   // Clickable, non-navigating control: buttons, role=button, switches and chips
-  // only. An anchor would unload the content script and orphan the job.
-  function clickableControl(el) {
+  // only by default. An anchor can unload/orphan the job, so it is refused
+  // unless a caller explicitly opts in for a safe same-origin New chat link
+  // and has already verified the composer is empty (exitTemporaryChat).
+  function isSafeNewChatAnchor(el) {
+    if (!isElement(el)) return false;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    if (tag !== 'a') return false;
+    const label = normalizeText(
+      attrOf(el, 'aria-label') || attrOf(el, 'title') || readText(el, 200),
+      200
+    );
+    if (!/^(?:new chat|start a new chat)$/i.test(label)) return false;
+    const href = attrOf(el, 'href');
+    if (!href) return true;
+    // Live New chat is `<a aria-label="New chat" href="/app">`. Only allow a
+    // strictly same-origin Gemini /app target; refuse external/path-escape URLs.
+    const trimmed = String(href).trim();
+    return /^(?:\/app\/?|https:\/\/gemini\.google\.com\/app\/?)(?:[?#].*)?$/i.test(trimmed);
+  }
+
+  function clickableControl(el, options) {
     if (!isElement(el) || !isVisible(el)) return null;
+    const opts = options && typeof options === 'object' ? options : {};
     const control = closestSafe(el, 'button, [role="button"], [role="switch"], gem-chip');
     const candidate = control || el;
     const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toLowerCase() : '';
-    if (tag === 'a') return null;
+    if (tag === 'a') {
+      if (opts.allowSafeNewChatAnchor !== true) return null;
+      if (!isSafeNewChatAnchor(candidate)) return null;
+    }
     if (isDisabledControl(candidate)) return null;
     return candidate;
   }
@@ -2359,15 +2574,33 @@
     return null;
   }
 
-  function findNewChatControl(doc) {
+  function findNewChatControl(doc, options) {
     const d = resolveDoc(doc);
     if (!d) return null;
+    const opts = options && typeof options === 'object' ? options : {};
+    const linkOpts = opts.allowSafeNewChatAnchor === true ? {allowSafeNewChatAnchor: true} : undefined;
     const matches = queryAll(d, NEW_CHAT_CONTROL_SELECTORS);
+    // Prefer non-anchor controls first so an in-page button/SPA action wins
+    // when both exist; live only exposes `<a aria-label="New chat">`.
+    const controls = [];
+    const links = [];
     for (let i = 0; i < matches.length; i++) {
-      const control = clickableControl(matches[i]);
+      const candidate = matches[i];
+      const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toLowerCase() : '';
+      if (tag === 'a') {
+        if (linkOpts) {
+          const control = clickableControl(candidate, linkOpts);
+          if (control) links.push(control);
+        }
+      } else {
+        controls.push(candidate);
+      }
+    }
+    for (let i = 0; i < controls.length; i++) {
+      const control = clickableControl(controls[i]);
       if (control) return control;
     }
-    return null;
+    return links.length ? links[0] : null;
   }
 
   function isScheduledPage(doc) {
@@ -2472,8 +2705,9 @@
 
   // An approval control is a start-like label that is not a deny/edit/retry
   // control and not an upsell row ("Upgrade to continue" must never be clicked).
-  const APPROVAL_DENY_RE = /cancel|deny|decline|dismiss|not now|edit|try again without|go back|\bback\b/i;
+  const APPROVAL_DENY_RE = /cancel|deny|decline|dismiss|not now|edit|try again without|go back|\bback\b|\breject\b|\bstop\b|\bdelete\b|\bremove\b|\bclose\b/i;
   const APPROVAL_START_RE = /approve|allow|accept|continue|confirm|start|run|yes|submit|proceed|resume/i;
+  const TASK_RESUME_RE = /resume|continue|proceed|restart|unpause|run again|try again|retry|approve|allow|accept|confirm|start/i;
 
   function isApprovalCandidateLabel(label) {
     const text = normalizeText(label, 300);
@@ -2483,38 +2717,114 @@
     return APPROVAL_START_RE.test(text);
   }
 
-  function findApprovalButtonIn(hosts) {
-    const candidates = [];
-    const list = Array.isArray(hosts) ? hosts : [];
+  function isResumeCandidateLabel(label) {
+    const text = normalizeText(label, 300);
+    if (!text) return false;
+    if (APPROVAL_DENY_RE.test(text)) return false;
+    if (TOOL_UPSELL_RE.test(text)) return false;
+    // The Deep Research plan's own Start button is handled by the plan ladder,
+    // not by the parked-task resume path.
+    if (/\bstart\s+research\b/i.test(text)) return false;
+    return TASK_RESUME_RE.test(text);
+  }
+
+  function approvalHosts(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return [];
+    return preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
+  }
+
+  function controlButtonsIn(scopes) {
+    const buttons = [];
+    const list = Array.isArray(scopes) ? scopes : [];
     for (let i = 0; i < list.length; i++) {
-      const buttons = queryAll(list[i], ['button', 'gem-button button', '[role="button"]']);
-      for (let j = 0; j < buttons.length; j++) {
-        const label = getElementLabel(buttons[j]);
-        if (!isApprovalCandidateLabel(label)) continue;
-        candidates.push(buttons[j]);
-      }
+      const scope = list[i];
+      if (!isElement(scope)) continue;
+      const matches = queryAll(scope, ['button', 'gem-button button', '[role="button"]']);
+      // The scope itself may be the button (for example a needs-user chip).
+      if (matchesSelector(scope, 'button, [role="button"]')) matches.push(scope);
+      for (let j = 0; j < matches.length; j++) buttons.push(matches[j]);
+    }
+    return dedupe(buttons);
+  }
+
+  function findApprovalButtonIn(hosts) {
+    const buttons = controlButtonsIn(hosts);
+    const candidates = [];
+    for (let i = 0; i < buttons.length; i++) {
+      const label = getElementLabel(buttons[i]);
+      if (!isApprovalCandidateLabel(label)) continue;
+      candidates.push(buttons[i]);
     }
     const unique = dedupe(candidates).filter(function (el) { return !isDisabledControl(el); });
     return firstVisible(unique) || (unique.length ? unique[0] : null);
   }
 
+  function findTaskResumeButton(doc) {
+    const d = resolveDoc(doc);
+    if (!d) return null;
+    const approval = approvalHosts(d);
+    const parked = preferVisible(dedupe(queryAll(d, TASK_PARKED_SELECTORS)));
+    const signalled = preferVisible(dedupe(queryAll(d, TASK_NEEDS_USER_SELECTORS)).concat(queryAll(d, TASK_STATUS_REGION_SELECTORS)));
+    const scopes = dedupe(approval.concat(parked, signalled));
+    if (!scopes.length) return null;
+    const candidates = [];
+    for (let i = 0; i < scopes.length; i++) {
+      const scoped = [];
+      const hinted = queryAll(scopes[i], TASK_RESUME_BUTTON_HINT_SELECTORS);
+      for (let j = 0; j < hinted.length; j++) {
+        const el = hinted[j];
+        const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+        if (tag === 'a') continue;
+        const control = closestSafe(el, 'button, [role="button"], gem-button button') || el;
+        scoped.push(control);
+      }
+      const buttons = controlButtonsIn([scopes[i]]);
+      for (let j = 0; j < buttons.length; j++) {
+        const button = buttons[j];
+        const label = getElementLabel(button);
+        if (label) {
+          if (!isResumeCandidateLabel(label)) continue;
+          scoped.push(button);
+          continue;
+        }
+        // An unlabeled control is only accepted when it is an explicit
+        // resume/continue-task hint inside the scoped host.
+        const hint = (
+          (attrOf(button, 'data-test-id') || '') + ' ' +
+          (attrOf(button, 'aria-label') || '')
+        ).toLowerCase();
+        if (!/resume|continue[\s_-]*task/.test(hint)) continue;
+        scoped.push(button);
+      }
+      for (let j = 0; j < scoped.length; j++) candidates.push(scoped[j]);
+    }
+    const unique = dedupe(candidates).filter(function (el) {
+      if (isDisabledControl(el) || !isVisible(el)) return false;
+      const label = getElementLabel(el);
+      if (label && (APPROVAL_DENY_RE.test(label) || TOOL_UPSELL_RE.test(label))) return false;
+      return true;
+    });
+    return firstVisible(unique) || (unique.length ? unique[0] : null);
+  }
+
   // Reject/deny is its own ladder: the approval ladder includes "start", so it
-  // must never be reused for a deny click.
+  // must never be reused for a deny click. Deny is only resolved inside a
+  // positive approval host, never from arbitrary page buttons.
   function findTaskDenyButton(doc) {
     const d = resolveDoc(doc);
     if (!d) return null;
-    const hosts = preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
-    const scopes = hosts.length ? hosts : [d];
+    const hosts = approvalHosts(d);
+    if (!hosts.length) return null;
+    const buttons = controlButtonsIn(hosts);
     const candidates = [];
-    for (let i = 0; i < scopes.length; i++) {
-      const buttons = queryAll(scopes[i], ['button', 'gem-button button', '[role="button"]']);
-      for (let j = 0; j < buttons.length; j++) {
-        const label = getElementLabel(buttons[j]);
-        if (!label) continue;
-        if (/^(?:cancel|deny|decline|dismiss|reject|not now)\b/i.test(label) ||
-            /\b(?:cancel|deny|decline|reject)\b/i.test(label)) {
-          candidates.push(buttons[j]);
-        }
+    for (let j = 0; j < buttons.length; j++) {
+      const label = getElementLabel(buttons[j]);
+      if (!label) continue;
+      if (TOOL_UPSELL_RE.test(label)) continue;
+      if (/^(?:cancel|deny|decline|dismiss|reject|not now)\b/i.test(label) ||
+          /\b(?:cancel|deny|decline|reject)\b/i.test(label)) {
+        candidates.push(buttons[j]);
       }
     }
     const unique = dedupe(candidates).filter(function (el) { return !isDisabledControl(el); });
@@ -2527,14 +2837,9 @@
     const hosts = getTaskApprovalHosts(d);
     // When an approval host exists it is the authority: no enabled start-like
     // control inside it means there is no approval button, never a fall-through
-    // to Cancel/Edit/Try again from the broad ladder.
+    // to an arbitrary whole-page button.
     if (hosts.length > 0) return findApprovalButtonIn(hosts);
-    const candidates = queryAll(d, TASK_APPROVAL_BUTTON_SELECTORS);
-    const usable = dedupe(candidates).filter(function (el) {
-      if (isDisabledControl(el)) return false;
-      return isApprovalCandidateLabel(getElementLabel(el));
-    });
-    return firstVisible(usable) || (usable.length ? usable[0] : null);
+    return null;
   }
 
   // Task attention evidence that survives the Chat/Task toggle resetting after
@@ -2545,6 +2850,7 @@
     const empty = {
       approvalHosts: 0,
       approvalButton: null,
+      resumeButton: null,
       needsUser: false,
       parked: false,
       error: false,
@@ -2552,14 +2858,9 @@
       running: false
     };
     if (!d) return empty;
-    const hosts = preferVisible(dedupe(queryAll(d, TASK_APPROVAL_SELECTORS)));
-    const directButtons = dedupe(queryAll(d, TASK_APPROVAL_BUTTON_SELECTORS)).filter(function (el) {
-      if (isDisabledControl(el)) return false;
-      return isApprovalCandidateLabel(getElementLabel(el));
-    });
-    const button = hosts.length > 0
-      ? findApprovalButtonIn(hosts)
-      : firstVisible(directButtons) || (directButtons.length ? directButtons[0] : null);
+    const hosts = approvalHosts(d);
+    const button = hosts.length > 0 ? findApprovalButtonIn(hosts) : null;
+    const resumeButton = findTaskResumeButton(d);
     const needsUserSignals = preferVisible(dedupe(queryAll(d, TASK_NEEDS_USER_SELECTORS)));
     const parkedSignals = preferVisible(dedupe(queryAll(d, TASK_PARKED_SELECTORS)));
     const errorSignals = preferVisible(dedupe(queryAll(d, TASK_ERROR_SELECTORS)));
@@ -2567,8 +2868,9 @@
     return {
       approvalHosts: hosts.length,
       approvalButton: button,
-      needsUser: hosts.length > 0 || button !== null || directButtons.length > 0 || needsUserSignals.length > 0,
-      parked: parkedSignals.length > 0,
+      resumeButton: resumeButton,
+      needsUser: hosts.length > 0 || button !== null || needsUserSignals.length > 0,
+      parked: parkedSignals.length > 0 || (resumeButton !== null && button === null),
       error: errorSignals.length > 0,
       auth: authSignals.length > 0,
       running: !!findStopButton(d)
@@ -2754,6 +3056,9 @@
     clickToolMenuItem: clickToolMenuItem,
     findDeepResearchPlan: findDeepResearchPlan,
     getDeepResearchReport: getDeepResearchReport,
+    getDeepResearchReportContent: getDeepResearchReportContent,
+    getDeepResearchReportState: getDeepResearchReportState,
+    findTemporaryChatOnControl: findTemporaryChatOnControl,
     menuItemByText: menuItemByText,
     menuItemByJslog: menuItemByJslog,
     getAlertHosts: getAlertHosts,
@@ -2787,6 +3092,7 @@
     getTaskVmIndicators: getTaskVmIndicators,
     getTaskApprovalHosts: getTaskApprovalHosts,
     findTaskApprovalButton: findTaskApprovalButton,
+    findTaskResumeButton: findTaskResumeButton,
     findTaskDenyButton: findTaskDenyButton,
     getTaskAttention: getTaskAttention,
     getTaskConversationRoot: getTaskConversationRoot,

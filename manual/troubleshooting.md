@@ -61,6 +61,7 @@ A timeout is a bounded result, not a hang.
 - `timeout` (error): the transport deadline expired or the turn stalled. The job may still be running server-side; do not resend. If you have a `job_id`, make at most one `gemini_result` call with an explicit `wait_s`, then continue locally.
 - `state: "partial"` or `timed_out`: the answer is incomplete. Read what is there and collect more with `gemini_result` and `next_offset` if needed.
 - `state: "ambiguous"` or flag `ambiguous_submit`: the prompt may or may not have been sent. Never resend automatically; check the Gemini conversation first.
+- Default soft waits cover normal chat latency (30 s for asks, replies, tasks and approvals, 5 s with `detach`, 20 s for `gemini_result`, 5 s for `gemini_status`, with a 3 s minimum floor and a 2 s grace).
 - For long Deep Research or Tasks runs, raise `timeout.execution` in the OpenCode MCP config (for example `1800000`) and pass a larger `wait_s`.
 - For ordinary asks, pass a larger `wait_s`; Options → Default wait timeout is the Chat job ceiling and the extension fallback when the bridge sends no deadline.
 - `max_chars` controls the preview, not the wait: page the full answer with `gemini_result` `offset`/`max_chars`.

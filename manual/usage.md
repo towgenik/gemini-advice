@@ -25,7 +25,7 @@ Ask a question:
 {
   "prompt": "Review this design for a local browser bridge: one native host, a Unix socket, and an MCP proxy. What failure modes am I missing?",
   "context": "The browser extension is the only client; one user; Linux.",
-  "wait_s": 120
+  "wait_s": 30
 }
 ```
 
@@ -35,7 +35,7 @@ Reply with a challenge:
 {
   "conversation_id": "gc_from_the_previous_result",
   "message": "You claimed the socket is safe against other local users. Quote the exact check that enforces this, or retract the claim.",
-  "wait_s": 120
+  "wait_s": 30
 }
 ```
 
@@ -64,7 +64,7 @@ Approve a Deep Research plan or Task approval:
 {
   "job_id": "gj_from_a_requires_action_result",
   "action": "approve",
-  "wait_s": 120
+  "wait_s": 30
 }
 ```
 
@@ -73,7 +73,7 @@ Collect a detached job:
 ```json
 {
   "job_id": "gj_from_a_previous_result",
-  "wait_s": 120
+  "wait_s": 20
 }
 ```
 
@@ -91,7 +91,7 @@ Page through a long answer:
 
 Every call is bounded; nothing waits forever.
 
-- `wait_s` is in seconds (not milliseconds), from 0 to 3600. When omitted, the MCP server uses 120 s for asks, replies and tasks, 30 s with `detach`, 30 s for `result` (max 300 s), and a 15 s transport deadline for `status`, plus a 2 s grace. The extension's Options default wait (180 s) is the Chat job ceiling and the fallback when the bridge sends no shorter bound. The shortest applicable bound wins.
+- `wait_s` is in seconds (not milliseconds), from 0 to 3600 (`gemini_result` caps at 180 s). When omitted, the MCP server uses 30 s for asks, replies, tasks and approvals, 5 s with `detach`, 20 s for `result` (max 180 s, aligned with the 180 s chat ceiling), and a 5 s transport deadline for `status`, plus a 3 s minimum floor and a 2 s grace. The extension's Options default wait (180 s) is the Chat job ceiling and the fallback when the bridge sends no shorter bound. The shortest applicable bound wins. Pass a larger explicit `wait_s` for long Deep Research or Tasks runs.
 - When the soft wait expires, the call returns the current state as `generating` with a `job_id` and a `soft_wait` flag - not an error, and the job keeps running. Collect it with `gemini_result`. If no job handle was available, the call returns a typed `timeout` instead.
 - A genuine transport timeout is still possible (a stalled turn or a hard deadline): it returns a typed `timeout` error, never a hang. The extension may also return `timed_out` or `partial` when it already has an incomplete answer.
 - Do not resend the prompt and do not poll. At most, make one `gemini_result` call with an explicit `wait_s`, then continue with local work or report the job as pending.
@@ -164,7 +164,7 @@ Disabling or removing the extension is a hard stop. Closing the Gemini window al
 
 Options → Advice defaults:
 
-- **Default wait timeout** - 15000 to 1800000 ms, default 180000. The Chat job ceiling and the extension fallback bound when the bridge supplies no shorter deadline; MCP calls normally use `wait_s` plus a 2 s grace instead. An expiring wait returns a `generating` handle, not a killed job.
+- **Default wait timeout** - 15000 to 1800000 ms, default 180000. The Chat job ceiling and the extension fallback bound when the bridge supplies no shorter deadline; MCP calls normally use the per-tool soft defaults (30 s ask/reply/task/approve, 5 s with `detach`, 20 s result, 5 s status) plus a 3 s minimum floor and a 2 s grace instead. An expiring wait returns a `generating` handle, not a killed job.
 - **Settle window** - 300 to 3000 ms, default 1200. Extra quiet time after Gemini looks finished before the answer is accepted.
 - **Default surface** - Chat, Tasks or Auto.
 - **Capture generated media** - opt-in saving of generated images, audio and video under `Downloads/gemini-advice/<job>/` when Gemini offers them for download. Off by default, bounded, never overwrites an existing file, and Chromium only: on Firefox the checkbox is disabled because there is no offscreen API. Files stay until you delete them.

@@ -35,7 +35,12 @@ export const MEDIA_LIMITS = Object.freeze({
 
 const GEMINI_HOST = "gemini.google.com";
 const MEDIA_HOST_SUFFIXES = Object.freeze(["googleusercontent.com"]);
-const MEDIA_HOSTS = Object.freeze(["gemini.google.com", "contribution.usercontent.google.com"]);
+const MEDIA_HOSTS = Object.freeze([
+  "gemini.google.com",
+  "contribution.usercontent.google.com",
+  // Generated-image download host (rd-gg-dl is also a path prefix on lh3).
+  "rd-gg-dl.google.com",
+]);
 
 const PATH_SEGMENT_RE = /[^A-Za-z0-9_-]+/g;
 const RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -49,6 +54,7 @@ const MIME_EXTENSIONS = Object.freeze({
   "image/avif": "avif",
   "video/mp4": "mp4",
   "video/webm": "webm",
+  "video/x-matroska": "webm",
   "audio/mpeg": "mp3",
   "audio/mp3": "mp3",
   "audio/ogg": "ogg",
@@ -62,6 +68,7 @@ const ALLOWED_EXTENSIONS = new Set(Object.values(MIME_EXTENSIONS));
 /** MIME types the offscreen blob path may materialize. */
 const BLOB_MIMES = new Set([
   "image/png",
+  "image/x-png",
   "image/jpeg",
   "image/jpg",
   "image/gif",
@@ -69,11 +76,13 @@ const BLOB_MIMES = new Set([
   "image/avif",
   "video/mp4",
   "video/webm",
+  "video/x-matroska",
   "audio/mpeg",
   "audio/mp3",
   "audio/ogg",
   "audio/wav",
   "audio/x-wav",
+  "audio/wave",
   "audio/mp4",
   "audio/webm",
 ]);
@@ -234,6 +243,50 @@ export function sniffMediaBytes(bytes) {
 
 function positiveInt(value) {
   return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Validate that a completed download really landed under our fixed
+ * `gemini-advice/<job>/<NN>-<kind>.<ext>` layout (allowing Chrome's uniquify
+ * suffix and an absolute Downloads prefix), never an arbitrary filename
+ * suggested by another extension or page. Returns the accepted path or null.
+ */
+function validateCapturedPath(filename, slot, session, { requireLayout = true } = {}) {
+  if (typeof filename !== "string" || filename.length === 0 || filename.length > 4096) return null;
+  if (/[\u0000-\u001f\u007f]/.test(filename)) return null;
+  const normalized = filename.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  if (segments.some((segment) => segment === ".." || segment === ".")) return null;
+  if (!requireLayout) {
+    // Our own extension-created blob download: Chromium may ignore the
+    // suggested relative path and save under its own Downloads root name.
+    return normalized;
+  }
+  const rootIndex = segments.lastIndexOf(MEDIA_LIMITS.ROOT);
+  if (rootIndex < 0) return null;
+  const tail = segments.slice(rootIndex + 1);
+  if (tail.length !== 2) return null;
+  const [jobDir, basename] = tail;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(jobDir)) return null;
+  const match = /^(\d{2,})-(image|video|audio|file)(?:\s*\(\d+\))?\.([A-Za-z0-9]{1,5})$/.exec(basename);
+  if (!match) return null;
+  if (Number(match[1]) !== slot.i || match[2] !== slot.kind) return null;
+  const ext = match[3].toLowerCase();
+  if (!ALLOWED_EXTENSIONS.has(ext) && ext !== "bin") return null;
+  void session;
+  return normalized;
+}
+
+/** Validate a completed native download's MIME against the slot kind. */
+function validateNativeMime(item, slot) {
+  const mime = baseMime(item && item.mime);
+  if (!mime || mime === "application/octet-stream") return null;
+  if (mimeKind(mime) === null && !isAllowedBlobMime(mime) && !MIME_EXTENSIONS[mime]) {
+    return "media_mime_rejected";
+  }
+  const kind = mimeKind(mime);
+  if (kind !== null && slot.kind !== "file" && kind !== slot.kind) return "media_mime_rejected";
+  return null;
 }
 
 function intOrNull(value) {
@@ -478,8 +531,12 @@ export function createMediaCapture({ now = Date.now } = {}) {
     ) {
       return { accepted: false, flag: "media_too_large", remove: true };
     }
-    const path = typeof item.filename === "string" && item.filename.length > 0 ? item.filename : null;
-    if (path === null) return { accepted: false, flag: "media_download_failed" };
+    const rawPath = typeof item.filename === "string" && item.filename.length > 0 ? item.filename : null;
+    if (rawPath === null) return { accepted: false, flag: "media_download_failed" };
+    const path = validateCapturedPath(rawPath, slot, session, { requireLayout: !isOwnBlob });
+    if (path === null) return { accepted: false, flag: "media_path_rejected", remove: true };
+    const mimeFlag = validateNativeMime(item, slot);
+    if (mimeFlag !== null) return { accepted: false, flag: mimeFlag, remove: true };
 
     slot.ok = true;
     slot.terminal = true;

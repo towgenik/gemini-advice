@@ -170,18 +170,19 @@
   /**
    * Client wait defaults in milliseconds, shared by the MCP proxy and the
    * background worker so the two processes cannot drift: `ask` is the soft wait
-   * for ask/reply/task, `detach` the fast handle wait, `status` the control-plane
-   * bound, `result` the bounded gemini_result wait (capped at `resultMax`),
-   * `minimum` the floor for a zero wait, and `grace` the extra time an
+   * for ask/reply/task/approve, `detach` the fast handle wait, `status` the
+   * control-plane bound, `result` the bounded gemini_result wait (capped at
+   * `resultMax`, aligned with the 180 s chat ceiling), `minimum` the floor for a
+   * zero wait (above typical send acceptance), and `grace` the extra time an
    * extension-answered terminal gets before the MCP soft release fires.
    */
   const WAIT_DEFAULTS = Object.freeze({
-    ask: 120000,
-    detach: 30000,
-    status: 15000,
-    result: 30000,
-    resultMax: 300000,
-    minimum: 1000,
+    ask: 30000,
+    detach: 5000,
+    status: 5000,
+    result: 20000,
+    resultMax: 180000,
+    minimum: 3000,
     grace: 2000,
   });
 

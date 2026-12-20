@@ -598,16 +598,6 @@ test(
       // offscreen document and carries a sha256.
       // -----------------------------------------------------------------------
 
-      await t.test(
-        "captureMedia claims a native download button (headless gap)",
-        {
-          skip:
-            "headless Chromium/Brave never dispatches downloads.onDeterminingFilename for page-initiated downloads " +
-            "(verified with a probe extension: suggest() is never called); the native-intercept path needs a headful or live run",
-        },
-        () => {},
-      );
-
       await t.test("captureMedia off keeps URL-only media and writes no file", async () => {
         await page.evaluate("window.__mock.reset(); window.__mock.setMode('media')");
         const { terminal } = await runContentJob(session, tabId, {
@@ -625,6 +615,54 @@ test(
           fs.existsSync(session.downloadsDir) ? fs.readdirSync(session.downloadsDir, { recursive: true }) : [],
           [],
           "a download was written while capture was off",
+        );
+      });
+
+      await t.test("captureMedia claims a native download button into scratch Downloads", async () => {
+        await page.evaluate("window.__mock.reset(); window.__mock.setMode('media')");
+        const { terminal } = await runContentJob(session, tabId, {
+          jobId: "e2e-media-native",
+          params: { prompt: "media: native", surface: "chat", captureMedia: true },
+        });
+        const media = terminal.event.result?.media ?? [];
+        const downloadItems = await session.eval(
+          `chrome.downloads.search({}).then((items) => items.map((item) => ({id: item.id, url: item.url, filename: item.filename, mime: item.mime, state: item.state, exists: item.exists, fileSize: item.fileSize})))`,
+          { target: "worker" },
+        );
+        const context = JSON.stringify({
+          event: terminal.event,
+          media,
+          downloadItems,
+          downloadFiles: fs.existsSync(session.downloadsDir) ? fs.readdirSync(session.downloadsDir, { recursive: true }) : [],
+        });
+        assert.equal(terminal.event.kind, "result", context);
+        assert.equal(terminal.event.result?.state, "complete", context);
+        assert.equal(media.length, 1, context);
+        const entry = media[0];
+        assert.equal(entry.kind, "image", context);
+        assert.equal(entry.mime, "image/png", context);
+        assert.equal(entry.width, 64, context);
+        assert.equal(entry.height, 64, context);
+        assert.match(entry.path ?? "", /gemini-advice[\\/]e2e-media-native[\\/]00-image\.png$/, context);
+        const localPath = assertInside(session.downloadsDir, entry.path, context);
+        assert.ok(fs.existsSync(localPath), `captured file does not exist: ${localPath} (${context})`);
+        const bytes = fs.readFileSync(localPath);
+        assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `captured file is not a PNG (${context})`);
+        assert.equal(bytes.readUInt32BE(16), entry.width, context);
+        assert.equal(bytes.readUInt32BE(20), entry.height, context);
+        assert.equal(bytes.length, entry.bytes, context);
+        const matching = downloadItems.filter((item) => item.filename === localPath);
+        assert.equal(matching.length, 1, context);
+        assert.equal(matching[0].state, "complete", context);
+        assert.equal(matching[0].mime, "image/png", context);
+        assert.equal(matching[0].exists, true, context);
+        assert.equal(matching[0].fileSize, bytes.length, context);
+        const clicks = await page.evaluate("window.__mock.clicks");
+        assert.equal(clicks.media.download, 1, "the mock download button was not clicked exactly once");
+        assert.equal(
+          fs.readdirSync(session.downloadsDir, { recursive: true }).includes("mock-generated.png"),
+          false,
+          "the native capture saved under the page-provided filename instead of the extension path",
         );
       });
 

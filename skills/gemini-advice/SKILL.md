@@ -35,7 +35,7 @@ Notes:
 
 - `surface` defaults to `chat`. `task` uses the slower Tasks surface (VM/agent execution that may require approval or park); `auto` lets the extension route. `gemini_ask` with `surface:"task"` is the same as `gemini_task`. Pass `surface` explicitly rather than relying on any configured default.
 - `mode` defaults to `Auto`; pass the exact UI label (for example `Deeper analysis`) when you want a specific mode.
-- `wait_s` is a soft bound in SECONDS, not milliseconds: 0-3600, default 120 s (30 s when `detach:true`, 15 s transport for `status`, 30 s for `result`, max 300 s). Every call is bounded even without it; pass it to choose the bound.
+- `wait_s` is a soft bound in SECONDS, not milliseconds: 0-3600, default 30 s for ask/reply/task/approve (5 s when `detach:true`), 5 s transport for `status`, 20 s for `result` (max 180 s), with a 3 s minimum floor and 2 s grace. Every call is bounded even without it; pass it to choose the bound, and pass an explicit larger `wait_s` for long Tasks or Deep Research.
 - On soft-wait expiry you get the current state as `generating` with a `job_id` (flag `soft_wait`), not an error: the job keeps running. A typed `timeout` means the transport deadline or a stall, not a resend trigger.
 - `detach:true` returns a `job_id` as soon as the job is accepted; collect it with `gemini_result`.
 - `max_chars` is a byte budget for the preview despite its name: 1-32768, default 8192. When the preview is truncated, page the rest with `offset`/`next_offset` on `gemini_result`.
@@ -48,7 +48,7 @@ Notes:
 
 - `files` is an array of inline records: `{name, mime, dataBase64}`, where `dataBase64` is standard base64 of the file bytes (the historical `data_base64` spelling is accepted as an alias). `gemini_ask`, `gemini_reply` and `gemini_task` accept it.
 - Caps: at most 10 files and 4 MiB of base64 in total per call. Chunked upload is not implemented, so larger inputs fail with `attachment_too_large`; unsupported types fail with `attachment_unsupported`. Use a safe basename and a real MIME type.
-- `tools` (`gemini_ask` only) is an array of Gemini tool labels, at most 8 labels of 64 characters each, for example `["Search Google"]`, `["Deep research"]`, `["Create image"]`, `["Create video"]`, `["Create music"]`, `["Canvas"]`. Pass the exact UI label; the driver resolves it through the Tools menu (Canvas lives under `More tools`), clicks the item, verifies its chip or a positively checked menu state, and fails closed with `tool_unavailable` (surfaced as `bad_request`) if a label cannot be activated. It never sends without every requested tool. Deep research needs a normal New Chat: in Temporary Chat the driver leaves Temporary Chat for a fresh normal conversation first (saved to history) or fails with `temporary_chat_requires_new_chat`.
+- `tools` (`gemini_ask` only) is an array of Gemini tool labels, at most 8 labels of 64 characters each, for example `["Search Google"]`, `["Deep research"]`, `["Create image"]`, `["Create video"]`, `["Create music"]`, `["Canvas"]`. Pass the exact UI label; the driver resolves it through the Tools menu (live layout nests Deep research under `More tools`; Canvas and Search Google are top-level, and both nestings are supported), clicks the item, verifies its chip or a positively checked menu state, and fails closed with `tool_unavailable` (surfaced as `bad_request`) if a label cannot be activated. It never sends without every requested tool. Deep research needs a normal New Chat: in Temporary Chat the driver leaves Temporary Chat for a fresh normal conversation first (saved to history) or fails with `temporary_chat_requires_new_chat`.
 - Tasks is a surface, not a tool label: use `gemini_task` or `surface:"task"`.
 
 ### Bounded waits: never loop
@@ -72,7 +72,7 @@ Keep one ask in flight per conversation: the extension paces requests and the br
 | Current facts, sources, citations | Chat + `tools:["Search Google"]` | Grounded answer with citations; still verify them |
 | Multi-source research report | Chat + `tools:["Deep research"]` | Long-running; may show a plan for approval - resolve it with `gemini_approve`; use a normal New Chat; expect `parked`/`requires_action` |
 | Images, video, music | Chat + `tools:["Create image"]`, `["Create video"]`, `["Create music"]` | With capture enabled (Options, Chromium only) generated media is saved under `Downloads/gemini-advice` and returned as local paths; otherwise URL-only media is omitted from `media[]` with `media_unavailable`/`media_not_materialized` flags |
-| Long-form document or code artifact | Chat + `tools:["Canvas"]` | For material that grows beyond one answer; Canvas is under the `More tools` submenu |
+| Long-form document or code artifact | Chat + `tools:["Canvas"]` | For material that grows beyond one answer; Canvas is top-level in the live tools menu with a legacy `More tools` fallback |
 | Computation, code execution, multi-step or browser/VM-like work | Tasks (`gemini_task` or `surface:"task"`) | Explicitly slower, server-side, may require approval or park; never for simple Q&A |
 
 ### Chat vs Task vs Temporary Chat

@@ -1404,3 +1404,294 @@ test("approval: invalid messages fail before touching the page", () => {
   assert.equal(badSeq.ok, false);
   assert.equal(harness.counters.start, 0);
 });
+
+test("media capture: native downloads must land under the fixed gemini-advice layout", () => {
+  const start = () => {
+    const capture = createMediaCapture({ now: () => 1000 });
+    capture.prepare({
+      token: "native-path",
+      jobId: "job-1",
+      slots: [{ i: 0, url: IMAGE_URL, kind: "image", mime: "image/png", mode: "download" }],
+    });
+    capture.trackDownload(0, 80);
+    return capture;
+  };
+  const base = { finalUrl: IMAGE_URL, fileSize: 1234, mime: "image/png" };
+
+  const capture = start();
+  const rejected = [
+    "mock-generated.png",
+    "gemini-advice/mock-generated.png",
+    "gemini-advice/job-1/01-image.png",
+    "gemini-advice/job-1/00-video.mp4",
+    "gemini-advice/job-1/00-image.exe",
+    "gemini-advice/job-1/sub/00-image.png",
+    "gemini-advice/job-1/../job-1/00-image.png",
+    "gemini-advice/bad job/00-image.png",
+    "gemini-advice/job-1/00-image\n.png",
+    "/tmp/gemini-advice-other/job-1/00-image.png",
+    "/tmp/page/00-image.png",
+  ];
+  for (const filename of rejected) {
+    assert.deepEqual(
+      capture.noteMetadata(80, { ...base, filename }),
+      { accepted: false, flag: "media_path_rejected", remove: true },
+      filename,
+    );
+  }
+  assert.deepEqual(
+    capture.noteMetadata(80, { ...base, filename: "gemini-advice/job-1/00-image.png", mime: "text/html" }),
+    { accepted: false, flag: "media_mime_rejected", remove: true },
+  );
+  assert.deepEqual(
+    capture.noteMetadata(80, { ...base, filename: "gemini-advice/job-1/00-image.png", mime: "video/mp4" }),
+    { accepted: false, flag: "media_mime_rejected", remove: true },
+  );
+  assert.deepEqual(
+    capture.noteMetadata(80, {
+      ...base,
+      filename: "/home/user/Downloads/gemini-advice/job-1/00-image.png",
+    }),
+    {
+      accepted: true,
+      path: "/home/user/Downloads/gemini-advice/job-1/00-image.png",
+      mime: "image/png",
+      bytes: 1234,
+    },
+  );
+
+  const uniq = start();
+  assert.deepEqual(
+    uniq.noteMetadata(80, {
+      ...base,
+      filename: "/home/user/Downloads/gemini-advice/job-1/00-image (1).png",
+    }),
+    {
+      accepted: true,
+      path: "/home/user/Downloads/gemini-advice/job-1/00-image (1).png",
+      mime: "image/png",
+      bytes: 1234,
+    },
+  );
+
+  const windows = start();
+  assert.deepEqual(
+    windows.noteMetadata(80, {
+      ...base,
+      filename: "C:\\Users\\test\\Downloads\\gemini-advice\\job-1\\00-image.png",
+    }),
+    {
+      accepted: true,
+      path: "C:/Users/test/Downloads/gemini-advice/job-1/00-image.png",
+      mime: "image/png",
+      bytes: 1234,
+    },
+  );
+
+  const noMime = start();
+  assert.equal(
+    noMime.noteMetadata(80, {
+      finalUrl: IMAGE_URL,
+      fileSize: 10,
+      filename: "/tmp/gemini-advice/job-1/00-image.png",
+      mime: "application/octet-stream",
+    }).accepted,
+    true,
+  );
+
+  // Own blob downloads may ignore our suggested relative layout, but still
+  // reject traversal/control characters and mismatched MIME.
+  const blob = createMediaCapture({ now: () => 1000 });
+  blob.prepare({ token: "blob-path", jobId: "job-1", slots: [{ i: 0, url: IMAGE_URL, kind: "image", mode: "blob" }] });
+  blob.trackDownload(0, 81);
+  const ownBlob = "blob:chrome-extension://abcdef/1";
+  assert.equal(
+    blob.noteMetadata(
+      81,
+      { finalUrl: ownBlob, fileSize: 12, filename: "../escape.png", mime: "image/png" },
+      { allowedBlobUrl: ownBlob },
+    ).flag,
+    "media_path_rejected",
+  );
+  assert.equal(
+    blob.noteMetadata(
+      81,
+      { finalUrl: ownBlob, fileSize: 12, filename: "C:\\Downloads\\download.png", mime: "video/mp4" },
+      { allowedBlobUrl: ownBlob },
+    ).flag,
+    "media_mime_rejected",
+  );
+  assert.deepEqual(
+    blob.noteMetadata(
+      81,
+      { finalUrl: ownBlob, fileSize: 12, filename: "C:\\Downloads\\download.png", mime: "image/png" },
+      { allowedBlobUrl: ownBlob },
+    ),
+    { accepted: true, path: "C:/Downloads/download.png", mime: "image/png", bytes: 12 },
+  );
+});
+
+test("media path: generated-image download host and MIME aliases are allowed", () => {
+  assert.equal(isAllowedMediaUrl("https://rd-gg-dl.google.com/generated.png"), true);
+  assert.equal(isAllowedMediaUrl("https://lh3.googleusercontent.com/rd-gg-dl/generated.png"), true);
+  assert.equal(isAllowedBlobMime("audio/wave"), true);
+  assert.equal(isAllowedBlobMime("image/x-png"), true);
+  assert.equal(isAllowedBlobMime("video/x-matroska"), true);
+  assert.equal(extensionForMime("video/x-matroska"), "webm");
+});
+
+test("approval: task_parked clicks the scoped resume control and fails typed when absent", () => {
+  let resumeClicks = 0;
+  const resume = {
+    click() {
+      resumeClicks += 1;
+    },
+  };
+  const harness = approvalHarness({
+    plan: false,
+    attention: { parked: true, approvalButton: null, resumeButton: resume, running: false, needsUser: true },
+  });
+  const reply = harness.driver.handleMessage({
+    type: "GA_APPROVE",
+    jobId: "gj_parked",
+    intentId: "parked-1",
+    action: "approve",
+    approvalKind: "task_parked",
+    surface: "task",
+    seqBase: 2,
+  });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.clicked, true);
+  assert.equal(reply.host, "task_parked");
+  assert.equal(resumeClicks, 1, "the parked resume control is clicked exactly once");
+  harness.driver.handleMessage({ type: "GA_DETACH", jobId: "gj_parked" });
+
+  const missing = approvalHarness({
+    plan: false,
+    attention: { parked: true, approvalButton: null, resumeButton: null, running: false, needsUser: true },
+  });
+  const failed = missing.driver.handleMessage({
+    type: "GA_APPROVE",
+    jobId: "gj_parked_missing",
+    intentId: "parked-2",
+    action: "approve",
+    approvalKind: "task_parked",
+    surface: "task",
+    seqBase: 0,
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, "approval_required");
+  assert.equal(failed.error.detail.reason, "resume_control_missing");
+  assert.equal(missing.driver.getActiveJob(), null, "a failed parked approval starts no observation");
+});
+
+test("content driver: Temporary Chat New chat anchor requires an empty composer", async () => {
+  const api = loadIsolated();
+
+  function runCase(editorText) {
+    return new Promise((resolve, reject) => {
+      const events = [];
+      const findCalls = [];
+      let temporary = true;
+      let editor = editorText;
+      const location = {
+        hostname: "gemini.google.com",
+        origin: GEMINI_ORIGIN,
+        href: `${GEMINI_ORIGIN}/app`,
+        pathname: "/app",
+      };
+      const doc = {
+        visibilityState: "visible",
+        documentElement: { nodeType: 1 },
+        addEventListener() {},
+        removeEventListener() {},
+        location,
+      };
+      const anchor = {
+        tagName: "A",
+        isConnected: true,
+        getAttribute(name) {
+          if (name === "aria-label") return "New chat";
+          if (name === "href") return "/app";
+          return null;
+        },
+        click() {
+          temporary = false;
+        },
+      };
+      const selectors = {
+        temporaryChatEvidence: () => (temporary ? "explicit" : "none"),
+        isTemporaryChat: () => temporary,
+        toolRequiresNewChat: (tool) => /deep\s*research/i.test(String(tool)),
+        resolveToolSpec: (label) => (/deep\s*research/i.test(String(label)) ? { id: "deep_research" } : null),
+        isTaskSurfaceActive: () => false,
+        getSurfaceSwitchState: () => ({ surface: "chat", options: [] }),
+        findEditorInfo: () => ({ el: { textContent: editor }, kind: "quill", frontend: "angular" }),
+        isSorryPage: () => false,
+        isScheduledPage: () => false,
+        getAuthPresence: () => ({ signIn: false, account: null }),
+        getUserQueryHosts: () => [],
+        getAssistantResponseHosts: () => [],
+        findTemporaryChatOnControl: () => (temporary ? null : { tagName: "BUTTON" }),
+        findNewChatControl: (d, options) => {
+          findCalls.push(options || null);
+          return options && options.allowSafeNewChatAnchor === true ? anchor : null;
+        },
+        findTemporaryChatExit: () => null,
+        isToolActive: () => false,
+        clickToolMenuItem: () => ({ ok: false }),
+      };
+      const runtime = {
+        id: "abcdef",
+        lastError: undefined,
+        sendMessage(payload, callback) {
+          if (payload && payload.type === "GA_EVENT") {
+            events.push(plain(payload));
+            const event = payload.event;
+            if (event && (event.kind === "error" || event.kind === "result")) {
+              clearTimeout(timer);
+              resolve({ events, findCalls, terminal: plain(event) });
+            }
+          }
+          if (typeof callback === "function") callback();
+        },
+        onMessage: { addListener() {} },
+      };
+      const driver = api.createDriver({
+        document: doc,
+        window: null,
+        location,
+        runtime,
+        selectors,
+        editor: null,
+        completion: null,
+        extract: null,
+        attachments: null,
+        now: () => 1000,
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+      });
+      const timer = setTimeout(() => reject(new Error("job did not finish")), 1000);
+      const reply = driver.handleMessage({
+        type: "GA_RUN",
+        jobId: "gj_temp_anchor",
+        method: "gemini.ask",
+        params: { prompt: "research this", tools: ["Deep research"], mode: "Auto" },
+      });
+      assert.equal(reply.ok, true);
+    });
+  }
+
+  const nonEmpty = await runCase("draft text");
+  assert.equal(nonEmpty.terminal.code, "temporary_chat_requires_new_chat");
+  assert.equal(nonEmpty.terminal.detail.reason, "editor_not_empty");
+  assert.equal(nonEmpty.findCalls.length, 0, "the New chat anchor must not even be resolved with a non-empty composer");
+
+  const empty = await runCase("");
+  assert.equal(empty.terminal.code, "tool_unavailable");
+  assert.deepEqual(plain(empty.findCalls), [{ allowSafeNewChatAnchor: true }]);
+  assert.equal(empty.terminal.detail.reason, "selector_unavailable");
+  const flags = empty.terminal.detail.flags;
+  assert.ok(flags.includes("temporary_chat_exited"), JSON.stringify(flags));
+  assert.ok(flags.includes("temporary_chat_exit_new_chat"), JSON.stringify(flags));
+});

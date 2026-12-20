@@ -167,7 +167,9 @@ const PRE_SUBMIT_TIMEOUT_MS = 120000;
 /** Approval control method. */
 const APPROVAL_METHOD = METHODS.APPROVE;
 const APPROVAL_WAIT_DEFAULT_MS = WAIT_DEFAULTS.ask;
-const APPROVAL_WAIT_MAX_MS = 300000;
+// Approvals share the protocol's hard ceiling: a long Deep Research report can
+// take minutes, and the protocol/MCP schema already allow wait_s up to 3600 s.
+const APPROVAL_WAIT_MAX_MS = TIMEOUTS.hardCeiling;
 /** Margin kept between the request bound and the host deadline. */
 const APPROVAL_REQUEST_MARGIN_MS = 1000;
 /** How many approval outcomes are kept on a job. */
@@ -335,6 +337,10 @@ let mediaCapture = null;
 let mediaWaiter = null;
 /** Cancel handle for the active capture deadline. */
 let mediaDeadlineCancel = null;
+/** Cancel handle for the one-shot URL-fallback timer. */
+let mediaFallbackCancel = null;
+/** captureToken:slotIndex keys already attempted by the URL fallback. */
+const mediaFallbackAttempted = new Set();
 /** Blob object-URL leases keyed by download id: {offscreenId, url, slotIndex}. */
 const blobLeases = new Map();
 /** Offscreen blob metadata keyed by download id: {sha256, width, height, mime, bytes}. */
@@ -754,7 +760,13 @@ async function reconcileFromStorage() {
     records.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
     for (const record of records) {
       const rt = hydrateJob(record);
-      if (rt !== null && !jobs.has(rt.id)) jobs.set(rt.id, rt);
+      if (rt !== null && !jobs.has(rt.id)) {
+        jobs.set(rt.id, rt);
+        if (rt._budgetsMigrated === true) {
+          delete rt._budgetsMigrated;
+          await persistJob(rt);
+        }
+      }
     }
 
     const sessionTab = await readSessionTab();
@@ -774,6 +786,21 @@ async function reconcileFromStorage() {
         rt.approval = { ...rt.approval, state: "uncertain" };
         if (!rt.machine.flags.includes("approval_uncertain")) rt.machine.flags.push("approval_uncertain");
         await persistJob(rt);
+      }
+
+      // An approval that already reached the page may still have a live
+      // observation session (for example waiting for Deep Research to
+      // auto-start after a click). Reattach to that session instead of
+      // detaching it; it will report the next state transition on its own.
+      if (
+        state === "needs_user" &&
+        isObject(rt.approval) &&
+        ["awaiting_start", "clicked", "already_running", "approved", "uncertain"].includes(rt.approval.state) &&
+        (await tryReattachJob(rt))
+      ) {
+        if (activeJobId === null) activeJobId = rt.id;
+        await armPersistedDeadline(rt);
+        continue;
       }
 
       // Attention jobs never hold the execution slot; a lingering content
@@ -902,6 +929,7 @@ async function tryReattachJob(rt) {
 }
 
 async function armPersistedDeadline(rt) {
+  if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
   const info = deadlineFor(rt.machine, now());
   if (info === null) return;
   const delay = info.at - now();
@@ -925,7 +953,11 @@ function hydrateJob(record) {
       });
   const method = canonicalJobMethod(record.method);
   const bridgeScope = typeof record.bridgeScope === "string" ? record.bridgeScope : null;
-  return {
+  const surface = record.surface === "task" ? "task" : "chat";
+  // A durable Task record restored from an older build may predate the
+  // surface field on its machine; keep the two views aligned for deadlines.
+  if (isObject(machine) && machine.surface !== "task" && surface === "task") machine.surface = "task";
+  const rt = {
     id: record.id,
     requestId: typeof record.requestId === "string" ? record.requestId : record.id,
     // A durable record from before the scope existed gets a key that cannot
@@ -936,7 +968,7 @@ function hydrateJob(record) {
         : `${bridgeScope ?? "\u0000legacy"}\u0000${typeof record.requestId === "string" ? record.requestId : record.id}`,
     bridgeScope,
     method,
-    surface: record.surface === "task" ? "task" : "chat",
+    surface,
     mode: typeof record.mode === "string" ? record.mode : "Auto",
     params: isObject(record.params) ? record.params : {},
     rawFiles: Array.isArray(record.rawFiles) ? record.rawFiles : [],
@@ -967,6 +999,8 @@ function hydrateJob(record) {
       ? record.approvalHistory.filter((entry) => isObject(entry)).slice(-MAX_APPROVAL_HISTORY)
       : [],
     approvalRequest: null,
+    approvalControlInFlight: false,
+    promptSoftCancel: null,
     cancelledSent: false,
     eventCounter: 0,
     journalSeq: 0,
@@ -975,6 +1009,13 @@ function hydrateJob(record) {
     armedKinds: new Set(),
     armedTimers: new Map(),
   };
+  // Old persisted jobs may carry a short chat ceiling even though their
+  // persisted params/tools or surface make them long-running (Deep Research
+  // or Task). Normalize once at hydration and mark the record for rewrite.
+  if (ensureLongJobBudgets(rt, { rebaseStale: true })) {
+    rt._budgetsMigrated = true;
+  }
+  return rt;
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,6 +1595,7 @@ async function expireJob(jobId, kind, info) {
 async function expireJobInternal(jobId, kind) {
   const rt = jobs.get(jobId);
   if (!rt || rt.finalized || isTerminal(rt.machine.state)) return;
+  if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
 
   // A leftover alarm from an earlier phase must not terminate the current
   // one: only the job's actual deadline kind may expire it, and only when it
@@ -2001,6 +2043,7 @@ async function dispatchNextInner() {
     return;
   }
 
+  if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
   rt.runState = RUN_STATES.PREPARED;
   await persistJob(rt);
   broadcast();
@@ -2151,9 +2194,20 @@ async function processContentState(rt, event) {
     return { ok: true };
   }
   if (stage === "thinking" || stage === "streaming") {
+    const wasAttention = rt.machine.state === "needs_user" || rt.machine.state === "parked";
     // A positive start observed after GA_APPROVE (auto-start, or a Start that
-    // enabled late) records the approval without a second click.
+    // enabled late) records the approval without a second click. It can also
+    // be a genuine Deep Research auto-start after requires_action.
     await noteObservedApprovalStart(rt);
+    if (
+      wasAttention &&
+      (rt.machine.state === "needs_user" || rt.machine.state === "parked")
+    ) {
+      // Tasks/flows still awaiting an explicit approval never leave attention
+      // just because a UI state hint arrived.
+      broadcast();
+      return { ok: true, ignored: "attention" };
+    }
   }
   await ensureSubmitIntentRecorded(rt);
   if (stage === "accepted") {
@@ -2229,6 +2283,7 @@ async function processContentResult(rt, event) {
     await applyRequiresAction(rt, result);
   } else {
     rt.contentApproval = null;
+    const wasAttention = rt.machine.state === "needs_user" || rt.machine.state === "parked";
     if (state === "complete") {
       await ensureAcceptedForContent(rt);
       await runJobEvent(rt, {
@@ -2239,6 +2294,22 @@ async function processContentResult(rt, event) {
     } else {
       await ensureAcceptedForContent(rt);
       await runJobEvent(rt, { type: "partial", reason: partialReason(result) });
+    }
+    if (wasAttention) {
+      // A terminal result proves any pending approval/auto-start resolved;
+      // never leave stale attention metadata or approval flags on it.
+      if (rt.machine.deepResearch?.needsApproval === true) {
+        rt.machine.deepResearch.needsApproval = false;
+        rt.machine.deepResearch.autoStarted = true;
+        rt.machine.deepResearch.phase = "auto_started";
+        if (rt.machine.deepResearch.approvedAt == null) {
+          rt.machine.deepResearch.unapprovedAutoStart = true;
+        }
+      }
+      if (rt.machine.task?.needsApproval === true) rt.machine.task.needsApproval = false;
+      clearAttentionMetadata(rt);
+      syncPostAttentionDelivery(rt);
+      await persistJob(rt);
     }
   }
   await settleIfNeeded(rt);
@@ -2397,6 +2468,7 @@ async function settleIfNeeded(rt) {
 }
 
 async function deliverAttention(rt) {
+  clearPromptSoftRelease(rt);
   // A parked job is detached from the page: stop any lingering observation
   // without touching Gemini (no stop click, no terminal event) before the
   // slot is released for the next job.
@@ -2411,12 +2483,15 @@ async function deliverAttention(rt) {
     const entry = buildOutboxEntry(rt);
     if (entry !== null) {
       rt.requestClosed = true;
+      rt.deliverToBridge = false;
       // Durable before delivery: a restart must not build a second terminal
       // frame for a request the bridge already closed.
       await persistJob(rt);
       await enqueueOutboxEntry(entry);
       await deliverOutboxEntry(entry.id);
     }
+  } else {
+    rt.deliverToBridge = false;
   }
   resolveResultWaiters(rt);
 
@@ -2434,17 +2509,20 @@ async function deliverAttention(rt) {
 async function finalizeTerminal(rt) {
   if (rt.finalized) return;
   rt.finalized = true;
+  clearPromptSoftRelease(rt);
   cancelJobDeadlines(rt);
 
   try {
     if (!rt.requestClosed) {
       const entry = buildOutboxEntry(rt);
       rt.requestClosed = true;
+      rt.deliverToBridge = false;
       if (entry !== null) {
         await enqueueOutboxEntry(entry);
         rt.outboxId = entry.id;
       }
     } else {
+      rt.deliverToBridge = false;
       const late = buildOutboxEntry(rt);
       if (late !== null) {
         late.deliver = false;
@@ -2523,6 +2601,10 @@ async function rehydrateJobById(jobId) {
   const rt = hydrateJob(record);
   if (rt === null) return null;
   if (!jobs.has(rt.id)) jobs.set(rt.id, rt);
+  if (rt._budgetsMigrated === true) {
+    delete rt._budgetsMigrated;
+    await persistJob(rt);
+  }
   pruneTerminalJobs({ keepId: rt.id });
   return rt;
 }
@@ -3056,7 +3138,7 @@ async function handleBridgeRequestInner(frame) {
 
   const id = `gj_${randomId(10)}`;
   const createdAt = now();
-  const budgets = budgetsFor(frame, surface);
+  const budgets = budgetsFor(frame, surface, normalized);
   const machine = createInitialJob({
     id,
     promptHash,
@@ -3100,7 +3182,7 @@ async function handleBridgeRequestInner(frame) {
     createdAt,
     startedAt: null,
     tabId: null,
-    deadlineAt: createdAt + (surface === "task" ? budgets.taskCeiling : budgets.chatCeiling),
+    deadlineAt: createdAt + jobCeilingFor(surface, normalized.tools, budgets),
     lastSeq: 0,
     lastProgressState: null,
     lastContentState: null,
@@ -3116,6 +3198,8 @@ async function handleBridgeRequestInner(frame) {
     approval: null,
     approvalHistory: [],
     approvalRequest: null,
+    approvalControlInFlight: false,
+    promptSoftCancel: null,
     cancelledSent: false,
     eventCounter: 0,
     journalSeq: 0,
@@ -3135,6 +3219,8 @@ async function handleBridgeRequestInner(frame) {
     // Detached callers get a handle immediately; the terminal result is kept
     // in the outbox for gemini.result and is never pushed to the bridge.
     rt.requestClosed = true;
+    rt.deliverToBridge = false;
+    await persistJob(rt);
     safeBridgeSend(() =>
       bridge.sendResult({
         id: rt.requestId,
@@ -3148,6 +3234,11 @@ async function handleBridgeRequestInner(frame) {
         }),
       }),
     );
+  } else {
+    // Honor an explicit wait_s at the extension as well: direct native-host
+    // clients (not only the MCP proxy) get a generating/soft_wait handle when
+    // the soft wait expires, while the job keeps running under its budgets.
+    armPromptSoftRelease(rt);
   }
 
   dispatchNext();
@@ -3182,20 +3273,66 @@ function normalizeFiles(value) {
   return out;
 }
 
-// wait_s is a client soft wait, never a job budget: a 30 s detach or a 1 s
-// wait must not shrink the chat/task ceiling or the hard ceiling. The job's
-// deadline comes from the job machine's budgets only.
-function budgetsFor(_frame, _surface) {
+/** Normalize a Gemini tool label for alias matching ("Deep-Research" -> "deep research"). */
+function normalizeToolLabel(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .replace(/[^a-z0-9 ]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** True when the requested tool list names Deep Research or one of its aliases. */
+function requestsDeepResearch(tools) {
+  if (!Array.isArray(tools)) return false;
+  return tools.some((label) => {
+    const normalized = normalizeToolLabel(label);
+    return normalized === "deep research" || normalized.replace(/\s+/g, "") === "deepresearch";
+  });
+}
+
+/** True for a Task job or a Chat job that asks for Deep Research. */
+function isLongRunningSurface(surface, tools) {
+  return surface === "task" || requestsDeepResearch(tools);
+}
+
+/** The work ceiling for a new or resumed job. */
+function jobCeilingFor(surface, tools, budgets) {
+  return isLongRunningSurface(surface, tools) ? budgets.taskCeiling : budgets.chatCeiling;
+}
+
+// wait_s is a client soft wait, never a job budget: a 5 s detach or a 3 s
+// minimum wait must not shrink the chat/task ceiling or the hard ceiling. The
+// job's deadline comes from the job machine's budgets only. Deep Research in
+// Chat gets the long Task ceiling (up to 30 min) because a report takes
+// minutes; ordinary chat keeps the configured chat ceiling (default 180 s).
+function budgetsFor(_frame, _surface, params = {}) {
   const configured = clampInteger(
     settings.defaultWaitMs,
     15000,
     DEFAULT_BUDGETS.ceilingHard,
     DEFAULT_BUDGETS.chatCeiling,
   );
+  const tools = isObject(params) ? params.tools : [];
+  const longSurface = isLongRunningSurface(_surface, tools);
+  const chatCeiling = longSurface
+    ? Math.min(DEFAULT_BUDGETS.taskCeiling, Math.max(configured, DEFAULT_BUDGETS.taskCeiling))
+    : configured;
   return {
-    chatCeiling: configured,
+    chatCeiling,
     ceilingHard: DEFAULT_BUDGETS.ceilingHard,
     taskCeiling: DEFAULT_BUDGETS.taskCeiling,
+    // A long-running research/task job can be quiet for minutes while Gemini
+    // works; only the work ceiling bounds it, not a short chat stall window.
+    ...(longSurface
+      ? {
+          thinkingStall: DEFAULT_BUDGETS.taskCeiling,
+          streamingStall: DEFAULT_BUDGETS.taskCeiling,
+        }
+      : {}),
     // SUBMIT_INTENT is persisted before GA_RUN, so the acceptance deadline
     // starts during page preparation. Give preparation the same bounded
     // window as the pre-submit watchdog; the content driver enforces its own
@@ -3314,8 +3451,15 @@ async function handleResultRequest(frame) {
     );
     return;
   }
+  if (ensureLongJobBudgets(rt, { rebaseStale: false })) await persistJob(rt);
 
-  const ready = isTerminal(rt.machine.state) || ATTENTION_STATES.has(rt.machine.state);
+  // A needs_user job whose approval observation is still waiting for Gemini
+  // to auto-start is not a fresh human decision: let a result wait stay live
+  // and return generating/soft_wait (or the eventual terminal) instead of
+  // immediately re-surfacing requires_action.
+  const ready =
+    isTerminal(rt.machine.state) ||
+    (ATTENTION_STATES.has(rt.machine.state) && !isObservingApprovalStart(rt));
   if (ready) {
     const result = await pagedResultEnvelope(rt, offset, maxBytes);
     safeBridgeSend(() => bridge.sendResult({ id: frame.id, result }));
@@ -3367,7 +3511,16 @@ async function handleResultRequest(frame) {
     removeResultWaiter(rt.id, waiter);
     void pagedResultEnvelope(rt, offset, maxBytes)
       .then((envelope) => {
-        envelope.flags = [...new Set([...(envelope.flags ?? []), "wait_timeout"])];
+        // A result wait is a soft wait: the job keeps running and the caller
+        // gets a live handle with both documented timeout flags. Attention
+        // states keep their own state so a human decision is not hidden.
+        envelope.flags = [...new Set([...(envelope.flags ?? []), "soft_wait", "wait_timeout"])];
+        if (
+          !isTerminal(rt.machine.state) &&
+          (!ATTENTION_STATES.has(rt.machine.state) || isObservingApprovalStart(rt))
+        ) {
+          envelope.state = "generating";
+        }
         return respondBridgeResult(frame.id, envelope);
       })
       .catch(recordError);
@@ -3506,6 +3659,59 @@ async function readFullAnswer(rt) {
   return extraction && typeof extraction.answer === "string" ? extraction.answer : "";
 }
 
+/**
+ * Cancel a prompt request's extension-side soft-wait timer. Never cancels a
+ * job; only stops the one-shot generating/soft_wait reply for its request id.
+ */
+function clearPromptSoftRelease(rt) {
+  if (rt === null || typeof rt !== "object") return;
+  if (typeof rt.promptSoftCancel === "function") {
+    try {
+      rt.promptSoftCancel();
+    } catch {
+      // already fired
+    }
+  }
+  rt.promptSoftCancel = null;
+}
+
+/** Arm the explicit wait_s soft release for a prompt request, if supplied. */
+function armPromptSoftRelease(rt) {
+  clearPromptSoftRelease(rt);
+  if (rt === null || rt.requestClosed || rt.params?.detach === true) return;
+  const seconds = rt.params?.wait_s;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds)) return;
+  const waitMs = Math.min(
+    TIMEOUTS.hardCeiling,
+    Math.max(WAIT_DEFAULTS.minimum, Math.trunc(seconds * 1000)),
+  );
+  rt.promptSoftCancel = scheduleSoftTimer(waitMs, () => {
+    rt.promptSoftCancel = null;
+    void enqueueJobOp(rt, () => softReleasePromptRequest(rt)).catch(recordError);
+  });
+}
+
+/**
+ * Respond once with generating + soft_wait and close only this bridge request.
+ * The job keeps its queue slot and deadline; the terminal stays in the job
+ * store and late outbox entry (deliver:false) for gemini.result.
+ */
+async function softReleasePromptRequest(rt) {
+  if (rt === null || rt.finalized || rt.requestClosed) return;
+  if (isTerminal(rt.machine.state) || ATTENTION_STATES.has(rt.machine.state)) return;
+  rt.requestClosed = true;
+  rt.deliverToBridge = false;
+  await persistJob(rt);
+  const maxBytes = Number.isInteger(rt.params?.max_chars)
+    ? rt.params.max_chars
+    : DEFAULT_PREVIEW_BYTES;
+  const envelope = await pagedResultEnvelope(rt, 0, maxBytes);
+  envelope.state = "generating";
+  envelope.flags = [...new Set([...(envelope.flags ?? []), "soft_wait"])];
+  await respondBridgeResult(rt.requestId, envelope);
+  broadcast();
+}
+
 async function handleBridgeCancel(frame) {
   // The host has already settled this request, so free the inbound slot
   // before any async work: an immediate gemini.result must not be rejected as
@@ -3533,6 +3739,7 @@ async function handleBridgeCancel(frame) {
     safeBridgeSend(() => bridge.sendAck({ id: frame?.id, terminal: true }));
     return;
   }
+  clearPromptSoftRelease(rt);
   if (isTerminal(rt.machine.state)) {
     safeBridgeSend(() => bridge.sendAck({ id: frame.id, terminal: true }));
     return;
@@ -3588,6 +3795,7 @@ async function handleBridgeErrorFrame(frame) {
   uiState.lastError = lastErrorText;
   const requestId = typeof frame?.id === "string" ? frame.id : undefined;
   const rt = requestId !== undefined ? await findJobByRequestIdAsync(requestId) : null;
+  if (rt !== null) clearPromptSoftRelease(rt);
   if (rt !== null && !rt.requestClosed && !isTerminal(rt.machine.state)) {
     await queueJobEvent(rt, {
       type: "fail",
@@ -3786,6 +3994,8 @@ async function prepareMediaCapture(message, sender) {
     }
     const finished = mediaCapture.release();
     mediaCapture = null;
+    cancelMediaFallbackTimer();
+    mediaFallbackAttempted.clear();
     if (mediaDeadlineCancel) {
       try {
         mediaDeadlineCancel();
@@ -3799,6 +4009,8 @@ async function prepareMediaCapture(message, sender) {
       void revokeBlobLease(id);
     }
   }
+  cancelMediaFallbackTimer();
+  mediaFallbackAttempted.clear();
 
   const canOffscreen = offscreenSupported();
   const rawSlots = Array.isArray(message.slots) ? message.slots : [];
@@ -3983,37 +4195,105 @@ function mediaOutcomeReply(outcome) {
   };
 }
 
+function cancelMediaFallbackTimer() {
+  if (mediaFallbackCancel === null) return;
+  try {
+    mediaFallbackCancel();
+  } catch {
+    // already fired
+  }
+  mediaFallbackCancel = null;
+}
+
+/** Cancel timer/attempt bookkeeping when a capture session is released. */
+function clearMediaFallback(capture) {
+  const snapshot = capture?.snapshot?.() ?? null;
+  cancelMediaFallbackTimer();
+  if (snapshot === null) {
+    mediaFallbackAttempted.clear();
+    return;
+  }
+  const prefix = `${snapshot.token}:`;
+  for (const key of [...mediaFallbackAttempted]) {
+    if (key.startsWith(prefix)) mediaFallbackAttempted.delete(key);
+  }
+}
+
 /**
  * Last-resort materialization for a download slot whose click produced no
- * download: only an allowlisted https Gemini/media URL, only once, only after
- * the fallback window, and only through downloads.download (never fetch).
+ * download: only an allowlisted https Gemini/media URL, only once per slot,
+ * only after the fallback window, and only through downloads.download (never
+ * fetch). A slot with no safe fallback is failed now instead of waiting out
+ * the full per-kind capture timeout.
  */
-async function maybeStartUrlFallbacks(capture) {
+async function maybeStartUrlFallbacks(capture, { force = false } = {}) {
   const snapshot = capture.snapshot();
-  if (snapshot === null) return;
-  if (now() - snapshot.startedAt < MEDIA_LIMITS.URL_FALLBACK_AFTER_MS) return;
+  if (snapshot === null || capture !== mediaCapture) return;
+  if (!force && now() - snapshot.startedAt < MEDIA_LIMITS.URL_FALLBACK_AFTER_MS) return;
+  let changed = false;
   for (const slot of snapshot.slots) {
+    if (capture !== mediaCapture) return;
     if (slot.mode !== "download" || slot.claimed || slot.terminal) continue;
-    if (typeof slot.url !== "string" || !slot.url.startsWith("https:")) continue;
-    if (!isAllowedMediaUrl(slot.url)) continue;
+    const key = `${snapshot.token}:${slot.i}`;
+    if (mediaFallbackAttempted.has(key)) continue;
+    mediaFallbackAttempted.add(key);
+    changed = true;
+    const url = slot.url;
+    if (
+      typeof url !== "string" ||
+      !url.startsWith("https:") ||
+      !isAllowedMediaUrl(url) ||
+      !downloadsApi ||
+      typeof downloadsApi.download !== "function"
+    ) {
+      capture.fail(slot.i, "media_download_failed");
+      continue;
+    }
     try {
       const downloadId = await callApi(downloadsApi, "download", {
-        url: slot.url,
+        url,
         filename: mediaRelativePath({
           jobId: snapshot.jobId,
           index: slot.i,
           kind: slot.kind,
           mime: slot.mime,
-          url: slot.url,
+          url,
         }),
         conflictAction: "uniquify",
         saveAs: false,
       });
-      if (Number.isInteger(downloadId)) capture.trackDownload(slot.i, downloadId);
+      if (Number.isInteger(downloadId)) {
+        capture.trackDownload(slot.i, downloadId);
+      } else {
+        capture.fail(slot.i, "media_download_failed");
+      }
     } catch (error) {
       recordError(error);
+      capture.fail(slot.i, "media_download_failed");
     }
   }
+  if (changed && capture === mediaCapture) settleMediaCapture();
+}
+
+/**
+ * Arm the one-shot URL fallback at startedAt + URL_FALLBACK_AFTER_MS when a
+ * capture wait begins. If the click window already elapsed while the content
+ * driver was clicking, run it now; otherwise the timer fires once at the due
+ * time. The timer is cancelled when the session is released or expires.
+ */
+function scheduleMediaUrlFallback(capture, snapshot) {
+  cancelMediaFallbackTimer();
+  const dueAt = snapshot.startedAt + MEDIA_LIMITS.URL_FALLBACK_AFTER_MS;
+  const delay = dueAt - now();
+  if (delay <= 0) {
+    void maybeStartUrlFallbacks(capture, { force: true }).catch(recordError);
+    return;
+  }
+  mediaFallbackCancel = scheduleSoftTimer(delay, () => {
+    mediaFallbackCancel = null;
+    if (mediaCapture !== capture) return;
+    void maybeStartUrlFallbacks(capture, { force: true }).catch(recordError);
+  });
 }
 
 async function waitForMediaCapture(message) {
@@ -4026,7 +4306,7 @@ async function waitForMediaCapture(message) {
   if (!current.pending) return mediaOutcomeReply(current);
   if (mediaWaiter !== null) return { ok: false, error: "capture_busy" };
 
-  await maybeStartUrlFallbacks(capture);
+  scheduleMediaUrlFallback(capture, snapshot);
 
   const timeoutMs = clampInteger(message.timeoutMs, 1000, MEDIA_LIMITS.TIMEOUT_MS.hard + 2000, 31000);
   return new Promise((resolve) => {
@@ -4043,6 +4323,7 @@ async function waitForMediaCapture(message) {
     waiter.cancel = scheduleSoftTimer(timeoutMs, () => {
       const live = mediaCapture;
       if (live !== null && live.snapshot()?.token === waiter.token) {
+        clearMediaFallback(live);
         const { cancelledIds } = live.expire();
         for (const id of cancelledIds) {
           void cancelDownload(id);
@@ -4083,8 +4364,10 @@ async function releaseMediaCapture(message) {
   // immediately. On a timeout without cancel, leave the session to expire so
   // in-flight downloads can still finish and be reported.
   if (message.cancel === true || !outcome.pending) {
+    clearMediaFallback(capture);
     cancelledIds = capture.release().cancelledIds;
     mediaCapture = null;
+    mediaFallbackAttempted.clear();
     if (mediaDeadlineCancel) {
       try {
         mediaDeadlineCancel();
@@ -4132,6 +4415,7 @@ async function removeDownloadArtifacts(id) {
 }
 
 async function revokeBlobLease(downloadId) {
+  blobMeta.delete(downloadId);
   const lease = blobLeases.get(downloadId);
   if (!lease) return;
   blobLeases.delete(downloadId);
@@ -4203,6 +4487,7 @@ async function handleDownloadChanged(delta) {
 async function expireCapture() {
   const capture = mediaCapture;
   if (capture === null) return;
+  clearMediaFallback(capture);
   const { cancelledIds } = capture.expire();
   for (const id of cancelledIds) {
     await cancelDownload(id);
@@ -4234,8 +4519,10 @@ async function releaseMediaForTab(tabId) {
     waiter.cancel?.();
     waiter.resolve(mediaOutcomeReply(outcome));
   }
+  clearMediaFallback(capture);
   const { cancelledIds } = capture.release();
   mediaCapture = null;
+  mediaFallbackAttempted.clear();
   if (mediaDeadlineCancel) {
     try {
       mediaDeadlineCancel();
@@ -4292,6 +4579,260 @@ function approvalWorkState(state) {
   return !isTerminal(state) && !ATTENTION_STATES.has(state) && state !== "queued";
 }
 
+/** Approval states that a positive content start event may still resolve. */
+const APPROVAL_OBSERVATION_STATES = new Set([
+  "sending",
+  "awaiting_start",
+  "clicked",
+  "already_running",
+  "approved",
+  "uncertain",
+]);
+
+/** Drop stale attention metadata once the job has left attention. */
+function clearAttentionMetadata(rt) {
+  if (rt === null || !isObject(rt.machine)) return;
+  if (rt.machine.state !== "needs_user" && rt.machine.state !== "parked") {
+    rt.machine.attentionReason = null;
+    rt.machine.parkedReason = null;
+  }
+}
+
+/** The original attention request is closed; never push a duplicate late terminal to it. */
+function syncPostAttentionDelivery(rt) {
+  if (rt !== null && rt.requestClosed === true) rt.deliverToBridge = false;
+}
+
+/**
+ * Apply the reducer transition for a resolved approval. Handles both the
+ * Deep Research / Task approval reducer and the parked-task/auto-start resume
+ * reducer; always leaves the job in a non-attention observing state when the
+ * page control actually resumed it.
+ */
+async function applyApprovedTransition(rt, pending, observed = false) {
+  if (rt === null || !isObject(rt.machine) || pending === null) return;
+  ensureLongJobBudgets(rt, { rebaseStale: false });
+  if (rt.machine.state === "parked") {
+    await runJobEvent(rt, { type: "resume_parked" });
+    if (isTerminal(rt.machine.state)) return;
+  }
+  if (pending.reducer === "resume" || pending.kind === "task_parked") {
+    if (rt.machine.state === "needs_user") {
+      await runJobEvent(rt, { type: "resume" });
+    } else if (rt.machine.state === "parked") {
+      await runJobEvent(rt, { type: "resume_parked" });
+    }
+  } else {
+    await runJobEvent(rt, { type: "approve", observed: observed === true });
+  }
+  clearAttentionMetadata(rt);
+  syncPostAttentionDelivery(rt);
+}
+
+/** Persist the fresh work deadline after an observed auto-start/resume. */
+async function refreshWorkDeadline(rt) {
+  ensureLongJobBudgets(rt, { rebaseStale: false });
+  if (!isTerminal(rt.machine.state) && rt.machine.state !== "parked") {
+    const info = deadlineFor(rt.machine, now());
+    if (info !== null) rt.deadlineAt = info.at;
+  }
+  await persistJob(rt);
+}
+
+/** True when this job uses the long Task ceiling (Tasks or Deep Research). */
+function jobIsLongRunning(rt) {
+  if (rt === null) return false;
+  if (rt.surface === "task" || rt.machine?.surface === "task") return true;
+  if (rt.machine?.task?.active === true || rt.machine?.deepResearch?.active === true) return true;
+  return requestsDeepResearch(rt.params?.tools);
+}
+
+function positiveBudget(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : fallback;
+}
+
+/**
+ * Upgrade an old persisted or restored long-running job (Task or Deep
+ * Research, recognised from the persisted surface/tools/machine flags) to the
+ * current long-job budgets. Background-only normalization keeps jobs.js pure
+ * and lets a record created before the budget fix keep running instead of
+ * being cut off by its stale 180 s chat ceiling or stall budget.
+ */
+function normalizeLongJobBudgets(rt, { at = now(), rebaseStale = false } = {}) {
+  if (rt === null || !isObject(rt.machine) || !jobIsLongRunning(rt)) return false;
+  const machine = rt.machine;
+  const existing = isObject(machine.budgets) ? machine.budgets : {};
+  const hard = DEFAULT_BUDGETS.ceilingHard;
+  const taskCeiling = Math.min(
+    hard,
+    Math.max(DEFAULT_BUDGETS.taskCeiling, positiveBudget(existing.taskCeiling, 0)),
+  );
+  const chatCeiling = Math.min(
+    hard,
+    Math.max(taskCeiling, positiveBudget(existing.chatCeiling, 0)),
+  );
+  const thinkingStall = Math.min(
+    hard,
+    Math.max(taskCeiling, positiveBudget(existing.thinkingStall, 0)),
+  );
+  const streamingStall = Math.min(
+    hard,
+    Math.max(taskCeiling, positiveBudget(existing.streamingStall, 0)),
+  );
+  const needsUser = Math.min(
+    hard,
+    Math.max(DEFAULT_BUDGETS.needsUser, positiveBudget(existing.needsUser, 0)),
+  );
+  const taskApproval = Math.min(
+    hard,
+    Math.max(DEFAULT_BUDGETS.taskApproval, positiveBudget(existing.taskApproval, 0)),
+  );
+  const next = {
+    ...existing,
+    ceilingHard: hard,
+    taskCeiling,
+    chatCeiling,
+    thinkingStall,
+    streamingStall,
+    needsUser,
+    taskApproval,
+  };
+  const keys = [
+    "ceilingHard",
+    "taskCeiling",
+    "chatCeiling",
+    "thinkingStall",
+    "streamingStall",
+    "needsUser",
+    "taskApproval",
+  ];
+  const changed = !isObject(machine.budgets) || keys.some((key) => existing[key] !== next[key]);
+  if (!changed) return false;
+  machine.budgets = next;
+
+  // A one-time migration can find the old short ceiling already in the past
+  // (for example a restored Deep Research job whose 180 s chat ceiling
+  // elapsed). Re-anchor only the work/attention window so the long budget
+  // actually applies; terminal/stale queued jobs are left to expire normally.
+  if (rebaseStale && !isTerminal(machine.state) && machine.state !== "parked") {
+    const info = deadlineFor(machine, at);
+    if (info !== null && info.at <= at) {
+      const state = machine.state;
+      if (state === "needs_user") {
+        machine.attentionAt = at;
+        machine.lastActivityAt = at;
+      } else if (state === "ambiguous") {
+        machine.ambiguousAt = at;
+        machine.lastActivityAt = at;
+      } else if (
+        state === "accepted" ||
+        state === "thinking" ||
+        state === "streaming" ||
+        state === "settling"
+      ) {
+        machine.workAnchorAt = at;
+        machine.lastActivityAt = at;
+      }
+    }
+  }
+  return true;
+}
+
+/** Normalize long-job budgets and keep rt.deadlineAt aligned when expanded. */
+function ensureLongJobBudgets(rt, options = {}) {
+  const at = now();
+  if (!normalizeLongJobBudgets(rt, { rebaseStale: options.rebaseStale === true })) return false;
+  if (!isTerminal(rt.machine.state) && rt.machine.state !== "parked") {
+    const machine = rt.machine;
+    const info = deadlineFor(machine, at);
+    const taskCeiling = positiveBudget(machine.budgets?.taskCeiling, DEFAULT_BUDGETS.taskCeiling);
+    const workAnchor = [machine.workAnchorAt, machine.submittedAt, machine.acceptedAt, machine.createdAt].find(
+      (value) => typeof value === "number" && Number.isFinite(value),
+    );
+    const workDeadline = Number.isFinite(workAnchor) ? workAnchor + taskCeiling : null;
+    let candidate = info !== null ? info.at : null;
+    if (workDeadline !== null && (candidate === null || workDeadline > candidate)) {
+      candidate = workDeadline;
+    }
+    if (candidate !== null) {
+      rt.deadlineAt = Number.isFinite(rt.deadlineAt)
+        ? Math.max(rt.deadlineAt, candidate)
+        : candidate;
+    }
+  }
+  return true;
+}
+
+/** True while a job is in an attention state that still expects observation. */
+function isAwaitingApprovalStart(rt) {
+  return (
+    rt !== null &&
+    rt.machine?.state === "needs_user" &&
+    isObject(rt.approval) &&
+    rt.approval.state === "awaiting_start"
+  );
+}
+
+/** True when a needs_user job still has a live observation of an auto-start. */
+function isObservingApprovalStart(rt) {
+  return (
+    isAwaitingApprovalStart(rt) &&
+    (rt.approvalRequest !== null ||
+      rt.approvalControlInFlight === true ||
+      (activeJobId === rt.id && !rt.finalized))
+  );
+}
+
+/**
+ * A fresh observation deadline for a reattached approval. Never reuse the
+ * original ask's absolute deadlineAt (it can already be in the past by the
+ * time a plan is parked and approved): derive it from now and the job's own
+ * work ceiling, covered by the current approval wait so a short configured
+ * chat ceiling cannot cut off the approval outcome wait.
+ */
+function freshApprovalDeadlineAt(rt, ar) {
+  const at = now();
+  const budgets = {
+    ...DEFAULT_BUDGETS,
+    ...(isObject(rt.machine?.budgets) ? rt.machine.budgets : {}),
+  };
+  const ceiling = jobIsLongRunning(rt) ? budgets.taskCeiling : budgets.chatCeiling;
+  const approvalBudget =
+    isObject(ar) && typeof ar.waitMs === "number" && Number.isFinite(ar.waitMs)
+      ? Math.max(0, ar.waitMs)
+      : 0;
+  const budget = Math.min(
+    TIMEOUTS.hardCeiling,
+    Math.max(1000, ceiling, approvalBudget),
+  );
+  return at + budget;
+}
+
+/**
+ * Refresh a needs_user/reattached job's deadline before an approval click.
+ * A resumed parked plan can re-enter needs_user with the old attentionAt,
+ * which would make the attention watchdog fire immediately; reset that
+ * anchor and re-arm from the fresh deadline.
+ */
+async function refreshApprovalDeadline(rt, ar) {
+  ensureLongJobBudgets(rt, { rebaseStale: false });
+  const at = now();
+  if (rt.machine.state === "needs_user") {
+    // deadlineFor anchors needs_user on lastActivityAt and clamps by
+    // attentionAt; refresh both so the approval outcome window really starts
+    // now instead of inheriting the old attention anchor.
+    rt.machine.attentionAt = at;
+    rt.machine.lastActivityAt = at;
+  }
+  rt.deadlineAt = freshApprovalDeadlineAt(rt, ar);
+  await persistJob(rt);
+  if (!isTerminal(rt.machine.state) && rt.machine.state !== "parked") {
+    await armPersistedDeadline(rt);
+  }
+}
+
 function pushApprovalHistory(rt, entry) {
   const history = Array.isArray(rt.approvalHistory) ? rt.approvalHistory : [];
   history.push({
@@ -4327,10 +4868,14 @@ function clearApprovalTimers(ar) {
 function withdrawApproval(rt) {
   const ar = rt.approvalRequest;
   if (ar === null) return;
+  // Once GA_APPROVE is on the wire the click may have landed: never mark it
+  // withdrawn. The late response still gets processed (no duplicate click).
+  if (ar.approvalDispatched === true) return;
   ar.cancelled = true;
   if (activeJobId !== rt.id) {
     const index = queue.indexOf(rt.id);
     if (index >= 0) queue.splice(index, 1);
+    rt.approvalControlInFlight = false;
   }
 }
 
@@ -4350,10 +4895,10 @@ function armApprovalOutcome(rt) {
 
 async function onApprovalBound(rt, ar, reason) {
   if (ar === null || ar.responded || ar.cancelled || rt.approvalRequest !== ar) return;
-  if (ar.approvalSent !== true) withdrawApproval(rt);
+  if (ar.approvalDispatched !== true) withdrawApproval(rt);
   let envelope = buildResultEnvelope(rt);
   envelope.flags = [...new Set([...(envelope.flags ?? []), "wait_timeout"])];
-  if (approvalWorkState(rt.machine.state)) {
+  if (approvalWorkState(rt.machine.state) || isObservingApprovalStart(rt)) {
     envelope.state = "generating";
     envelope.flags = [...new Set([...envelope.flags, "soft_wait"])];
   }
@@ -4362,7 +4907,16 @@ async function onApprovalBound(rt, ar, reason) {
 
 /** Release the execution slot after an approval call has been answered. */
 function releaseApprovalSlot(rt) {
+  // The control call is still driving (preparing/sending/awaiting a reply):
+  // keep the slot and any live observation until it finishes.
+  if (rt.approvalControlInFlight === true) return;
   if (approvalWorkState(rt.machine.state)) return;
+  // A content observation waiting for Gemini's delayed auto-start is still
+  // live even though the machine is in needs_user: do not detach it when an
+  // approval outcome wait expires; it transitions on the next state event or
+  // parks at its attention deadline.
+  if (isAwaitingApprovalStart(rt) && activeJobId === rt.id) return;
+  if (rt.requestClosed === true) rt.deliverToBridge = false;
   if (ATTENTION_STATES.has(rt.machine.state) && Number.isInteger(rt.tabId)) {
     // Do not leave an observation session behind that would block the next
     // job: detach it without touching Gemini.
@@ -4444,9 +4998,11 @@ async function failApprovalRequest(rt, error) {
   releaseApprovalSlot(rt);
 }
 
-function createApprovalRequest(rt, frame, params, pending) {
+function createApprovalRequest(rt, frame, params, pending, options = {}) {
   const waitMs = clampInteger(
-    typeof params.wait_s === "number" ? params.wait_s * 1000 : APPROVAL_WAIT_DEFAULT_MS,
+    typeof params.wait_s === "number"
+      ? Math.max(WAIT_DEFAULTS.minimum, params.wait_s * 1000)
+      : APPROVAL_WAIT_DEFAULT_MS,
     0,
     Math.min(APPROVAL_WAIT_MAX_MS, TIMEOUTS.hardCeiling),
     APPROVAL_WAIT_DEFAULT_MS,
@@ -4454,15 +5010,22 @@ function createApprovalRequest(rt, frame, params, pending) {
   const requestDeadlineAt = Number.isFinite(frame?.deadlineMs)
     ? now() + Math.max(1, Math.trunc(frame.deadlineMs) - APPROVAL_REQUEST_MARGIN_MS)
     : now() + Math.min(APPROVAL_WAIT_MAX_MS, TIMEOUTS.hardCeiling);
+  const suppliedIntent =
+    isObject(options) && typeof options.intentId === "string" && options.intentId.length > 0
+      ? options.intentId
+      : null;
   const ar = {
     requestId: frame.id,
     action: params.action,
     waitMs,
     maxBytes: params.max_chars,
-    intentId: `ai_${randomId(8)}`,
+    // Reuse the persisted intent when retrying an approval whose click may
+    // already have reached the page, so content dedupes instead of clicking twice.
+    intentId: suppliedIntent ?? `ai_${randomId(8)}`,
     deadlineAt: requestDeadlineAt,
     responded: false,
     cancelled: false,
+    approvalDispatched: false,
     approvalSent: false,
     lastProgressState: null,
     outcomeTimer: null,
@@ -4563,7 +5126,31 @@ async function handleApproveRequest(frame) {
     return;
   }
 
-  rt.approvalRequest = createApprovalRequest(rt, frame, normalized, pending);
+  ensureLongJobBudgets(rt, { rebaseStale: false });
+  // Reuse a prior persisted intent when its click may already have landed
+  // (worker restart/uncertain) so a retry never clicks the control twice.
+  const prior = isObject(rt.approval) ? rt.approval : null;
+  let reusedIntentId = null;
+  if (
+    prior !== null &&
+    typeof prior.intentId === "string" &&
+    prior.intentId.length > 0 &&
+    prior.action === normalized.action &&
+    prior.kind === pending.kind &&
+    ["sending", "clicked", "already_running", "approved", "uncertain"].includes(prior.state)
+  ) {
+    reusedIntentId = prior.intentId;
+  }
+  rt.approvalRequest = createApprovalRequest(rt, frame, normalized, pending, {
+    intentId: reusedIntentId,
+  });
+  rt.approvalControlInFlight = true;
+  // An approval is active work on an attention job: refresh the attention
+  // anchor/deadline now so a stale needs_user deadline cannot expire while
+  // the tab is being prepared and the control is being clicked.
+  if (rt.machine.state === "needs_user") {
+    await refreshApprovalDeadline(rt, rt.approvalRequest);
+  }
   if (activeJobId !== rt.id && !queue.includes(rt.id)) queue.push(rt.id);
   await sendProgressFor(rt);
   dispatchNext();
@@ -4648,8 +5235,14 @@ async function prepareApprovalTab(rt) {
   return fresh;
 }
 
-/** Exact GA_APPROVE contract: no prompt, no surface/tool/editor fields. */
-function buildApproveMessage(rt, pending, ar) {
+/**
+ * Exact GA_APPROVE contract: no prompt, no surface/tool/editor fields.
+ * `action` stays the caller's approve/reject decision; `approvalKind` tells
+ * content which control/observation (plan, task approval, parked task) it is.
+ * `deadlineAt` is always the freshly refreshed bound, never the original
+ * ask's stale absolute deadline.
+ */
+function buildApproveMessage(rt, pending, ar, deadlineAt) {
   const message = {
     type: "GA_APPROVE",
     jobId: rt.id,
@@ -4659,7 +5252,8 @@ function buildApproveMessage(rt, pending, ar) {
     surface: rt.surface === "task" ? "task" : "chat",
     seqBase: rt.lastSeq,
   };
-  if (Number.isFinite(rt.deadlineAt)) message.deadlineAt = rt.deadlineAt;
+  const bound = Number.isFinite(deadlineAt) ? deadlineAt : rt.deadlineAt;
+  if (Number.isFinite(bound)) message.deadlineAt = bound;
   if (Number.isInteger(ar.maxBytes)) message.maxAnswerBytes = ar.maxBytes;
   return message;
 }
@@ -4671,188 +5265,299 @@ function buildApproveMessage(rt, pending, ar) {
 async function runApproval(rt) {
   const ar = rt.approvalRequest;
   if (ar === null || ar.responded || ar.cancelled) {
-    if (activeJobId === rt.id && !approvalWorkState(rt.machine.state)) {
+    rt.approvalControlInFlight = false;
+    if (activeJobId === rt.id && !approvalWorkState(rt.machine.state) && !isAwaitingApprovalStart(rt)) {
       activeJobId = null;
       dispatchNext();
     }
     return;
   }
-  const pending = pendingApproval(rt);
-  if (pending === null) {
-    const envelope = buildResultEnvelope(rt);
-    envelope.flags = [...new Set([...(envelope.flags ?? []), "nothing_to_approve"])];
-    await respondApprovalOutcome(rt, { envelope });
-    return;
-  }
-
-  // A parked job is resumed first; the approval metadata survives the park.
-  if (rt.machine.state === "parked") {
-    await runJobEvent(rt, { type: "resume_parked" });
-    await persistJob(rt);
-    if (isTerminal(rt.machine.state)) {
-      await settleIfNeeded(rt);
-      return;
-    }
-  }
-
-  let tab = null;
+  rt.approvalControlInFlight = true;
   try {
-    const outcome = await withWatchdogDeadline(
-      serializePrepare(() => prepareApprovalTab(rt)),
-      `job:${rt.id}:approval-tab`,
-      TIMEOUTS.input,
-    );
-    if (outcome.timedOut) throw new BackgroundError("timeout", "approval tab preparation timed out");
-    if (outcome.error) throw outcome.error;
-    tab = outcome.value;
-  } catch (error) {
-    const code = error instanceof BackgroundError ? error.code : "tab_missing";
-    await respondApprovalError(rt, {
-      code: mapErrorCode(code),
-      message: errorText(error),
-      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
-    });
-    return;
-  }
-  if (tab === null || !stillActive(rt) || ar.responded || ar.cancelled) {
-    if (ar.responded || ar.cancelled) return;
-    await respondApprovalError(rt, {
-      code: "cancelled",
-      message: "the job was cancelled during approval",
-      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state) },
-    });
-    return;
-  }
+    let pending = pendingApproval(rt);
+    if (pending === null) {
+      const envelope = buildResultEnvelope(rt);
+      envelope.flags = [...new Set([...(envelope.flags ?? []), "nothing_to_approve"])];
+      await respondApprovalOutcome(rt, { envelope });
+      return;
+    }
 
-  rt.approval = {
-    intentId: ar.intentId,
-    action: ar.action,
-    contentAction: pending.action,
-    kind: pending.kind,
-    state: "sending",
-    at: now(),
-    clickedAt: null,
-    clicked: false,
-  };
-  await persistJob(rt);
+    ensureLongJobBudgets(rt, { rebaseStale: false });
 
-  let response = null;
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    if (ar.cancelled || ar.responded) return;
-    response = await tabSend(tab.id, buildApproveMessage(rt, pending, ar), {
-      name: `approve:${rt.id}:${attempt}`,
-      timeoutMs: TIMEOUTS.input,
-    });
-    if (
-      response?.ok === false &&
-      response?.error?.code === "busy" &&
-      response?.error?.activeJobId === rt.id
-    ) {
-      // A stale observation session still owns the driver: detach it once,
-      // then retry the same intent (the content dedupes by intent id).
-      await tabSend(
-        tab.id,
-        { type: "GA_DETACH", jobId: rt.id },
-        { name: `detach:${rt.id}:approve`, timeoutMs: 5000 },
+    // A parked job is resumed first; the approval metadata survives the park.
+    if (rt.machine.state === "parked") {
+      await runJobEvent(rt, { type: "resume_parked" });
+      if (isTerminal(rt.machine.state)) {
+        await persistJob(rt);
+        await settleIfNeeded(rt);
+        return;
+      }
+      await refreshApprovalDeadline(rt, ar);
+      const resumedPending = pendingApproval(rt);
+      if (resumedPending !== null) pending = resumedPending;
+    }
+
+    // Write-ahead intent: persisted before tab preparation/GA_APPROVE so a
+    // worker death can never retry with a fresh intent id over a landed click.
+    rt.approval = {
+      intentId: ar.intentId,
+      action: ar.action,
+      contentAction: pending.action,
+      kind: pending.kind,
+      state: "sending",
+      at: now(),
+      clickedAt: null,
+      clicked: false,
+    };
+    await persistJob(rt);
+
+    let tab = null;
+    try {
+      const outcome = await withWatchdogDeadline(
+        serializePrepare(() => prepareApprovalTab(rt)),
+        `job:${rt.id}:approval-tab`,
+        TIMEOUTS.input,
       );
-      continue;
+      if (outcome.timedOut) throw new BackgroundError("timeout", "approval tab preparation timed out");
+      if (outcome.error) throw outcome.error;
+      tab = outcome.value;
+    } catch (error) {
+      const code = error instanceof BackgroundError ? error.code : "tab_missing";
+      await respondApprovalError(rt, {
+        code: mapErrorCode(code),
+        message: errorText(error),
+        detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+      });
+      return;
     }
-    break;
-  }
-  ar.approvalSent = true;
-  if (ar.responded || ar.cancelled) return;
-
-  if (response?.ok === true) {
-    const clicked = response.clicked === true;
-    const alreadyRunning = response.alreadyRunning === true;
-    const startDisabled = response.startDisabled === true;
-    if (rt.approval !== null) {
-      rt.approval.clicked = clicked;
-      rt.approval.clickedAt = clicked ? now() : null;
-    }
-
-    if (ar.action === "reject" || response.rejected === true) {
-      if (rt.approval !== null) rt.approval.state = "rejected";
-      await persistJob(rt);
-      await runJobEvent(rt, { type: "cancel", reason: "approval_rejected" });
-      await settleIfNeeded(rt);
-      if (rt.approvalRequest !== null) {
-        const envelope = buildResultEnvelope(rt);
-        envelope.flags = [...new Set([...(envelope.flags ?? []), "rejected"])];
-        await respondApprovalOutcome(rt, { envelope });
-      }
+    if (
+      tab === null ||
+      !stillActive(rt) ||
+      ar.cancelled ||
+      (ar.responded && ar.approvalDispatched !== true)
+    ) {
+      if (ar.responded || ar.cancelled) return;
+      await respondApprovalError(rt, {
+        code: "cancelled",
+        message: "the job was cancelled during approval",
+        detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state) },
+      });
       return;
     }
 
-    if (clicked || alreadyRunning) {
-      if (rt.approval !== null) rt.approval.state = clicked ? "clicked" : "already_running";
-      await persistJob(rt);
-      if (pending.reducer === "resume") {
-        if (rt.machine.state === "parked") await runJobEvent(rt, { type: "resume_parked" });
+    await refreshApprovalDeadline(rt, ar);
+    const approveDeadlineAt = rt.deadlineAt;
+
+    let response = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (ar.cancelled || (ar.responded && ar.approvalDispatched !== true)) return;
+      ar.approvalDispatched = true;
+      response = await tabSend(tab.id, buildApproveMessage(rt, pending, ar, approveDeadlineAt), {
+        name: `approve:${rt.id}:${attempt}`,
+        timeoutMs: TIMEOUTS.input,
+      });
+      if (
+        response?.ok === false &&
+        response?.error?.code === "busy" &&
+        response?.error?.activeJobId === rt.id
+      ) {
+        // A stale observation session still owns the driver: detach it once,
+        // then retry the same intent (the content dedupes by intent id).
+        await tabSend(
+          tab.id,
+          { type: "GA_DETACH", jobId: rt.id },
+          { name: `detach:${rt.id}:approve`, timeoutMs: 5000 },
+        );
+        continue;
+      }
+      break;
+    }
+    ar.approvalSent = true;
+
+    if (response?.ok === true) {
+      const clicked = response.clicked === true;
+      const alreadyRunning = response.alreadyRunning === true;
+      const startDisabled = response.startDisabled === true;
+
+      if (ar.action === "reject" || response.rejected === true) {
+        await enqueueJobOp(rt, async () => {
+          if (rt.approval !== null) {
+            rt.approval.clicked = clicked;
+            rt.approval.clickedAt = clicked ? now() : null;
+            rt.approval.state = "rejected";
+          }
+          await persistJob(rt);
+          await runJobEvent(rt, { type: "cancel", reason: "approval_rejected" });
+          await settleIfNeeded(rt);
+        });
+        if (rt.approvalRequest !== null && !rt.approvalRequest.responded) {
+          const envelope = buildResultEnvelope(rt);
+          envelope.flags = [...new Set([...(envelope.flags ?? []), "rejected"])];
+          await respondApprovalOutcome(rt, { envelope });
+        }
+        return;
+      }
+
+      if (clicked || alreadyRunning) {
+        await enqueueJobOp(rt, async () => {
+          if (rt.approval !== null) {
+            rt.approval.clicked = clicked;
+            rt.approval.clickedAt = clicked ? now() : null;
+            rt.approval.state = clicked ? "clicked" : "already_running";
+          }
+          await persistJob(rt);
+          if (rt.machine.state === "needs_user" || rt.machine.state === "parked") {
+            const currentPending = pendingApproval(rt) ?? pending;
+            await applyApprovedTransition(rt, currentPending, true);
+          } else {
+            // A content state event (auto-start) already moved the job out of
+            // attention while GA_APPROVE was in flight; record it without
+            // regressing the machine state.
+            if (rt.approval !== null) rt.approval.state = "approved";
+            clearAttentionMetadata(rt);
+          }
+          rt.contentApproval = null;
+          syncPostAttentionDelivery(rt);
+          await refreshApprovalDeadline(rt, ar);
+        });
+        armApprovalOutcome(rt);
+        await settleIfNeeded(rt);
+        return;
+      }
+
+      // Start disabled or no click yet: the content keeps observing and may
+      // click once during its grace. The first positive start event records
+      // the approval (noteObservedApprovalStart), never a second click.
+      await enqueueJobOp(rt, async () => {
+        if (rt.approval !== null) {
+          rt.approval.clicked = clicked;
+          rt.approval.clickedAt = clicked ? now() : null;
+        }
+        if (rt.machine.state === "needs_user" || rt.machine.state === "parked") {
+          if (rt.approval !== null) rt.approval.state = "awaiting_start";
+        } else {
+          if (rt.approval !== null) rt.approval.state = "approved";
+          clearAttentionMetadata(rt);
+        }
+        await persistJob(rt);
+      });
+      if (rt.machine.state === "needs_user" || rt.machine.state === "parked") {
+        armApprovalOutcome(rt);
       } else {
-        await runJobEvent(rt, { type: "approve", observed: !clicked });
+        await refreshApprovalDeadline(rt, ar);
+        await settleIfNeeded(rt);
       }
-      rt.contentApproval = null;
-      const info = deadlineFor(rt.machine, now());
-      if (info !== null) rt.deadlineAt = info.at;
-      await persistJob(rt);
-      armApprovalOutcome(rt);
-      await settleIfNeeded(rt);
+      void startDisabled;
       return;
     }
 
-    // Start disabled or no click yet: the content keeps observing and may
-    // click once during its grace. The first positive start event records the
-    // approval (noteObservedApprovalStart), never a second click.
-    if (rt.approval !== null) rt.approval.state = "awaiting_start";
-    await persistJob(rt);
-    armApprovalOutcome(rt);
-    void startDisabled;
-    return;
-  }
-
-  const error = isObject(response?.error) ? response.error : {};
-  if (response?.timedOut === true || error.code === "timeout") {
-    if (rt.approval !== null) rt.approval.state = "uncertain";
-    await persistJob(rt);
-    await respondApprovalError(rt, {
-      code: "timeout",
-      message: "the approval click could not be confirmed",
-      detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+    const error = isObject(response?.error) ? response.error : {};
+    if (response?.timedOut === true || error.code === "timeout") {
+      await enqueueJobOp(rt, async () => {
+        if (rt.approval !== null) rt.approval.state = "uncertain";
+        await persistJob(rt);
+      });
+      if (rt.approvalRequest !== null && !rt.approvalRequest.responded) {
+        await respondApprovalError(rt, {
+          code: "timeout",
+          message: "the approval click could not be confirmed",
+          detail: { job_id: rt.id, state: mapProtocolState(rt.machine.state), retryable: true },
+        });
+      }
+      return;
+    }
+    await enqueueJobOp(rt, async () => {
+      if (rt.approval !== null) rt.approval.state = "failed";
+      await persistJob(rt);
     });
-    return;
+    if (rt.approvalRequest !== null && !rt.approvalRequest.responded) {
+      await respondApprovalError(rt, {
+        code: mapErrorCode(typeof error.code === "string" ? error.code : "internal_error"),
+        message: typeof error.message === "string" ? error.message : "approval failed",
+        detail: {
+          job_id: rt.id,
+          state: mapProtocolState(rt.machine.state),
+          retryable: error.retryable === true,
+        },
+      });
+    }
+  } finally {
+    rt.approvalControlInFlight = false;
+    if (
+      rt.approvalRequest === null ||
+      rt.approvalRequest.responded ||
+      rt.approvalRequest.cancelled
+    ) {
+      if (
+        activeJobId === rt.id &&
+        !approvalWorkState(rt.machine.state) &&
+        !isAwaitingApprovalStart(rt)
+      ) {
+        releaseApprovalSlot(rt);
+      }
+    }
   }
-  if (rt.approval !== null) rt.approval.state = "failed";
-  await persistJob(rt);
-  await respondApprovalError(rt, {
-    code: mapErrorCode(typeof error.code === "string" ? error.code : "internal_error"),
-    message: typeof error.message === "string" ? error.message : "approval failed",
-    detail: {
-      job_id: rt.id,
-      state: mapProtocolState(rt.machine.state),
-      retryable: error.retryable === true,
-    },
-  });
 }
 
 /**
  * A positive thinking/streaming event after GA_APPROVE means Gemini started
  * the plan/task on its own or after a late click: record the approval without
- * clicking again.
+ * clicking again. Outside an approval call it also records a genuine Deep
+ * Research auto-start that followed a requires_action result, so the job
+ * leaves needs_user and keeps observing instead of being killed by a stale
+ * attention window.
  */
 async function noteObservedApprovalStart(rt) {
-  const ar = rt.approvalRequest;
-  if (ar === null || ar.responded || rt.approval === null) return;
-  if (!["sending", "awaiting_start", "clicked", "already_running"].includes(rt.approval.state)) return;
+  if (rt === null || !isObject(rt.machine)) return;
+  const state = rt.machine.state;
+  if (state !== "needs_user" && state !== "parked") return;
   const pending = pendingApproval(rt);
   if (pending === null) return;
-  rt.approval.state = "approved";
-  rt.approval.clickedAt = rt.approval.clickedAt ?? now();
-  await runJobEvent(rt, { type: "approve", observed: true });
+  const ar = rt.approvalRequest;
+  const arActive = ar !== null && !ar.responded && !ar.cancelled;
+  const approvalState = isObject(rt.approval) ? rt.approval.state : null;
+
+  if (arActive) {
+    if (!APPROVAL_OBSERVATION_STATES.has(approvalState)) return;
+    if (rt.approval !== null) {
+      rt.approval.state = "approved";
+      rt.approval.clickedAt = rt.approval.clickedAt ?? now();
+    }
+    ensureLongJobBudgets(rt, { rebaseStale: false });
+    await applyApprovedTransition(rt, pending, true);
+    rt.contentApproval = null;
+    syncPostAttentionDelivery(rt);
+    await refreshApprovalDeadline(rt, ar);
+    return;
+  }
+
+  if (state !== "needs_user") return;
+
+  if (pending.reducer === "resume" || pending.kind === "task_parked") {
+    if (!APPROVAL_OBSERVATION_STATES.has(approvalState)) return;
+    if (rt.approval !== null) rt.approval.state = "approved";
+    ensureLongJobBudgets(rt, { rebaseStale: false });
+    await applyApprovedTransition(rt, pending, true);
+    rt.contentApproval = null;
+    syncPostAttentionDelivery(rt);
+    await refreshWorkDeadline(rt);
+    return;
+  }
+
+  if (pending.kind !== "deep_research_plan") return;
+  // Tasks never auto-approve: only an explicit approve moves a Task forward.
+  if (rt.surface === "task" || rt.machine.surface === "task") return;
+  ensureLongJobBudgets(rt, { rebaseStale: false });
+  if (APPROVAL_OBSERVATION_STATES.has(approvalState)) {
+    if (rt.approval !== null) rt.approval.state = "approved";
+    await applyApprovedTransition(rt, pending, true);
+  } else {
+    await runJobEvent(rt, { type: "auto_start" });
+    clearAttentionMetadata(rt);
+  }
   rt.contentApproval = null;
-  const info = deadlineFor(rt.machine, now());
-  if (info !== null) rt.deadlineAt = info.at;
-  await persistJob(rt);
+  syncPostAttentionDelivery(rt);
+  await refreshWorkDeadline(rt);
 }
 
 /** On wake, detach a lingering content session that still reports this job. */
@@ -4883,6 +5588,7 @@ async function cancelJobInternal(jobId, reason, { silentBridge = false, dispatch
   const rt = jobs.get(jobId);
   if (!rt) return { ok: false, error: "unknown_job" };
   if (isTerminal(rt.machine.state)) return { ok: true, already: true, state: rt.machine.state };
+  clearPromptSoftRelease(rt);
 
   await enqueueJobOp(rt, async () => {
     if (silentBridge) rt.requestClosed = true;

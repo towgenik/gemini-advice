@@ -139,24 +139,28 @@ describe("wire constants", () => {
 
   it("declares the shared wait defaults and the soft release reason", () => {
     assert.deepEqual(WAIT_DEFAULTS, {
-      ask: 120000,
-      detach: 30000,
-      status: 15000,
-      result: 30000,
-      resultMax: 300000,
-      minimum: 1000,
+      ask: 30000,
+      detach: 5000,
+      status: 5000,
+      result: 20000,
+      resultMax: 180000,
+      minimum: 3000,
       grace: 2000,
     });
     assert.ok(Object.isFrozen(WAIT_DEFAULTS));
     for (const value of Object.values(WAIT_DEFAULTS)) {
       assert.ok(Number.isInteger(value) && value > 0);
     }
-    // The wait ladder stays coherent: a floor below the shortest real wait,
-    // the default result wait below its cap, and everything under the ceiling.
+    // The wait ladder stays coherent: a floor above typical send acceptance and
+    // below the default result wait, the default result wait below its cap, the
+    // cap aligned with the 180 s chat ceiling, and ask under the hard ceiling.
+    assert.ok(WAIT_DEFAULTS.minimum >= 3000);
     assert.ok(WAIT_DEFAULTS.minimum <= WAIT_DEFAULTS.result);
     assert.ok(WAIT_DEFAULTS.result <= WAIT_DEFAULTS.resultMax);
+    assert.ok(WAIT_DEFAULTS.resultMax <= 180000);
     assert.ok(WAIT_DEFAULTS.resultMax <= TIMEOUTS.hardCeiling);
     assert.ok(WAIT_DEFAULTS.ask <= TIMEOUTS.hardCeiling);
+    assert.ok(WAIT_DEFAULTS.grace >= 2000);
     assert.equal(SOFT_RELEASE_REASON, "soft_wait");
   });
 

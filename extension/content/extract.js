@@ -71,6 +71,7 @@
       "model-thoughts",
       ".thoughts-container",
       "thinking-panel",
+      ".thinking-panel",
       ".model-thoughts",
       ".thoughts",
       ".thinking-content",
@@ -110,6 +111,10 @@
       "source-footnote",
     ],
     sourcesPanel: [
+      "a[data-test-id=\"browse-web-item-link\"]",
+      "a[data-test-id=\"browse-chip-link\"]",
+      "[data-test-id=\"browse-web-item-link\"]",
+      "[data-test-id=\"browse-chip-link\"]",
       "browse-item",
       "sources-carousel",
       ".sources-carousel",
@@ -119,6 +124,7 @@
     tableContent: [".table-content"],
     tableFooter: [".table-footer", "tfoot"],
     mediaImage: [
+      "single-image.generated-image.large.luminous-layout img",
       "single-image img",
       "generated-image img",
       "img.image.loaded",
@@ -140,6 +146,10 @@
       ".audio-container",
     ],
     mediaMenuButton: [
+      "button.mdc-icon-button[aria-label=\"More options\"]",
+      "button[aria-label=\"More options\"]",
+      "button[aria-haspopup=\"menu\"][aria-label*=\"More\" i]",
+      "button[aria-label=\"Show more options\"]",
       "button[aria-haspopup=\"menu\"]",
       "button[aria-label*=\"More\" i]",
       "[data-test-id*=\"more-options\"]",
@@ -670,7 +680,31 @@
     return containers.length > 1 ? containers : [];
   }
 
+  function isDeepResearchReportHost(host) {
+    if (!host) return false;
+    const tag = localName(host);
+    if (tag === "deep-research-immersive-panel" || tag === "immersive-panel") return true;
+    if (matchesAny(host, ["deep-research-immersive-panel", ".deep-research-immersive-panel", "[data-test-id=\"deep-research-report\"]"])) {
+      return true;
+    }
+    return false;
+  }
+
   function resolveAnswerRoot(host, selectors) {
+    // Live Deep Research report: the report body lives in
+    // `.presented-response-container` inside `deep-research-immersive-panel`.
+    // Selecting that container avoids the panel's toolbar labels and the
+    // "Show thinking" scratchpad tail.
+    if (isDeepResearchReportHost(host)) {
+      const containers = safeQueryAll(host, [
+        ".presented-response-container",
+        "[data-test-id=\"scroll-container\"] .presented-response-container",
+        "presented-response-container",
+      ]).filter(
+        (element) => element !== host && !isHiddenDeep(element, host) && hasVisibleContent(element)
+      );
+      if (containers.length) return containers[containers.length - 1];
+    }
     const drafts = safeQueryAll(host, selectors.draft).filter(
       (element) =>
         element !== host &&
@@ -945,14 +979,42 @@
     return false;
   }
 
+  // A direct download button must carry a strict download label (or the known
+  // generated-image test id): "Download app"/"Download Gemini" in the same
+  // container must never be paired with generated media. Disabled and hidden
+  // controls are skipped in favor of the next rung.
+  function isUsableMediaControl(element, selector, kind) {
+    if (!element || element.nodeType !== 1) return false;
+    if (element.disabled === true) return false;
+    if (element.getAttribute && element.getAttribute("aria-disabled") === "true") return false;
+    if (isHiddenDeep(element, null)) return false;
+    if (kind === "menu") return true;
+    if (/download-generated-image-button/i.test(String(selector || ""))) return true;
+    const aria = normalizeWhitespace(element.getAttribute ? element.getAttribute("aria-label") || "" : "");
+    const text = normalizeWhitespace(safeText(element));
+    const label = aria || text;
+    if (!label) return false;
+    return /^download(?:\s+(?:full\s+size\s+)?(?:image|video|audio))?$/i.test(label);
+  }
+
   // A download/menu control for one media element. The media's own container
   // is searched first; the answer root only when it holds exactly one media
   // element, so image 1 can never be paired with image 2's button.
   function findMediaControl(element, root, selectors, mediaCount) {
-    const container = closestAny(element, selectors.mediaContainer, root);
+    // Walk every ancestor media container (live: div.image-container then
+    // single-image.generated-image) so the near-image More options control is
+    // found even when it sits outside the inner image wrapper, before falling
+    // back to the answer root / bottom toolbar menu.
     const scopes = [];
-    if (container) scopes.push(container);
-    if (mediaCount <= 1) scopes.push(root);
+    let ancestor = element;
+    while (ancestor && ancestor !== root) {
+      if (ancestor.nodeType === 1 && matchesAny(ancestor, selectors.mediaContainer)) {
+        if (scopes.indexOf(ancestor) === -1) scopes.push(ancestor);
+      }
+      ancestor = ancestor.parentNode;
+    }
+    if (root && matchesAny(root, selectors.mediaContainer) && scopes.indexOf(root) === -1) scopes.push(root);
+    if (mediaCount <= 1 && root && scopes.indexOf(root) === -1) scopes.push(root);
     const resolveControl = (found) => {
       if (!found) return null;
       if (typeof found.closest === "function") {
@@ -968,20 +1030,20 @@
     for (const scope of scopes) {
       if (!scope || typeof scope.querySelector !== "function") continue;
       for (const selector of selectors.downloadButton) {
-        try {
-          const found = resolveControl(scope.querySelector(selector));
-          if (found) return { element: found, kind: "button", selector };
-        } catch (_) {
-          // fail open
+        for (const raw of safeQueryAll(scope, [selector])) {
+          const found = resolveControl(raw);
+          if (found && isUsableMediaControl(found, selector, "button")) {
+            return { element: found, kind: "button", selector };
+          }
         }
       }
       const menuSelectors = selectors.mediaMenuButton || [];
       for (const selector of menuSelectors) {
-        try {
-          const found = resolveControl(scope.querySelector(selector));
-          if (found) return { element: found, kind: "menu", selector };
-        } catch (_) {
-          // fail open
+        for (const raw of safeQueryAll(scope, [selector])) {
+          const found = resolveControl(raw);
+          if (found && isUsableMediaControl(found, selector, "menu")) {
+            return { element: found, kind: "menu", selector };
+          }
         }
       }
     }
@@ -1225,6 +1287,12 @@
     removeAll(root, selectors.thoughts);
     removeAll(root, selectors.footer);
     removeAll(root, selectors.suggestion);
+    // Processing UI (Deep Research / media status cards) is not report prose.
+    removeAll(root, [
+      "gem-processing-card",
+      ".processing-card",
+      "[data-test-id*=\"processing-card\"]",
+    ]);
     removeCodeHeaders(root, selectors.codeHeader);
     removeAll(root, selectors.tableFooter);
 
@@ -1749,6 +1817,28 @@
     };
   }
 
+  // Cleaned report/answer text through the same clone cleanup used by
+  // extractAnswer (drops thoughts/scratchpads, toolbars, processing UI and
+  // hidden/source UI) so length and fingerprint track real prose only.
+  function cleanedText(responseHost, opts = {}) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (!responseHost || typeof responseHost.querySelectorAll !== "function") return "";
+    const selectors = resolveSelectors(options.selectors);
+    const root = resolveAnswerRoot(responseHost, selectors);
+    let clone;
+    try {
+      clone = root.cloneNode(true);
+    } catch (_) {
+      clone = null;
+    }
+    if (!clone || clone === root) return "";
+    const documentRef =
+      (clone.ownerDocument) || (root.ownerDocument) || (typeof document !== "undefined" ? document : null);
+    if (!documentRef || typeof documentRef.createTextNode !== "function") return "";
+    cleanClone(clone, selectors, documentRef);
+    return normalizeWhitespace(safeText(clone));
+  }
+
   function extractAnswer(responseHost, opts = {}) {
     const options = opts && typeof opts === "object" ? opts : {};
     if (!responseHost || typeof responseHost.querySelectorAll !== "function") return emptyResult();
@@ -1813,6 +1903,7 @@
 
   globalThis.GeminiAdviceExtract = Object.freeze({
     extractAnswer,
+    cleanedText,
     toPlainText,
     normalizeWhitespace,
   });

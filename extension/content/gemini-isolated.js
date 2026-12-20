@@ -219,10 +219,14 @@
   const MAX_TOOLS = 8;
   const MAX_TOOL_LABEL_CHARS = 64;
   // Grace given to a Deep Research plan card to auto-start before it is
-  // surfaced as requires_action. The live proof saw the card auto-start
-  // without a click, so a card that is still there after this window needs a
-  // human (or an explicit approve request).
-  const PLAN_GRACE_MS = 5000;
+  // surfaced as requires_action. Live 2026-12-20: the widget carries
+  // style="--fuse-duration: 15000ms" and auto-starts without any click; the
+  // grace covers the fuse plus a settle margin so we do not emit a premature
+  // requires_action while Gemini is counting down. The default also covers a
+  // fuse-less plan card.
+  const PLAN_GRACE_MS = 18000;
+  const PLAN_FUSE_MARGIN_MS = 8000;
+  const PLAN_FUSE_MAX_GRACE_MS = 45000;
   // A reattached approval observation gets a longer window: the plan may still
   // be starting after the click, and the agent already decided once.
   const APPROVAL_START_GRACE_MS = 30000;
@@ -245,7 +249,7 @@
     hard: 180000
   });
   const MEDIA_DEADLINE_MARGIN_MS = 5000;
-  const MEDIA_MENU_WAIT_MS = 1500;
+  const MEDIA_MENU_WAIT_MS = 3000;
 
   const TIMEOUTS = Object.freeze({
     surfaceMs: 5000,
@@ -288,6 +292,7 @@
     'editor_not_found',
     'input_rejected',
     'task_unsupported',
+    'approval_required',
     'temporary_chat_requires_new_chat',
     'mode_unavailable',
     'tool_unavailable',
@@ -350,6 +355,20 @@
     return total;
   }
 
+  function textHash(text) {
+    const value = typeof text === 'string' ? text : '';
+    let h1 = 2166136261;
+    let h2 = 2246822519;
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      h1 ^= code;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= code;
+      h2 = Math.imul(h2, 3266489917);
+    }
+    return (h1 >>> 0).toString(16) + (h2 >>> 0).toString(16);
+  }
+
   function elementText(el, maxChars) {
     if (!el || typeof el.textContent !== 'string') return '';
     const text = collapseWhitespace(el.textContent);
@@ -377,11 +396,34 @@
     return el.isConnected !== false;
   }
 
+  // At-most-once click helper. Content scripts cannot mint a browser-trusted
+  // user gesture; focus + native HTMLElement.click() is the best effort that
+  // live Angular handlers accept. A dispatchEvent click fallback only runs when
+  // the element lacks .click() (never in addition to it, so no double click).
   function clickElement(el) {
-    if (!el || !isFunction(el.click)) return false;
+    if (!el) return false;
+    if (isConnected(el) === false) return false;
+    if (isDisabledControl(el)) return false;
     try {
-      el.click();
-      return true;
+      if (isFunction(el.focus)) el.focus();
+    } catch (_) {
+      // Focus is best effort only.
+    }
+    try {
+      if (isFunction(el.click)) {
+        el.click();
+        return true;
+      }
+      if (isFunction(el.dispatchEvent)) {
+        const doc = el.ownerDocument || null;
+        const win = doc && doc.defaultView ? doc.defaultView : null;
+        const MouseEvt = (win && win.MouseEvent) || global.MouseEvent;
+        if (isFunction(MouseEvt)) {
+          el.dispatchEvent(new MouseEvt('click', {bubbles: true, cancelable: true, view: win || null}));
+          return true;
+        }
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -412,8 +454,20 @@
   function conversationIdFromUrl(url) {
     const value = typeof url === 'string' ? url : url && typeof url.href === 'string' ? url.href : '';
     if (!value) return null;
-    const match = /\/app\/([A-Za-z0-9_-]+)/.exec(value);
+    // Live Create image selects the /image surface and moves to /app/<id>
+    // after send; accept an /image/<id> conversation route too if present.
+    const match = /\/(?:app|image)\/([A-Za-z0-9_-]+)/.exec(value);
     return match ? match[1] : null;
+  }
+
+  function isImageSurfaceUrl(url) {
+    const value = typeof url === 'string' ? url : url && typeof url.href === 'string' ? url.href : '';
+    if (!value) return false;
+    try {
+      return /^\/image(?:\/|$)/i.test(new URL(value).pathname);
+    } catch (_) {
+      return false;
+    }
   }
 
   function classifyMethod(method) {
@@ -914,6 +968,8 @@
       acceptedAt: null,
       taskRunningSeen: false,
       planSeenAt: null,
+      planStartWasEnabled: false,
+      planAutoStarted: false,
       planBaselinePresent: false,
       errorBaseline: [],
       flags: [],
@@ -989,14 +1045,79 @@
     return {ok: false, error: {code: 'bad_request', message: message, retryable: false}};
   }
 
+  function labelIsDeepResearch(label, selectors) {
+    const text = collapseWhitespace(typeof label === 'string' ? label : '');
+    if (!text) return false;
+    if (/^deep[\s-]*research$/i.test(text) || /\bdeep\s+research\b/i.test(text)) return true;
+    if (selectors && isFunction(selectors.resolveToolSpec)) {
+      try {
+        const spec = selectors.resolveToolSpec(text);
+        if (spec && spec.id === 'deep_research') return true;
+      } catch (_) {
+        // Fall back to the label match above.
+      }
+    }
+    return false;
+  }
+
+  function toolListIncludesDeepResearch(tools, selectors) {
+    if (!Array.isArray(tools)) return false;
+    for (let index = 0; index < tools.length; index += 1) {
+      if (labelIsDeepResearch(tools[index], selectors)) return true;
+    }
+    return false;
+  }
+
+  // A Deep Research chat job and a Task job both run on the long director/task
+  // budget; an ordinary chat turn stays bounded by the 180 s chat ceiling.
+  function usesLongCeiling(job) {
+    if (!job) return false;
+    if (job.surface === 'task') return true;
+    if (
+      job.approval &&
+      (job.approval.kind === 'deep_research_plan' ||
+        job.approval.kind === 'task_approval' ||
+        job.approval.kind === 'task_parked')
+    ) {
+      return true;
+    }
+    if (job.deepResearchSeen === true) return true;
+    const selectors = getSelectors(job.env);
+    const params = job.params || {};
+    return toolListIncludesDeepResearch(params.tools, selectors);
+  }
+
+  function approvalUsesLongCeiling(message, env) {
+    if (!message || !isObject(message)) return false;
+    if (message.surface === 'task') return true;
+    const kind = typeof message.approvalKind === 'string' ? message.approvalKind : '';
+    if (kind === 'deep_research_plan' || kind === 'task_approval' || kind === 'task_parked') return true;
+    const selectors = env ? getSelectors(env) : null;
+    if (toolListIncludesDeepResearch(message.tools, selectors)) return true;
+    if (message.params && toolListIncludesDeepResearch(message.params.tools, selectors)) return true;
+    return false;
+  }
+
   function remainingHardMs(job) {
-    const hard = job.surface === 'task' ? TIMEOUTS.taskHardMs : TIMEOUTS.chatHardMs;
+    const long = usesLongCeiling(job);
+    const hard = long ? TIMEOUTS.taskHardMs : TIMEOUTS.chatHardMs;
     let deadline = job.startedAt + hard;
     const params = job.params || {};
     let requested = null;
+    let relative = false;
     if (isFiniteNumber(params.deadlineAt)) requested = params.deadlineAt;
-    else if (isFiniteNumber(params.deadlineMs)) requested = job.startedAt + params.deadlineMs;
-    if (requested !== null) deadline = Math.min(deadline, requested);
+    else if (isFiniteNumber(params.deadlineMs)) {
+      requested = job.startedAt + params.deadlineMs;
+      relative = true;
+    }
+    if (requested !== null) {
+      // A long-ceiling job must not be killed by an absolute deadline that is
+      // simply the old short chat ceiling (<= start + 180 s). A caller deadline
+      // beyond the chat ceiling, or an explicit relative deadline, still
+      // shortens the budget as documented.
+      const staleChatDeadline = long && !relative && requested <= job.startedAt + TIMEOUTS.chatHardMs;
+      if (!staleChatDeadline) deadline = Math.min(deadline, requested);
+    }
     return Math.max(0, deadline - nowOf(job.env));
   }
 
@@ -1324,7 +1445,12 @@
         host = null;
       }
     }
+    // If the report panel is the only visible thing after a page reload, use it
+    // as extraction fallback for a research job even when no model-response
+    // host exists.
+    if (!host && snapshot && snapshot.reportHost) host = snapshot.reportHost;
     if (!host) return {answer: '', citations: [], media: [], mediaHandles: [], truncated: false, flags: flags};
+    const reportHostSelected = !!(snapshot && snapshot.reportHost && host === snapshot.reportHost);
 
     const extract = getExtractApi(job.env);
     if (!extract || !isFunction(extract.extractAnswer)) {
@@ -1344,6 +1470,13 @@
       const options = {};
       if (isFiniteNumber(job.params && job.params.maxAnswerBytes)) options.maxBytes = job.params.maxAnswerBytes;
       if (job.captureMedia) options.includeMediaHandles = true;
+      // Deep Research report sources live inside the immersive panel as
+      // browse-web-item-link / browse-chip-link anchors; scope the panel
+      // explicitly (never a document-wide source scan).
+      if (reportHostSelected) {
+        options.includeSourcesPanel = true;
+        options.sourcesHost = host;
+      }
       result = extract.extractAnswer(host, Object.keys(options).length ? options : undefined);
     } catch (_) {
       result = null;
@@ -1681,18 +1814,50 @@
     const reportHost = selectors && isFunction(selectors.getDeepResearchReport)
       ? safeFind(selectors.getDeepResearchReport, doc)
       : null;
-    const reportTextLen = reportHost && typeof reportHost.textContent === 'string' ? reportHost.textContent.length : 0;
-    let reportFingerprint = null;
-    if (reportHost) {
-      if (completion && isFunction(completion.fingerprintTurn)) {
+    // Prefer the rendered report body container so toolbar labels and the
+    // "Show thinking" scratchpad do not move the fingerprint or leak into
+    // text. Fall back to the host itself for legacy/mock report nodes.
+    let reportContent = reportHost;
+    if (reportHost && isFunction(selectors.getDeepResearchReportContent)) {
+      const content = safeFind(selectors.getDeepResearchReportContent, reportHost);
+      if (content) reportContent = content;
+    }
+    const reportTextLenRaw = reportContent && typeof reportContent.textContent === 'string'
+      ? reportContent.textContent.length
+      : 0;
+    let reportText = '';
+    let reportTextCleaned = false;
+    if (reportContent) {
+      const extractApi = getExtractApi(job.env);
+      if (extractApi && isFunction(extractApi.cleanedText)) {
         try {
-          reportFingerprint = completion.fingerprintTurn(reportHost);
+          const cleaned = extractApi.cleanedText(reportContent);
+          if (typeof cleaned === 'string') {
+            reportText = cleaned;
+            reportTextCleaned = true;
+          }
         } catch (_) {
-          reportFingerprint = null;
+          reportTextCleaned = false;
         }
       }
-      if (!reportFingerprint) reportFingerprint = 'ga-report:' + reportTextLen;
+      if (!reportTextCleaned) {
+        // Legacy fallback only when the extraction helper is unavailable.
+        reportText = typeof reportContent.textContent === 'string' ? reportContent.textContent : '';
+      }
     }
+    const reportTextLen = reportTextCleaned ? reportText.length : reportTextLenRaw;
+    let reportFingerprint = null;
+    if (reportContent) {
+      // Hash the cleaned report body only: collapsed `thinking-panel`
+      // scratchpads, toolbar labels and processing UI never move the
+      // fingerprint or completion settle window.
+      reportFingerprint = 'ga-report:' + reportText.length + ':' + textHash(reportText);
+    }
+    const reportState = selectors && isFunction(selectors.getDeepResearchReportState)
+      ? safeFind(selectors.getDeepResearchReportState, doc)
+      : null;
+    const reportCompleted = !!(reportState && reportState.completed === true);
+    const reportRunning = !!(reportState && reportState.running === true);
 
     const hidden = doc.visibilityState === 'hidden';
     const footerComplete = !!(footer && selectors && isFunction(selectors.footerIsComplete) && safeBoolean(selectors.footerIsComplete, footer));
@@ -1732,16 +1897,21 @@
       taskNeedsUser: taskNeedsUser || !!(taskAttention && taskAttention.needsUser),
       taskApproval: !!(taskAttention && (taskAttention.approvalHosts > 0 || taskAttention.approvalButton !== null)),
       taskApprovalEnabled: !!(taskAttention && taskAttention.approvalButton !== null),
+      taskResumeEnabled: !!(taskAttention && (taskAttention.resumeButton !== null && taskAttention.resumeButton !== undefined)),
       taskError: taskError || !!(taskAttention && taskAttention.error),
       planPresent: planPresent,
       planStartEnabled: !!(plan && plan.startEnabled === true),
+      planFuseMs: plan && isFiniteNumber(plan.fuseDurationMs) ? plan.fuseDurationMs : 0,
       planText: plan && typeof plan.planText === 'string' ? plan.planText : '',
       planButton: plan && plan.startButton ? plan.startButton : null,
       planCancelButton: plan && plan.cancelButton ? plan.cancelButton : null,
       reportHost: reportHost,
+      reportContent: reportContent,
       reportPresent: !!reportHost,
       reportTextLen: reportTextLen,
       reportFingerprint: reportFingerprint,
+      reportCompleted: reportCompleted,
+      reportRunning: reportRunning,
       now: now
     };
   }
@@ -1772,8 +1942,9 @@
     }
   }
 
-  function safeFind(fn, argument) {
+  function safeFind(fn, argument, extra) {
     try {
+      if (arguments.length > 2) return fn(argument, extra);
       return fn(argument);
     } catch (_) {
       return null;
@@ -1847,24 +2018,43 @@
       finishOnError(job, snapshot);
       return true;
     }
+    const researchLikely = job.surface === 'task' || job.deepResearchSeen === true || usesLongCeiling(job);
+    const reportReady = researchLikely && snapshot.reportPresent && snapshot.reportTextLen > 0 && !snapshot.reportRunning;
     if (evaluation.complete) {
-      finishComplete(job, snapshot);
-      return true;
+      // The Deep Research report is outside model-response; the short status
+      // turn's footer can complete while the report panel holds the real
+      // answer. Prefer the report whenever it is present and settled, and do
+      // not finish on the short status while a processing card still runs.
+      if (researchLikely && snapshot.reportPresent && snapshot.reportRunning) {
+        // Keep observing the report.
+      } else {
+        if (reportReady) snapshot.reportPreferred = true;
+        finishComplete(job, snapshot);
+        return true;
+      }
     }
 
-    // Deep Research plan gate (ordinary chat UI). A plan that auto-starts
-    // keeps running; one that stays on screen past the grace window is a
-    // human decision and must be surfaced instead of burning the deadline.
-    // A reattached approval observation gets a longer grace: the click or the
-    // auto-start may still be taking effect.
+    // Deep Research plan gate (ordinary chat UI). Live plan cards auto-start
+    // from a --fuse-duration countdown (~15 s) without any click, so the grace
+    // covers the fuse + margin before surfacing requires_action. A card that
+    // starts (stop visible or text present) keeps running. A reattached
+    // approval observation gets a longer grace: the click or the auto-start may
+    // still be taking effect.
     if (snapshot.planPresent) {
       if (snapshot.stopVisible || snapshot.textLen > 0) {
         // Research started (auto-start or a human click): keep watching.
         job.planSeenAt = null;
       } else {
         if (!isFiniteNumber(job.planSeenAt)) job.planSeenAt = snapshot.now;
-        const graceMs = job.reattach ? APPROVAL_START_GRACE_MS : PLAN_GRACE_MS;
+        // An enabled Start that later turns disabled is live auto-start
+        // evidence (the fuse finished): keep observing even if stop/text have
+        // not painted yet instead of surfacing requires_action mid-transition.
+        if (snapshot.planStartEnabled) job.planStartWasEnabled = true;
+        else if (job.planStartWasEnabled && job.reattach !== true) job.planAutoStarted = true;
+        if (job.planAutoStarted) job.planSeenAt = null;
+        const graceMs = planGraceMs(job, snapshot);
         if (
+          !job.planAutoStarted &&
           job.reattach &&
           job.approval &&
           job.approval.action === 'approve' &&
@@ -1881,7 +2071,7 @@
             job.planSeenAt = snapshot.now;
           }
         }
-        if (snapshot.now - job.planSeenAt >= graceMs) {
+        if (!job.planAutoStarted && isFiniteNumber(job.planSeenAt) && snapshot.now - job.planSeenAt >= graceMs) {
           if (job.reattach && !snapshot.planStartEnabled) {
             // Auto-start is Gemini's prerogative: keep observing, never
             // re-surface every few seconds.
@@ -1923,7 +2113,7 @@
         finishRequiresAction(job, snapshot, {
           kind: 'task_parked',
           action: 'resume_task',
-          startEnabled: false,
+          startEnabled: snapshot.taskResumeEnabled === true,
           autoStart: false
         });
         return true;
@@ -1946,10 +2136,12 @@
 
     // Deep Research report fallback: a Canvas-style immersive panel is not a
     // normal assistant turn, so it has no footer/toolbar conjunction. It is
-    // complete when it is present, nothing is running, and its fingerprint has
-    // been stable over the settle window.
-    const researchLikely = job.surface === 'task' || job.deepResearchSeen === true;
-    if (researchLikely && snapshot.reportPresent && !snapshot.stopVisible && !snapshot.progress && snapshot.reportTextLen > 0) {
+    // complete when it is present, nothing is running (no stop/progress and
+    // the processing card is not still running), and its report-body
+    // fingerprint has been stable over the settle window. When the processing
+    // card exists, its `.completed` state is the positive completion marker.
+    if (researchLikely && snapshot.reportPresent && !snapshot.stopVisible && !snapshot.progress &&
+        !snapshot.reportRunning && snapshot.reportTextLen > 0) {
       if (job.reportFingerprint !== snapshot.reportFingerprint) {
         job.reportFingerprint = snapshot.reportFingerprint;
         job.reportStableSince = snapshot.now;
@@ -1965,6 +2157,15 @@
   function settleWindowMs(job) {
     const doc = getDocument(job.env);
     return doc && doc.visibilityState === 'hidden' ? TIMEOUTS.hiddenSettleWindowMs : TIMEOUTS.settleWindowMs;
+  }
+
+  function planGraceMs(job, snapshot) {
+    let grace = job && job.reattach ? APPROVAL_START_GRACE_MS : PLAN_GRACE_MS;
+    const fuse = snapshot && isFiniteNumber(snapshot.planFuseMs) ? snapshot.planFuseMs : 0;
+    if (fuse > 0) {
+      grace = Math.max(grace, Math.min(PLAN_FUSE_MAX_GRACE_MS, fuse + PLAN_FUSE_MARGIN_MS));
+    }
+    return grace;
   }
 
   // The conversation subtree is the only place a turn can change. When the
@@ -1985,8 +2186,8 @@
   // a one-shot settle timer of its own.
   function shouldTrackReport(job, snapshot) {
     if (!snapshot || !snapshot.reportPresent) return false;
-    if (job.surface !== 'task' && job.deepResearchSeen !== true) return false;
-    if (snapshot.stopVisible || snapshot.progress) return false;
+    if (job.surface !== 'task' && job.deepResearchSeen !== true && !usesLongCeiling(job)) return false;
+    if (snapshot.stopVisible || snapshot.progress || snapshot.reportRunning) return false;
     return snapshot.reportTextLen > 0;
   }
 
@@ -2077,11 +2278,8 @@
       }
 
       // A static plan card may not produce another mutation, so the grace
-      // window needs its own one-shot timer (never a repeating poll).
-      function planGraceMs() {
-        return job.reattach ? APPROVAL_START_GRACE_MS : PLAN_GRACE_MS;
-      }
-
+      // window needs its own one-shot timer (never a repeating poll). The outer
+      // planGraceMs(job, snapshot) covers the live --fuse-duration countdown.
       function armPlanCheck(delay) {
         if (!timerFn) return;
         clearPlanTimer();
@@ -2094,13 +2292,13 @@
           const outcome = evaluateNow();
           if (handle(outcome.snapshot, outcome.evaluation)) return;
           if (outcome.snapshot.planPresent && isFiniteNumber(job.planSeenAt)) {
-            const grace = planGraceMs();
+            const grace = planGraceMs(job, outcome.snapshot);
             const elapsed = outcome.snapshot.now - job.planSeenAt;
             // After the grace expired the observation is mutation-driven; a
             // re-armed 200 ms timer would be a poll loop.
             if (elapsed < grace) armPlanCheck(Math.max(200, grace - elapsed));
           }
-        }, Math.max(200, isFiniteNumber(delay) ? delay : planGraceMs()));
+        }, Math.max(200, isFiniteNumber(delay) ? delay : planGraceMs(job, null)));
       }
 
       function evaluateNow() {
@@ -2148,7 +2346,7 @@
           }
           armSettle(settleWindowMs(job));
         }
-        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs());
+        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs(job, outcome.snapshot));
         else clearPlanTimer();
         if (shouldTrackReport(job, outcome.snapshot)) armSettle(settleWindowMs(job));
       }
@@ -2194,7 +2392,7 @@
           job.settlingSince = null;
           if (outcome.snapshot.footerComplete && outcome.snapshot.toolbarNonEmpty) armSettle(settleWindowMs(job));
         }
-        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs());
+        if (outcome.snapshot.planPresent) armPlanCheck(planGraceMs(job, outcome.snapshot));
         else clearPlanTimer();
         if (shouldTrackReport(job, outcome.snapshot)) armSettle(settleWindowMs(job));
       }
@@ -2260,7 +2458,7 @@
       const initial = evaluateNow();
       if (handle(initial.snapshot, initial.evaluation)) return;
       if (initial.evaluation.state === 'settling') armSettle(settleWindowMs(job));
-      if (initial.snapshot.planPresent) armPlanCheck(planGraceMs());
+      if (initial.snapshot.planPresent) armPlanCheck(planGraceMs(job, initial.snapshot));
       if (shouldTrackReport(job, initial.snapshot)) armSettle(settleWindowMs(job));
     });
   }
@@ -2724,6 +2922,51 @@
     if (strictToolMenuItems(selectors, doc).length > 0) pressEscape(job);
   }
 
+  // Parent-menu labels to try when a tool is not present at top level. Live
+  // 2026-12-20: Deep research is nested under More tools; Canvas is top-level
+  // but the older mock/UI nested it, so both specs keep a secondary fallback.
+  function toolParentLabels(spec) {
+    const labels = [];
+    if (!spec) return labels;
+    if (typeof spec.parent === 'string' && spec.parent.trim()) labels.push(spec.parent);
+    if (typeof spec.nestedParent === 'string' && spec.nestedParent.trim()) {
+      const nested = spec.nestedParent.trim();
+      if (labels.indexOf(nested) === -1) labels.push(nested);
+    }
+    return labels;
+  }
+
+  // Open a nested tool submenu by clicking its parent row (bounded retry for
+  // live Angular menus whose first click can only focus/expand after a tick),
+  // then wait until the target item resolves inside the nested [role=menu].
+  async function openToolParentFor(job, selectors, doc, tool, spec, remainingFn) {
+    const labels = toolParentLabels(spec);
+    if (!labels.length || !isFunction(selectors.resolveToolMenuItem) || !isFunction(selectors.clickToolMenuItem)) {
+      return {ok: false, reason: 'submenu_not_found'};
+    }
+    for (let index = 0; index < labels.length; index += 1) {
+      const label = labels[index];
+      let parent = selectors.resolveToolMenuItem(doc, label);
+      if (!parent || parent.status !== 'ok') continue;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        if (job.finished || job.signal.aborted) return {ok: false, aborted: true, reason: 'aborted'};
+        const clickedParent = selectors.clickToolMenuItem(doc, label);
+        if (!clickedParent || clickedParent.ok !== true) break;
+        const appeared = await waitFor(job, function () {
+          const current = selectors.resolveToolMenuItem(doc, tool);
+          return !!(current && current.status === 'ok');
+        }, {timeoutMs: Math.min(TIMEOUTS.toolSubmenuMs, Math.max(200, remainingFn()))});
+        if (appeared.ok) return {ok: true, parent: label};
+        if (appeared.reason === 'aborted') return {ok: false, aborted: true, reason: 'aborted'};
+        // Re-resolve the parent before the one retry: Angular may re-render
+        // the row while opening the submenu.
+        parent = selectors.resolveToolMenuItem(doc, label);
+        if (!parent || parent.status !== 'ok') break;
+      }
+    }
+    return {ok: false, reason: 'submenu_not_found'};
+  }
+
   // One tool, at most two clicks. A second click is only allowed after a fresh
   // menu read proves the item is OFF; an unreadable state fails closed.
   async function activateTool(job, tool, budgetMs) {
@@ -2767,25 +3010,31 @@
       let resolved = isFunction(selectors.resolveToolMenuItem)
         ? selectors.resolveToolMenuItem(doc, tool)
         : {status: 'missing', item: null};
-      // Nested entry (Canvas lives under "More tools").
-      if (resolved.status !== 'ok' && spec && spec.parent) {
-        const parent = isFunction(selectors.resolveToolMenuItem)
-          ? selectors.resolveToolMenuItem(doc, spec.parent)
-          : {status: 'missing'};
-        if (parent.status !== 'ok') {
-          await closeToolMenu(job, opened.button);
-          return {ok: false, reason: 'parent_not_found'};
+      // Nested entry (live Deep research under "More tools"; legacy Canvas
+      // under "More tools"). Top-level resolution above wins when present.
+      if (resolved.status !== 'ok' && spec) {
+        const parentLabels = toolParentLabels(spec);
+        if (parentLabels.length) {
+          const nested = await openToolParentFor(job, selectors, doc, tool, spec, remaining);
+          if (!nested.ok) {
+            await closeToolMenu(job, opened.button);
+            if (nested.aborted || job.finished || job.signal.aborted) return {ok: false, aborted: true};
+            return {ok: false, reason: nested.reason || 'submenu_not_found'};
+          }
+          // The target may already be checked inside the submenu: click only
+          // after reading a positive unchecked state.
+          const nestedState = isFunction(selectors.toolMenuItemState)
+            ? selectors.toolMenuItemState(doc, tool)
+            : {found: false, checked: false};
+          if (nestedState.found && nestedState.checked) {
+            await closeToolMenu(job, opened.button);
+            job.toolVerified[tool] = 'checked';
+            return {ok: true, via: 'checked'};
+          }
+          resolved = isFunction(selectors.resolveToolMenuItem)
+            ? selectors.resolveToolMenuItem(doc, tool)
+            : {status: 'missing', item: null};
         }
-        if (isFunction(selectors.clickToolMenuItem)) selectors.clickToolMenuItem(doc, spec.parent);
-        const submenu = await waitFor(job, function () {
-          const current = isFunction(selectors.resolveToolMenuItem) ? selectors.resolveToolMenuItem(doc, tool) : null;
-          return !!(current && current.status === 'ok');
-        }, {timeoutMs: Math.min(TIMEOUTS.toolSubmenuMs, remaining())});
-        if (!submenu.ok) {
-          await closeToolMenu(job, opened.button);
-          return {ok: false, reason: submenu.reason === 'aborted' ? 'aborted' : 'submenu_not_found'};
-        }
-        resolved = selectors.resolveToolMenuItem(doc, tool);
       }
       if (resolved.status !== 'ok') {
         await closeToolMenu(job, opened.button);
@@ -2905,17 +3154,27 @@
     if (!selectors || !doc) return false;
     const evidence = isFunction(selectors.temporaryChatEvidence) ? selectors.temporaryChatEvidence(doc) : 'none';
     if (evidence === 'explicit' || evidence === 'url') return false;
+    const buttons = isFunction(selectors.getSurfaceButtons) ? selectors.getSurfaceButtons(doc) : {chat: null, task: null};
+    const normalToggle = isFunction(selectors.findTemporaryChatOnControl)
+      ? safeFind(selectors.findTemporaryChatOnControl, doc)
+      : null;
     if (evidence === 'heuristic') {
       // The heuristic cannot distinguish Temporary Chat from a normal chat
-      // still rendering: require positive normal evidence (surface toggle).
-      const buttons = isFunction(selectors.getSurfaceButtons) ? selectors.getSurfaceButtons(doc) : {chat: null, task: null};
-      if (!(buttons.chat || buttons.task)) return false;
+      // still rendering: require positive normal evidence (surface toggle or
+      // the visible "Turn on temporary chat" control).
+      if (!(buttons.chat || buttons.task || normalToggle)) return false;
     }
     const location = getLocation(job.env);
     const path = location && typeof location.pathname === 'string' ? location.pathname : '';
     const after = conversationSnapshot(job);
     const idChanged = !!(after.conversationId && after.conversationId !== (before && before.conversationId));
     if (!(path === '/app' || path === '/app/' || idChanged)) return false;
+    // Positive normal evidence on the live /app route: no temporary class or
+    // indicator (checked above) AND the normal toggle / surface controls are
+    // present, with an empty composer and zero turns.
+    if ((path === '/app' || path === '/app/') && !(buttons.chat || buttons.task || normalToggle) && idChanged !== true) {
+      return false;
+    }
     const editorLength = readEditorTextLength(job);
     if (editorLength === null || editorLength > 0) return false;
     return after.userTurns === 0 && after.assistantTurns === 0;
@@ -2940,7 +3199,12 @@
       let strategy = null;
       let control = null;
       if (!tried.has('new_chat')) {
-        control = isFunction(selectors.findNewChatControl) ? safeFind(selectors.findNewChatControl, doc) : null;
+        // Live New chat is `<a aria-label="New chat" href="/app">`. Allow that
+        // safe same-origin /app anchor only when the composer is verified empty
+        // (the job is gemini.ask, no conversation_id, insertion not started).
+        const allowAnchor = readEditorTextLength(job) === 0 && !(job.params && job.params.conversation_id);
+        const findOptions = allowAnchor ? {allowSafeNewChatAnchor: true} : undefined;
+        control = isFunction(selectors.findNewChatControl) ? safeFind(selectors.findNewChatControl, doc, findOptions) : null;
         if (control) {
           tried.add('new_chat');
           strategy = 'new_chat';
@@ -2954,6 +3218,13 @@
         }
       }
       if (!control) return {ok: false, reason: tried.size ? 'not_fresh' : 'exit_not_found'};
+      const tag = typeof control.tagName === 'string' ? control.tagName.toLowerCase() : '';
+      if (tag === 'a') {
+        // Re-check the empty-composer guard immediately before clicking the
+        // navigable New chat anchor.
+        const lengthNow = readEditorTextLength(job);
+        if (lengthNow === null || lengthNow > 0) return {ok: false, reason: 'editor_not_empty'};
+      }
       if (!clickElement(control)) return {ok: false, reason: 'exit_failed'};
       const fresh = await waitFor(job, function () {
         return isFreshNormalConversation(job, before);
@@ -2966,9 +3237,124 @@
     return {ok: false, reason: evidence === 'explicit' || evidence === 'url' ? 'still_temporary' : 'not_fresh'};
   }
 
+  async function exitTemporaryChatForTools(job, tools) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    const wanted = normalizeToolList(tools);
+    if (!wanted.length || !selectors || !doc) return {ok: true, exited: false};
+    const needsNormal = wanted.filter(function (tool) {
+      return isFunction(selectors.toolRequiresNewChat) && selectors.toolRequiresNewChat(tool);
+    });
+    if (!needsNormal.length) return {ok: true, exited: false};
+    const evidence = await settleTemporaryEvidence(job);
+    if (evidence !== 'none') uniquePush(job.flags, 'temporary_chat');
+    if (evidence === 'none') return {ok: true, exited: false};
+    if (job.method === 'gemini.reply' || (job.params && job.params.conversation_id)) {
+      return {ok: false, code: 'temporary_chat_requires_new_chat', tool: needsNormal[0], reason: 'reply_not_allowed'};
+    }
+    const exit = await exitTemporaryChat(job);
+    if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: needsNormal[0]};
+    if (!exit.ok) {
+      uniquePush(job.flags, 'temporary_chat_exit_failed');
+      return {ok: false, code: 'temporary_chat_requires_new_chat', tool: needsNormal[0], reason: exit.reason || 'exit_failed'};
+    }
+    uniquePush(job.flags, 'temporary_chat_exited');
+    uniquePush(job.flags, 'temporary_chat_exit_' + exit.strategy);
+    job.tempExitAttempted = true;
+    return {ok: true, exited: true, evidence: 'none'};
+  }
+
+  async function verifyToolsFresh(job, wanted) {
+    const selectors = getSelectors(job.env);
+    const doc = getDocument(job.env);
+    if (!selectors || !doc) return {ok: false, tool: wanted[0] || null, reason: 'selector_unavailable'};
+    const missing = [];
+    for (let index = 0; index < wanted.length; index += 1) {
+      const tool = wanted[index];
+      let active = false;
+      try {
+        active = isFunction(selectors.isToolActive) && selectors.isToolActive(doc, tool) === true;
+      } catch (_) {
+        active = false;
+      }
+      if (!active) missing.push(tool);
+    }
+    if (!missing.length) return {ok: true};
+    if (toolBudgetMs(job) < 500) return {ok: false, tool: missing[0], reason: 'not_verified'};
+    const opened = await openToolMenu(job, Math.min(toolBudgetMs(job), TIMEOUTS.toolMenuMs * 2));
+    if (!opened.ok) {
+      return {
+        ok: false,
+        tool: missing[0],
+        aborted: opened.reason === 'aborted',
+        reason: opened.reason === 'aborted' ? 'aborted' : 'not_verified'
+      };
+    }
+    let failure = null;
+    try {
+      for (let index = 0; index < missing.length; index += 1) {
+        if (job.finished || job.signal.aborted) {
+          failure = {tool: missing[index], aborted: true, reason: 'aborted'};
+          break;
+        }
+        const tool = missing[index];
+        let state = {found: false, checked: false};
+        try {
+          state = isFunction(selectors.toolMenuItemState)
+            ? selectors.toolMenuItemState(doc, tool) || state
+            : state;
+        } catch (_) {
+          state = {found: false, checked: false};
+        }
+        if (!state.found) {
+          let spec = null;
+          try {
+            spec = isFunction(selectors.resolveToolSpec) ? selectors.resolveToolSpec(tool) : null;
+          } catch (_) {
+            spec = null;
+          }
+          const parentLabels = toolParentLabels(spec);
+          if (parentLabels.length && isFunction(selectors.resolveToolMenuItem) && isFunction(selectors.clickToolMenuItem)) {
+            try {
+              const nested = await openToolParentFor(
+                job,
+                selectors,
+                doc,
+                tool,
+                spec,
+                function () { return remainingHardMs(job); }
+              );
+              if (nested.aborted || job.finished || job.signal.aborted) {
+                failure = {tool: tool, aborted: true, reason: 'aborted'};
+                break;
+              }
+              if (nested.ok) {
+                try {
+                  state = selectors.toolMenuItemState(doc, tool) || state;
+                } catch (_) {
+                  state = {found: false, checked: false};
+                }
+              }
+            } catch (_) {
+              state = {found: false, checked: false};
+            }
+          }
+        }
+        if (!(state.found && state.checked)) {
+          failure = {tool: tool, reason: state.found ? 'superseded' : 'not_verified'};
+          break;
+        }
+      }
+    } finally {
+      await closeToolMenu(job, opened.button);
+    }
+    if (failure) return Object.assign({ok: false}, failure);
+    return {ok: true};
+  }
+
   async function ensureTools(job, tools) {
     const wanted = normalizeToolList(tools);
-    if (!wanted.length) return {ok: true, applied: []};
+    if (!wanted.length) return {ok: true, applied: [], temporaryChatExited: false, modeReapplied: true};
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
     if (
@@ -2995,6 +3381,8 @@
     const needsNormal = wanted.filter(function (tool) {
       return isFunction(selectors.toolRequiresNewChat) && selectors.toolRequiresNewChat(tool);
     });
+    let temporaryChatExited = false;
+    let modeReapplied = true;
     if (needsNormal.length && evidence !== 'none') {
       if (job.method === 'gemini.reply' || (job.params && job.params.conversation_id)) {
         return {ok: false, code: 'temporary_chat_requires_new_chat', tool: needsNormal[0], reason: 'reply_not_allowed'};
@@ -3008,18 +3396,47 @@
       uniquePush(job.flags, 'temporary_chat_exited');
       uniquePush(job.flags, 'temporary_chat_exit_' + exit.strategy);
       evidence = 'none';
+      temporaryChatExited = true;
+      job.tempExitAttempted = true;
+      // New chat resets mode selection: re-apply and verify the requested
+      // mode in the fresh normal conversation before enabling tools.
+      const wantedMode = typeof job.params.mode === 'string' ? collapseWhitespace(job.params.mode) : '';
+      if (wantedMode && !/^auto$/i.test(wantedMode) && !/^default$/i.test(wantedMode)) {
+        modeReapplied = false;
+        const remode = await ensureMode(job, wantedMode);
+        if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: needsNormal[0]};
+        if (!remode.ok) {
+          if (remode.reason === 'aborted') return {ok: false, aborted: true, tool: needsNormal[0]};
+          return {
+            ok: false,
+            code: 'mode_unavailable',
+            tool: needsNormal[0],
+            reason: remode.reason || 'unavailable',
+            temporaryChatExited: true,
+            modeReapplied: false
+          };
+        }
+        if (remode.selected) uniquePush(job.flags, 'mode_selected');
+        modeReapplied = true;
+      }
     }
 
-    if (toolBudgetMs(job) < 500) return {ok: false, code: 'tool_unavailable', tool: wanted[0], reason: 'deadline'};
+    if (toolBudgetMs(job) < 500) {
+      return {ok: false, code: 'tool_unavailable', tool: wanted[0], reason: 'deadline', temporaryChatExited, modeReapplied};
+    }
 
     const applied = [];
     for (let index = 0; index < wanted.length; index += 1) {
+      if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: wanted[index]};
+      if (toolBudgetMs(job) < 500) {
+        return {ok: false, code: 'tool_unavailable', tool: wanted[index], reason: 'deadline', temporaryChatExited, modeReapplied};
+      }
       const tool = wanted[index];
       let outcome = await activateTool(job, tool, toolBudgetMs(job));
       if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
       if (!outcome.ok && !outcome.aborted && evidence === 'heuristic' && !job.tempExitAttempted) {
         // Reactive fallback for the ambiguous heuristic: one exit attempt,
-        // then one more activation attempt.
+        // then re-apply mode and every requested tool in the new normal chat.
         job.tempExitAttempted = true;
         const exit = await exitTemporaryChat(job);
         if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
@@ -3027,37 +3444,73 @@
           uniquePush(job.flags, 'temporary_chat_exited');
           uniquePush(job.flags, 'temporary_chat_exit_' + exit.strategy);
           evidence = 'none';
-          outcome = await activateTool(job, tool, toolBudgetMs(job));
-        } else {
-          uniquePush(job.flags, 'temporary_chat_exit_failed');
+          temporaryChatExited = true;
+          modeReapplied = false;
+          const wantedMode = typeof job.params.mode === 'string' ? collapseWhitespace(job.params.mode) : '';
+          if (wantedMode && !/^auto$/i.test(wantedMode) && !/^default$/i.test(wantedMode)) {
+            const remode = await ensureMode(job, wantedMode);
+            if (job.finished || job.signal.aborted) return {ok: false, aborted: true, tool: tool};
+            if (!remode.ok) {
+              if (remode.reason === 'aborted') return {ok: false, aborted: true, tool: tool};
+              return {
+                ok: false,
+                code: 'mode_unavailable',
+                tool: tool,
+                reason: remode.reason || 'unavailable',
+                temporaryChatExited: true,
+                modeReapplied: false
+              };
+            }
+            if (remode.selected) uniquePush(job.flags, 'mode_selected');
+          }
+          modeReapplied = true;
+          applied.length = 0;
+          if (isObject(job.toolVerified)) {
+            for (const key of Object.keys(job.toolVerified)) delete job.toolVerified[key];
+          }
+          // Restart from the first tool: the new chat dropped earlier chips.
+          index = -1;
+          continue;
         }
+        uniquePush(job.flags, 'temporary_chat_exit_failed');
       }
       if (!outcome.ok) {
         return {
           ok: false,
           code: 'tool_unavailable',
           tool: tool,
-          reason: outcome.reason || 'not_verified'
+          reason: outcome.reason || 'not_verified',
+          temporaryChatExited,
+          modeReapplied
         };
       }
       if (outcome.via === 'checked') uniquePush(job.flags, 'tool_checked_state');
+      // A later activation may supersede an earlier checked-only tool; drop
+      // the cached markers so nothing can mistake them for fresh evidence.
+      if (isObject(job.toolVerified)) {
+        for (const key of Object.keys(job.toolVerified)) {
+          if (key !== tool && job.toolVerified[key] === 'checked') delete job.toolVerified[key];
+        }
+      }
       applied.push(tool);
     }
 
-    // Final re-check without waiting: a later tool may have reset an earlier
-    // one (mutually exclusive tools). A checked-state verification counts.
-    for (let index = 0; index < wanted.length; index += 1) {
-      const tool = wanted[index];
-      let active = false;
-      try {
-        active = selectors.isToolActive(doc, tool);
-      } catch (_) {
-        active = false;
-      }
-      if (active || job.toolVerified[tool] === 'checked') continue;
-      return {ok: false, code: 'tool_unavailable', tool: tool, reason: 'superseded'};
+    // Fresh final verification after every tool/menu mutation: chips are read
+    // from the live DOM, and checked-only tools are re-read in a freshly
+    // reopened menu. A cached checked marker is never accepted as proof.
+    const fresh = await verifyToolsFresh(job, wanted);
+    if (!fresh.ok) {
+      if (fresh.aborted) return {ok: false, aborted: true, tool: fresh.tool || wanted[0]};
+      return {
+        ok: false,
+        code: 'tool_unavailable',
+        tool: fresh.tool || wanted[0],
+        reason: fresh.reason || 'not_verified',
+        temporaryChatExited,
+        modeReapplied
+      };
     }
-    return {ok: true, applied: applied};
+    return {ok: true, applied: applied, temporaryChatExited, modeReapplied};
   }
 
   // ---------------------------------------------------------------------------
@@ -3513,9 +3966,12 @@
       if (!entry || entry.path || typeof entry.url !== 'string') continue;
       if (!entry.url || entry.url.length > 4096) continue;
       const handle = byUrl.get(entry.url) || null;
-      const hasControl = !!(handle && handle.control && handle.control.element);
+      const controlElement = handle && handle.control ? handle.control.element : null;
+      const hasUsableControl = !!(controlElement &&
+        !isDisabledControl(controlElement) &&
+        controlElement.isConnected !== false);
       let mode = 'skip';
-      if (hasControl) mode = 'download';
+      if (hasUsableControl) mode = 'download';
       else if (/^blob:/i.test(entry.url)) mode = 'blob';
       if (mode === 'skip') continue;
       slots.push({
@@ -3535,12 +3991,26 @@
   function mediaMenuLabelMatches(item, labelRe) {
     if (!item) return false;
     const labels = [];
-    const aria = getAttribute(item, 'aria-label');
-    if (aria) labels.push(collapseWhitespace(aria));
+    const push = function (value) {
+      const text = collapseWhitespace(value);
+      if (text && labels.indexOf(text) === -1) labels.push(text);
+    };
+    push(getAttribute(item, 'aria-label'));
+    push(getAttribute(item, 'title'));
+    // Child text first: an icon ligature (mat-icon "download") in the button's
+    // textContent must not turn the visible "Download" label into
+    // "downloadDownload".
+    const children = item.children ? Array.prototype.slice.call(item.children, 0, 8) : [];
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index];
+      const tag = child && typeof child.tagName === 'string' ? child.tagName.toLowerCase() : '';
+      if (tag === 'mat-icon') continue;
+      push(typeof child.textContent === 'string' ? child.textContent : '');
+    }
     const text = collapseWhitespace(typeof item.textContent === 'string' ? item.textContent : '');
     if (text) {
-      labels.push(text);
-      labels.push(collapseWhitespace(text.split(/\s{2,}|[|·•]/)[0]));
+      push(text);
+      push(text.split(/\s{2,}|[|·•]/)[0]);
     }
     for (let index = 0; index < labels.length; index += 1) {
       if (labels[index] && labelRe.test(labels[index])) return true;
@@ -3548,42 +4018,86 @@
     return false;
   }
 
+  function visibleMediaMenuItems(selectors, doc) {
+    if (!doc || !selectors || !isFunction(selectors.queryAll)) return [];
+    const configured = selectors.SELECTORS && Array.isArray(selectors.SELECTORS.mediaDownloadMenuItem)
+      ? selectors.SELECTORS.mediaDownloadMenuItem
+      : [];
+    const itemSelectors = [];
+    const pushSelector = function (value) {
+      if (typeof value === 'string' && value && itemSelectors.indexOf(value) === -1) itemSelectors.push(value);
+    };
+    for (let index = 0; index < configured.length; index += 1) pushSelector(configured[index]);
+    [
+      'button[jslog^="185865"]',
+      '[jslog^="185865"]',
+      'gem-menu-item[role="menuitem"][data-test-id="image-download-button"]',
+      'gem-menu-item[data-test-id="image-download-button"]',
+      '[data-test-id="image-download-button"]',
+      '[role="menuitem"]',
+      'button.mat-mdc-menu-item',
+      'gem-menu-item'
+    ].forEach(pushSelector);
+    let items = [];
+    const panels = selectors.queryAll(doc, ['[role="menu"]', '.mat-mdc-menu-panel', 'gem-menu']);
+    for (let index = 0; index < panels.length; index += 1) {
+      const panel = panels[index];
+      try {
+        items = items.concat(selectors.queryAll(panel, itemSelectors));
+      } catch (_) {
+        // Continue with other open menus.
+      }
+    }
+    const seen = new Set();
+    const out = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      if (isDisabledControl(item)) continue;
+      if (isFunction(selectors.isVisible) && !selectors.isVisible(item)) continue;
+      out.push(item);
+    }
+    return out;
+  }
+
   async function clickMediaDownload(job, handle) {
     const selectors = getSelectors(job.env);
     if (!handle || !handle.control || !handle.control.element) return {ok: false, reason: 'detached'};
     const control = handle.control;
     if (control.element.isConnected === false) return {ok: false, reason: 'detached'};
+    if (isDisabledControl(control.element)) return {ok: false, reason: 'control_disabled'};
+    if (selectors && isFunction(selectors.isVisible) && !selectors.isVisible(control.element)) {
+      return {ok: false, reason: 'control_hidden'};
+    }
     if (control.kind !== 'menu') {
       return clickElement(control.element) ? {ok: true, via: 'button'} : {ok: false, reason: 'click_failed'};
     }
+    // Near-image More options (live menu: Download / Copy / Share / Animate)
+    // or bottom Show more options (Download image) — only an exact safe
+    // download label is clicked, never "Download app"/"Download Gemini".
     if (!clickElement(control.element)) return {ok: false, reason: 'click_failed'};
     const labelRe = selectors && selectors.MEDIA_DOWNLOAD_MENU_LABEL_RE
       ? selectors.MEDIA_DOWNLOAD_MENU_LABEL_RE
-      : /^download(?:\s+full\s+size\s+image)?$/i;
+      : /^download(?:\s+(?:full\s+size\s+)?(?:image|video|audio))?$/i;
     let target = null;
     const appeared = await waitFor(job, function () {
       const doc = getDocument(job.env);
       if (!doc || !selectors) return false;
-      let items = [];
-      if (isFunction(selectors.toolMenuItems)) {
-        try {
-          items = selectors.toolMenuItems(doc, {diagnostic: true}) || [];
-        } catch (_) {
-          items = [];
-        }
-      }
-      if (!items.length && isFunction(selectors.queryAll) && selectors.SELECTORS && Array.isArray(selectors.SELECTORS.menuItems)) {
-        try {
-          items = selectors.queryAll(doc, selectors.SELECTORS.menuItems);
-        } catch (_) {
-          items = [];
-        }
-      }
+      const items = visibleMediaMenuItems(selectors, doc);
       for (let index = 0; index < items.length; index += 1) {
         const item = items[index];
-        if (isFunction(selectors.isVisible) && !selectors.isVisible(item)) continue;
         if (mediaMenuLabelMatches(item, labelRe)) {
-          target = item;
+          let clickable = item;
+          try {
+            if (isFunction(item.closest)) {
+              clickable = item.closest('button, gem-menu-item, [role="menuitem"], .mat-mdc-menu-item') || item;
+            }
+          } catch (_) {
+            clickable = item;
+          }
+          if (isDisabledControl(clickable)) continue;
+          target = clickable;
           return true;
         }
       }
@@ -3852,10 +4366,18 @@
     const current = conversationIdFromUrl(url);
     if (!requested) {
       if (current) return true;
-      finishError(job, 'conversation_not_found', 'the current page is not a Gemini conversation', {retryable: false});
+      finishError(job, 'conversation_not_found', 'the current page is not a Gemini conversation', {
+        retryable: false,
+        detail: isImageSurfaceUrl(url) ? {reason: 'image_surface_without_conversation'} : undefined
+      });
       return false;
     }
-    if (!url || (current !== requested && url.indexOf('/app/' + requested) === -1)) {
+    if (
+      !url ||
+      (current !== requested &&
+        url.indexOf('/app/' + requested) === -1 &&
+        url.indexOf('/image/' + requested) === -1)
+    ) {
       finishError(job, 'conversation_not_found', 'the requested conversation is not open in this tab', {
         retryable: false,
         detail: {currentConversationId: current}
@@ -3922,6 +4444,24 @@
       if (tempEvidence !== 'none') uniquePush(job.flags, 'temporary_chat');
       emitState(job, 'preparing', 'surface');
 
+      // Resolve Temporary Chat before mode selection when a requested tool
+      // requires a normal chat: the exit creates a new conversation, so mode
+      // and tools must be selected and verified in the resulting normal chat.
+      const toolPreflight = await exitTemporaryChatForTools(job, job.params.tools);
+      if (job.finished) return;
+      if (!toolPreflight.ok) {
+        if (toolPreflight.aborted) return;
+        finishError(job, 'temporary_chat_requires_new_chat', 'Deep research is not available in Temporary Chat', {
+          retryable: false,
+          detail: {
+            tool: typeof toolPreflight.tool === 'string' ? toolPreflight.tool.slice(0, MAX_TOOL_LABEL_CHARS) : null,
+            reason: typeof toolPreflight.reason === 'string' ? toolPreflight.reason : null,
+            flags: job.flags.slice(-10)
+          }
+        });
+        return;
+      }
+
       const mode = await ensureMode(job, job.params.mode);
       if (job.finished) return;
       if (!mode.ok) {
@@ -3949,6 +4489,17 @@
           });
           return;
         }
+        if (tools.code === 'mode_unavailable') {
+          finishError(job, 'mode_unavailable', 'the requested mode could not be selected after leaving Temporary Chat', {
+            retryable: false,
+            detail: {
+              mode: collapseWhitespace(job.params.mode).slice(0, MAX_MODE_CHARS),
+              reason: String(tools.reason || 'unavailable'),
+              flags: job.flags.slice(-10)
+            }
+          });
+          return;
+        }
         finishError(job, 'tool_unavailable', 'the requested tool could not be enabled', {
           retryable: false,
           detail: {
@@ -3959,6 +4510,23 @@
           }
         });
         return;
+      }
+      if (tools.temporaryChatExited && tools.modeReapplied === false) {
+        const modeAfter = await ensureMode(job, job.params.mode);
+        if (job.finished) return;
+        if (!modeAfter.ok) {
+          if (modeAfter.reason === 'aborted') return;
+          finishError(job, 'mode_unavailable', 'the requested mode could not be selected after leaving Temporary Chat', {
+            retryable: false,
+            detail: {
+              mode: collapseWhitespace(job.params.mode).slice(0, MAX_MODE_CHARS),
+              reason: String(modeAfter.reason || 'unavailable'),
+              flags: job.flags.slice(-10)
+            }
+          });
+          return;
+        }
+        if (modeAfter.selected) uniquePush(job.flags, 'mode_selected');
       }
       if (tools.applied && tools.applied.length) uniquePush(job.flags, 'tools_applied');
 
@@ -4039,6 +4607,16 @@
     ) {
       return invalid('maxAnswerBytes must be a positive number');
     }
+    if (message.tools !== undefined && message.tools !== null) {
+      if (!Array.isArray(message.tools)) return invalid('tools must be an array');
+      if (message.tools.length > MAX_TOOLS) return invalid('too many tools (max ' + MAX_TOOLS + ')');
+      for (let index = 0; index < message.tools.length; index += 1) {
+        const tool = message.tools[index];
+        if (typeof tool !== 'string' || !tool || tool.length > MAX_TOOL_LABEL_CHARS) {
+          return invalid('tools entries must be short strings');
+        }
+      }
+    }
     return {ok: true};
   }
 
@@ -4083,10 +4661,15 @@
     const selectors = getSelectors(job.env);
     const doc = getDocument(job.env);
     const outcome = {clicked: false, alreadyRunning: false, startDisabled: false, host: 'none'};
+    const fail = function (code, message, retryable, detail) {
+      outcome.error = {code: code, message: message, retryable: retryable === true};
+      if (detail !== undefined) outcome.error.detail = detail;
+      return outcome;
+    };
     if (!selectors || !doc) {
       outcome.host = 'unavailable';
       outcome.startDisabled = true;
-      return outcome;
+      return fail('internal_error', 'the page DOM or selectors are unavailable', false, {reason: 'selector_unavailable'});
     }
     const action = job.approval ? job.approval.action : 'approve';
     const attention = job.surface === 'task' && isFunction(selectors.getTaskAttention)
@@ -4104,18 +4687,25 @@
         const plan = safeFind(selectors.findDeepResearchPlan, doc);
         if (plan && plan.present && plan.cancelButton) deny = plan.cancelButton;
       }
-      if (deny && clickElement(deny)) {
+      if (deny && !isDisabledControl(deny) && clickElement(deny)) {
         outcome.clicked = true;
         outcome.host = 'cancel';
         markApprovalClick(job, outcome);
-      } else {
-        outcome.host = attention && attention.approvalButton ? 'task_approval' : 'none';
+        return outcome;
       }
-      return outcome;
+      outcome.host = 'none';
+      return fail('approval_required', 'no reject control was found on the page', false, {
+        kind: job.approval ? job.approval.kind : 'generic',
+        reason: 'reject_control_missing'
+      });
     }
 
     if (attention && attention.approvalButton) {
       outcome.host = 'task_approval';
+      if (isDisabledControl(attention.approvalButton)) {
+        outcome.startDisabled = true;
+        return outcome;
+      }
       if (clickElement(attention.approvalButton)) {
         outcome.clicked = true;
         markApprovalClick(job, outcome);
@@ -4130,7 +4720,7 @@
     const plan = isFunction(selectors.findDeepResearchPlan) ? safeFind(selectors.findDeepResearchPlan, doc) : null;
     if (plan && plan.present) {
       outcome.host = 'deep_research_plan';
-      if (plan.startEnabled && plan.startButton) {
+      if (plan.startEnabled && plan.startButton && !isDisabledControl(plan.startButton)) {
         if (clickElement(plan.startButton)) {
           outcome.clicked = true;
           markApprovalClick(job, outcome);
@@ -4143,9 +4733,33 @@
       return outcome;
     }
 
-    if (attention && attention.parked) {
+    const parkedAttention = !!(attention && attention.parked);
+    const parkedRequest = parkedAttention ||
+      (job.approval && job.approval.kind === 'task_parked') ||
+      (job.surface === 'task' && job.approval && job.approval.kind === 'task_parked');
+    if (parkedRequest) {
       outcome.host = 'task_parked';
-      return outcome;
+      let resume = attention && attention.resumeButton ? attention.resumeButton : null;
+      if (!resume && isFunction(selectors.findTaskResumeButton)) resume = safeFind(selectors.findTaskResumeButton, doc);
+      if (!resume && isFunction(selectors.findTaskApprovalButton)) resume = safeFind(selectors.findTaskApprovalButton, doc);
+      if (resume && isDisabledControl(resume)) {
+        outcome.startDisabled = true;
+        return outcome;
+      }
+      if (resume && clickElement(resume)) {
+        outcome.clicked = true;
+        markApprovalClick(job, outcome);
+        return outcome;
+      }
+      return fail(
+        'approval_required',
+        resume ? 'the task resume control could not be clicked' : 'no resume or approval control was found for the parked task',
+        !!resume,
+        {
+          kind: job.approval ? job.approval.kind : 'task_parked',
+          reason: resume ? 'resume_click_failed' : 'resume_control_missing'
+        }
+      );
     }
     if (attention && attention.running) {
       outcome.host = 'task_running';
@@ -4230,14 +4844,26 @@
     const surface = message.surface === 'task' || message.approvalKind === 'task_approval' || message.approvalKind === 'task_parked'
       ? 'task'
       : 'chat';
+    const now = nowOf(driver.env);
+    // Reattach observation gets a fresh bounded deadline from the approval /
+    // outcome budget. The background's message.deadlineAt can still be the
+    // original ask's short/stale deadline (for example a parked Deep Research
+    // job approved long after the 180 s chat ceiling): never let that kill the
+    // resumed observation immediately. A Deep Research/task approval observes
+    // up to the 30 min task/director ceiling; a normal chat approval stays on
+    // the 180 s chat ceiling.
+    const approvalCeiling = approvalUsesLongCeiling(message, driver.env) ? TIMEOUTS.taskHardMs : TIMEOUTS.chatHardMs;
+    const freshDeadlineAt = now + approvalCeiling;
     const pseudo = {jobId: message.jobId, method: 'gemini.approve', params: {}};
-    if (isFiniteNumber(message.deadlineAt)) pseudo.params.deadlineAt = message.deadlineAt;
+    pseudo.params.deadlineAt = freshDeadlineAt;
     if (isFiniteNumber(message.maxAnswerBytes)) pseudo.params.maxAnswerBytes = message.maxAnswerBytes;
+    if (surface === 'task') pseudo.params.surface = 'task';
+    if (Array.isArray(message.tools)) pseudo.params.tools = message.tools.slice(0, MAX_TOOLS);
     const job = createJob(pseudo, driver.env, driver);
     job.reattach = true;
     job.seq = Number.isInteger(message.seqBase) && message.seqBase >= 0 ? message.seqBase : 0;
     job.surface = surface;
-    job.acceptedAt = nowOf(driver.env);
+    job.acceptedAt = now;
     job.approval = {
       intentId: intentId,
       action: message.action === 'reject' ? 'reject' : 'approve',
@@ -4252,6 +4878,28 @@
       outcome = locateApproval(job);
     } catch (_) {
       outcome = {clicked: false, alreadyRunning: false, startDisabled: true, host: 'error'};
+      outcome.error = {code: 'internal_error', message: 'approval control lookup failed', retryable: false};
+    }
+    if (outcome.error) {
+      // Typed failure: nothing was clicked and no observation session starts.
+      job.finished = true;
+      try {
+        cleanupJob(job);
+      } catch (_) {
+        // Best effort cleanup.
+      }
+      driver.activeJob = null;
+      const error = outcome.error;
+      const reply = {
+        ok: false,
+        error: {
+          code: typeof error.code === 'string' && error.code ? error.code : 'approval_required',
+          message: typeof error.message === 'string' && error.message ? error.message : 'no approval control was found on the page',
+          retryable: error.retryable === true
+        }
+      };
+      if (isObject(error.detail)) reply.error.detail = error.detail;
+      return reply;
     }
     recordApprovalIntent(driver, intentId, {
       clicked: outcome.clicked,

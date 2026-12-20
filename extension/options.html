@@ -57,7 +57,7 @@
           <div class="field">
             <label for="default-wait">Default wait timeout (ms)</label>
             <input id="default-wait" name="defaultWaitMs" type="number" min="15000" max="1800000" step="1000" inputmode="numeric" autocomplete="off" aria-describedby="default-wait-hint">
-            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before it returns the current state with a job handle (<code>state: generating</code> plus a <code>job_id</code>) instead of killing the job. Collect it later with <code>gemini_result</code>. This is also the Chat job ceiling; a shorter <code>wait_s</code> on the call wins. Allowed 15000–1800000 ms; default 180000.</p>
+            <p class="hint" id="default-wait-hint">How long an MCP tool call waits for Gemini before it returns the current state with a job handle (<code>state: generating</code> plus a <code>job_id</code>) instead of killing the job. Collect it later with <code>gemini_result</code>. MCP calls normally use shorter per-tool soft waits (30 s for ask/reply/task/approve, 5 s with <code>detach: true</code>, 20 s for <code>gemini_result</code> up to 180 s, 5 s for <code>gemini_status</code>), with a 3 s minimum floor and a 2 s grace; an explicit <code>wait_s</code> on the call sets its soft bound. This setting is the Chat job ceiling and the extension fallback when the bridge sends no shorter deadline. Allowed 15000–1800000 ms; default 180000.</p>
           </div>
 
           <div class="field">
