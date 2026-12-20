@@ -63,7 +63,8 @@ The manifest templates register content scripts as classic scripts (no static `i
 - `extension/popup.html`, `extension/popup.css`, `extension/popup.js` - toolbar popup: bridge status, tab pool count, oldest active job plus per-job cancel list when multiple jobs run, queue/running counts, stop/kill, and open-Gemini.
 - `extension/sidepanel.html`, `extension/sidepanel.css`, `extension/sidepanel.js` - operator console in Chrome's side panel or Firefox's sidebar: all active jobs with per-job cancel buttons, queue, tab pool count, result, activity.
 - `extension/options.html`, `extension/options.css`, `extension/options.js` - full-tab options: connection and bridge/install diagnostics plus settings (default wait, settle window 50-3000 ms default 250, max concurrent jobs 1-3 default 3, max concurrent long jobs 1-3 default 1, default surface, opt-in media capture), with capture disabled and explained when the browser lacks the APIs; diagnostics include running jobs, concurrency limits, queued jobs and pool tabs.
-- `extension/icons/icon{16,32,48,128}.png` - extension icons referenced by both templates.
+- `extension/theme.css` - shared design tokens loaded first by popup, side panel and options: teal accent palette, semantic status soft backgrounds, automatic light/dark scheme values, typography, radii and elevation.
+- `extension/icons/icon{16,32,48,128}.png` - Signal Bridge extension icons referenced by both templates; `extension/icons/icon.svg` - vector master used as the extension-page favicon; `extension/icons/empty-bridge.svg` - empty-state illustration used by the popup and side panel.
 
 ## Bridge
 

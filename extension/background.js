@@ -6700,7 +6700,14 @@ function handleRuntimeMessage(message, sender, sendResponse) {
 function isTrustedUiSender(sender) {
   if (runtime === null || !isObject(sender)) return false;
   if (sender.id !== runtime.id) return false;
-  // Content scripts carry sender.tab; only extension pages may issue commands.
+  // Extension pages opened as tabs (for example the Options page) carry
+  // sender.tab as well, so distinguish them from content scripts by URL.
+  // Content scripts have the Gemini origin and stay rejected.
+  const url = typeof sender.url === "string" ? sender.url : "";
+  const base = typeof runtime.getURL === "function" ? runtime.getURL("") : "";
+  if (url.length > 0 && base.length > 0) return url.startsWith(base);
+  // Some browsers omit sender.url; without it only a privileged page (no tab)
+  // is trusted.
   return sender.tab === undefined || sender.tab === null;
 }
 

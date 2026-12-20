@@ -653,7 +653,7 @@ function buildStageRail(jobState) {
     if (index < current) item.classList.add("is-done");
     if (index === current) {
       item.setAttribute("aria-current", "step");
-      if (tone === "ok" || tone === "warn" || tone === "bad") item.dataset.tone = tone;
+      item.dataset.tone = tone;
     }
     list.append(item);
   });

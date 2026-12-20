@@ -1,0 +1,90 @@
+/*
+ * gemini-advice shared design tokens.
+ * Calm teal developer-tool palette, automatically following the browser theme.
+ * Loaded before popup.css, sidepanel.css and options.css so every surface
+ * shares the same colors, radii, typography and elevation.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  --ga-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ga-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --ga-radius-sm: 6px;
+  --ga-radius-md: 10px;
+  --ga-radius-lg: 14px;
+  --ga-radius-pill: 999px;
+
+  --ga-bg: #f6f8f9;
+  --ga-surface: #ffffff;
+  --ga-surface-raised: #eef2f3;
+  --ga-surface-inset: #e8eef0;
+  --ga-border: #d9e1e5;
+  --ga-border-strong: #b8c5cc;
+  --ga-text: #11181c;
+  --ga-text-muted: #586670;
+
+  --ga-accent: #0f766e;
+  --ga-accent-hover: #0d615a;
+  --ga-accent-active: #0a4d48;
+  --ga-accent-soft: #e6f5f3;
+  --ga-accent-contrast: #ffffff;
+
+  --ga-ok: #15803d;
+  --ga-ok-soft: #eaf7ef;
+  --ga-warn: #b45309;
+  --ga-warn-soft: #fef4e4;
+  --ga-bad: #b91c1c;
+  --ga-bad-soft: #fdecec;
+  --ga-bad-contrast: #ffffff;
+  --ga-busy: #6d28d9;
+  --ga-busy-soft: #f1ebff;
+  --ga-task: #b45309;
+  --ga-task-soft: #fef4e4;
+  --ga-idle: #526173;
+  --ga-idle-soft: #eef2f6;
+
+  --ga-focus: #0f766e;
+  --ga-focus-ring: rgba(15, 118, 110, 0.28);
+  --ga-shadow-sm: 0 1px 2px rgba(17, 24, 28, 0.06), 0 1px 3px rgba(17, 24, 28, 0.04);
+  --ga-shadow-md: 0 8px 24px rgba(17, 24, 28, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ga-bg: #0f1417;
+    --ga-surface: #171e22;
+    --ga-surface-raised: #20292e;
+    --ga-surface-inset: #0b1013;
+    --ga-border: #2b363d;
+    --ga-border-strong: #3e4d56;
+    --ga-text: #e9eef1;
+    --ga-text-muted: #93a2ac;
+
+    --ga-accent: #2dd4bf;
+    --ga-accent-hover: #5eead4;
+    --ga-accent-active: #14b8a6;
+    --ga-accent-soft: rgba(45, 212, 191, 0.14);
+    --ga-accent-contrast: #062825;
+
+    --ga-ok: #4ade80;
+    --ga-ok-soft: rgba(74, 222, 128, 0.14);
+    --ga-warn: #fbbf24;
+    --ga-warn-soft: rgba(251, 191, 36, 0.14);
+    --ga-bad: #f87171;
+    --ga-bad-soft: rgba(248, 113, 113, 0.14);
+    --ga-bad-contrast: #2a060b;
+    --ga-busy: #c4b5fd;
+    --ga-busy-soft: rgba(196, 181, 253, 0.14);
+    --ga-task: #fbbf24;
+    --ga-task-soft: rgba(251, 191, 36, 0.14);
+    --ga-idle: #94a3b8;
+    --ga-idle-soft: rgba(148, 163, 184, 0.14);
+
+    --ga-focus: #5eead4;
+    --ga-focus-ring: rgba(94, 234, 212, 0.3);
+    --ga-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --ga-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.4);
+  }
+}

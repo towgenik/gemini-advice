@@ -1,40 +1,40 @@
 /*
  * gemini-advice side panel.
  *
- * Shared by Chrome's sidePanel and Firefox's sidebar. Dark, high-contrast
- * theme tuned for a narrow (~300-500px) panel. Layout is single-column and
- * fluid; nothing depends on inline styles or a fixed panel width.
+ * Shared by Chrome's sidePanel and Firefox's sidebar. Uses the common teal
+ * design tokens from theme.css and follows the browser light/dark theme.
+ * Layout is single-column and fluid; nothing depends on inline styles or a
+ * fixed panel width.
  */
 
 :root {
-  color-scheme: dark;
+  --bg: var(--ga-bg);
+  --surface: var(--ga-surface);
+  --surface-raised: var(--ga-surface-raised);
+  --surface-inset: var(--ga-surface-inset);
+  --border: var(--ga-border);
+  --border-strong: var(--ga-border-strong);
 
-  --bg: #0b0f14;
-  --surface: #111820;
-  --surface-raised: #18212b;
-  --surface-inset: #090d12;
-  --border: #2c3a4a;
-  --border-strong: #46586d;
+  --text: var(--ga-text);
+  --muted: var(--ga-text-muted);
 
-  --text: #e9eef5;
-  --muted: #a7b6c6;
+  --accent: var(--ga-accent);
+  --accent-soft: var(--ga-accent-soft);
+  --ok: var(--ga-ok);
+  --warn: var(--ga-warn);
+  --bad: var(--ga-bad);
+  --busy: var(--ga-busy);
+  --idle: var(--ga-idle);
+  --task: var(--ga-task);
+  --focus: var(--ga-focus);
 
-  --accent: #8ab4f8;
-  --accent-soft: #243650;
-  --ok: #5fd7a3;
-  --warn: #f4c95d;
-  --bad: #ff8a80;
-  --busy: #b9a7ff;
-  --idle: #8697a8;
-  --task: #ffb86b;
-  --focus: #a8c7ff;
-
-  --radius: 10px;
+  --radius: var(--ga-radius-md);
   --space: clamp(10px, 2.4vw, 16px);
 
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+  font-family: var(--ga-font-sans);
   font-size: 14px;
   line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
 }
 
 *,
@@ -72,13 +72,14 @@ ol {
 }
 
 h1 {
-  font-size: 1.05rem;
+  font-size: 1.08rem;
+  font-weight: 650;
   line-height: 1.25;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.005em;
 }
 
 h2 {
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -102,26 +103,32 @@ button {
 
 [data-tone="ok"] {
   --tone: var(--ok);
+  --tone-soft: var(--ga-ok-soft);
 }
 
 [data-tone="warn"] {
   --tone: var(--warn);
+  --tone-soft: var(--ga-warn-soft);
 }
 
 [data-tone="bad"] {
   --tone: var(--bad);
+  --tone-soft: var(--ga-bad-soft);
 }
 
 [data-tone="busy"] {
   --tone: var(--busy);
+  --tone-soft: var(--ga-busy-soft);
 }
 
 [data-tone="idle"] {
   --tone: var(--idle);
+  --tone-soft: var(--ga-idle-soft);
 }
 
 [data-tone="task"] {
   --tone: var(--task);
+  --tone-soft: var(--ga-task-soft);
 }
 
 /* Shell ---------------------------------------------------------------- */
@@ -129,10 +136,10 @@ button {
 .app-header {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: var(--space) var(--space) 10px;
+  gap: 4px;
+  padding: var(--space) var(--space) 12px;
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, #121a24 0%, var(--bg) 100%);
+  background: linear-gradient(180deg, var(--surface) 0%, var(--bg) 100%);
 }
 
 .title-row {
@@ -141,6 +148,27 @@ button {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.app-header p {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.brand {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+}
+
+.brand__mark {
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 7px;
+  box-shadow: var(--ga-shadow-sm);
 }
 
 .console {
@@ -167,6 +195,7 @@ button {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  box-shadow: var(--ga-shadow-sm);
 }
 
 .section-header {
@@ -207,7 +236,7 @@ button {
   margin-top: 5px;
   border-radius: 50%;
   background: var(--tone, var(--idle));
-  box-shadow: 0 0 0 3px rgb(255 255 255 / 6%);
+  box-shadow: 0 0 0 3px var(--tone-soft, var(--surface-raised));
 }
 
 .leg-body {
@@ -224,26 +253,29 @@ button {
 
 .leg-detail {
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   overflow-wrap: anywhere;
 }
 
 /* Badges --------------------------------------------------------------- */
 
 .badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: inline-block;
   max-width: 100%;
-  padding: 2px 8px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
+  min-width: 0;
+  padding: 3px 9px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: var(--ga-radius-pill);
+  background: var(--tone-soft, var(--ga-idle-soft));
   color: var(--tone, var(--muted));
-  font-size: 0.68rem;
+  font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.04em;
-  line-height: 1.5;
+  line-height: 1.4;
+  text-overflow: ellipsis;
   text-transform: uppercase;
+  vertical-align: middle;
   white-space: nowrap;
 }
 
@@ -258,11 +290,12 @@ button {
   display: inline-block;
   min-width: 1.6em;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--ga-radius-pill);
   background: var(--surface-raised);
   border: 1px solid var(--border);
   color: var(--text);
   font-size: 0.75rem;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
   text-align: center;
@@ -280,21 +313,22 @@ button {
 .button {
   min-height: 36px;
   padding: 8px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--ga-radius-sm);
   background: var(--surface-raised);
   color: var(--text);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
   transition:
     background-color 120ms ease,
     border-color 120ms ease,
+    color 120ms ease,
     transform 120ms ease;
 }
 
 .button:hover:not(:disabled) {
-  background: #223042;
+  background: var(--accent-soft);
   border-color: var(--accent);
 }
 
@@ -308,21 +342,23 @@ button {
 }
 
 .button.secondary {
+  border-color: var(--border);
   background: transparent;
 }
 
 .button.secondary:hover:not(:disabled) {
   background: var(--surface-raised);
+  border-color: var(--border-strong);
 }
 
 .button.danger {
-  background: #3a1c1f;
-  border-color: #7a3a3a;
-  color: #ffd6d2;
+  border-color: transparent;
+  background: var(--ga-bad-soft);
+  color: var(--bad);
 }
 
 .button.danger:hover:not(:disabled) {
-  background: #4a2427;
+  background: var(--ga-bad-soft);
   border-color: var(--bad);
 }
 
@@ -333,6 +369,12 @@ button {
 }
 
 .button.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.button.is-active:hover:not(:disabled) {
   background: var(--accent-soft);
   border-color: var(--accent);
 }
@@ -353,10 +395,10 @@ button {
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
-  padding: 8px;
+  padding: 9px 10px;
   background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--ga-radius-sm);
 }
 
 .job-main {
@@ -381,7 +423,7 @@ button {
 }
 
 .job-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--ga-font-mono);
   font-size: 0.76rem;
   overflow-wrap: anywhere;
 }
@@ -414,7 +456,7 @@ button {
   gap: 4px;
   min-width: 48px;
   color: var(--muted);
-  font-size: 0.62rem;
+  font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-align: center;
@@ -426,7 +468,7 @@ button {
   display: block;
   width: 100%;
   height: 4px;
-  border-radius: 999px;
+  border-radius: var(--ga-radius-pill);
   background: var(--border);
 }
 
@@ -452,8 +494,8 @@ button {
   overflow: auto;
   background: var(--surface-inset);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  border-radius: var(--ga-radius-sm);
+  font-family: var(--ga-font-mono);
   font-size: 0.78rem;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -473,16 +515,16 @@ button {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: transparent;
+  padding: 7px 9px;
+  border-radius: var(--ga-radius-sm);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   text-align: left;
 }
 
 .counts dt {
   color: var(--muted);
-  font-size: 0.66rem;
+  font-size: 0.7rem;
   font-weight: 650;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -502,13 +544,28 @@ button {
 }
 
 .small {
-  font-size: 0.78rem;
+  font-size: 0.8rem;
 }
 
 .empty {
-  padding: 2px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px 1px;
   color: var(--muted);
-  font-style: italic;
+  font-style: normal;
+  font-size: 0.82rem;
+  text-align: center;
+}
+
+.empty::before {
+  content: "";
+  display: block;
+  width: 48px;
+  height: 36px;
+  flex: none;
+  background: url("icons/empty-bridge.svg") center / contain no-repeat;
 }
 
 #task-capability[data-tone="task"] {
@@ -550,8 +607,8 @@ button {
 
 @media (prefers-contrast: more) {
   :root {
-    --border: #5b6f86;
-    --muted: #c6d3e1;
+    --border: var(--ga-border-strong);
+    --muted: var(--ga-text);
   }
 
   .card,
@@ -581,6 +638,6 @@ button {
   .stage {
     flex-basis: 42px;
     min-width: 42px;
-    font-size: 0.58rem;
+    font-size: 0.64rem;
   }
 }

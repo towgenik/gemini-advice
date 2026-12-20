@@ -4,13 +4,18 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>gemini-advice</title>
+    <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+    <link rel="stylesheet" href="theme.css">
     <link rel="stylesheet" href="popup.css">
     <script src="popup.js" defer></script>
   </head>
   <body>
     <main class="popup" aria-labelledby="popup-title">
       <header class="header">
-        <h1 id="popup-title" class="header__title">gemini-advice</h1>
+        <div class="brand">
+          <img class="brand__mark" src="icons/icon48.png" width="22" height="22" alt="">
+          <h1 id="popup-title" class="header__title">gemini-advice</h1>
+        </div>
         <span id="paused-chip" class="chip" hidden>Paused</span>
       </header>
 
@@ -34,7 +39,10 @@
           <h2 id="job-heading" class="panel__title">Active job</h2>
           <span id="queue-count" class="muted">Queue --</span>
         </div>
-        <p id="job-empty" class="muted panel__empty">No active job.</p>
+        <p id="job-empty" class="muted panel__empty">
+          <img class="empty-art" src="icons/empty-bridge.svg" width="72" height="54" alt="" aria-hidden="true">
+          <span>No active job.</span>
+        </p>
         <div id="job-detail" class="job" hidden>
           <div class="job__meta">
             <span id="job-state" class="job__state"></span>
