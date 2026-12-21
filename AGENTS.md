@@ -10,17 +10,20 @@ Research and gate-closing are recorded in [`plans/0001-gemini-advice-extension.m
 
 Deeper instructions for specific kinds of work live in `agents/skills/`. Read the matching guide before starting:
 
+- [`agents/skills/install.md`](agents/skills/install.md) - when installing or verifying gemini-advice on a user's machine; contains the single copy-paste install prompt and the human/agent handoff boundaries
 - [`agents/skills/extension-development.md`](agents/skills/extension-development.md) - before changing manifests, content scripts, browser code, the dedicated tab, or anything coupling the extension to the bridge
 - [`agents/skills/testing.md`](agents/skills/testing.md) - before changing checks, tests, or the verification harness
 
 ## Documentation Layout
 
-Four documentation trees, split by genre and audience:
+Four documentation trees, split by genre and audience, with the full index in [`docs/README.md`](docs/README.md):
 
-- `agents/skills/` - task procedure ("do this when doing X"), for anyone working on the codebase
+- `agents/skills/` - task procedure ("do this when doing X"), for anyone working on the codebase or installing for a user
 - `docs/` - reference on how the repository and extension are shaped, for anyone working on the codebase; skills link here for depth
 - `manual/` - end-user documentation for installing and using the extension, published; never codebase internals
 - `plans/` - design proposals for substantial work, copied from [`plans/0000-template.md`](plans/0000-template.md); a plan is not a spec
+
+[`README.md`](README.md) is written for humans at the top (what it is, why use it, quick start, safety, status) and ends with a compact `For agents` navigation section. Keep that split when editing it, and link to the manuals instead of duplicating them.
 
 Write a document when the thing it describes exists. Update the matching document in the same change as the behavior it covers. Keep one home for every fact and link to the canonical source (manifest template, package scripts, validator) instead of copying it.
 
@@ -28,11 +31,11 @@ Write a document when the thing it describes exists. Update the matching documen
 
 [`docs/file-layout.md`](docs/file-layout.md) is the map. The short version:
 
-- `extension/` - runtime tree: `background.js` (service worker on Chrome, event page on Firefox), shared ESM modules in `extension/lib/`, MAIN and ISOLATED content scripts in `extension/content/`, UI pages (`popup`, `sidepanel`, `options`) and icons
+- `extension/` - runtime tree: `background.js` (service worker on Chrome, event page on Firefox), shared ESM modules in `extension/lib/`, MAIN and ISOLATED content scripts in `extension/content/`, UI pages (`popup`, `sidepanel`, `options`), `theme.css` and `icons/`
 - `manifests/` - complete but un-staged MV3 templates for `chrome` and `firefox`
 - `bridge/` - native-messaging host (`native-host.mjs`), MCP stdio server (`mcp-server.mjs`), installer (`install.mjs`), plus `config.mjs`, `log.mjs`, `framing.mjs` and `protocol.mjs`
 - `skills/gemini-advice/SKILL.md` - the OpenCode skill that teaches agents when and how to use the Gemini tools
-- `scripts/` - zero-dependency staging, link checking, and structural validation
+- `scripts/` - zero-dependency setup orchestration (`setup.mjs`), staging (`stage.mjs`), structural validation (`check-scaffold.mjs`) and Markdown link checking (`check-doc-links.py`)
 - `test/` - Omarchy-style static and unit suites run by `test/all`; gated browser e2e lives in `test/extension.d/`
 
 ## Extension Contract
@@ -62,14 +65,16 @@ npm run test:static
 ./test/unit/run     # unit suite
 npm run test:unit
 npm run check       # structural validator only
+npm run check:docs  # local Markdown link checker
+npm run setup       # stage + native host + OpenCode config merge + doctor
 ```
 
 - Run the focused test file first (`bash test/static.d/<area>-test.sh` or `node --test test/unit/<area>.test.mjs`), then `./test/all` once at the end when shared files or runners changed.
 - Always write full test output to a log file and read it from there; never pipe a run through `grep`, `head`, or `tail`.
 - A test earns its place by catching a real regression. Extend the test that owns the area instead of adding a new file for a small check. No snapshots or exact-tree dumps.
-- The browser e2e harness under `test/extension.d/` is gated and not registered in `./test/all`. `node test/extension.d/harness.mjs --self-check` runs pure checks; `--mock` runs the real staged extension against a mock Gemini page in a disposable Brave Origin/Chromium profile. Do not report browser e2e as passing until `--mock` has actually run. Live `/app` smoke is separate again: manual and gated (for example `GEMINI_ADVICE_LIVE=1`) with a disposable logged-in profile and an evidence bundle.
+- The browser e2e harness under `test/extension.d/` is gated and not registered in `./test/all`. `node test/extension.d/harness.mjs --self-check` runs pure checks; `node test/extension.d/harness.mjs --mock` runs the harness-level smoke; `GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs` (or `npm run test:e2e:mock`) runs the full 31-scenario mock Gemini suite in a disposable Brave Origin/Chromium profile. Do not report browser e2e as passing until the relevant command has actually run. Live `/app` smoke is separate again: manual with a disposable logged-in profile and an evidence bundle (no built-in live gate script).
 - Verify visible changes in a disposable browser profile, never in the user's everyday profile, and never touch its session or port 9222. Put screenshots or recordings in the pull request, not the repository.
-- `scripts/stage.mjs` is opt-in for real smoke tests. Running `./test/all` must never stage the working repository, launch a browser, or write into the repository's `dist/`; tooling regression cases may invoke staging only inside scratch copies that they remove afterward.
+- `scripts/stage.mjs` is opt-in for real smoke tests. Running `./test/all` must never stage the working repository, launch a browser, or write into the repository's `dist/` or the user's real home/OpenCode config; tooling regression cases and setup tests may invoke staging/setup only inside scratch copies they remove afterward.
 
 See [`docs/testing.md`](docs/testing.md) for the suite contract.
 
@@ -86,4 +91,4 @@ See [`docs/testing.md`](docs/testing.md) for the suite contract.
 - Commits are atomic: one coherent change per commit, no unrelated work mixed in.
 - Use succinct imperative subjects; Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, `test:`, `chore:`) are fine.
 - Record user-visible changes under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md).
-- Version lives in `package.json` and in both manifest templates, kept equal by the structural validator. Bump all three together until a single-source build exists.
+- Version lives in `package.json` and in both manifest templates, kept equal by the structural validator; the same version string is also embedded in `extension/background.js`, `extension/lib/bridge.js` and `bridge/mcp-server.mjs`. Bump all of them together until a single-source build exists.

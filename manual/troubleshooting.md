@@ -1,18 +1,22 @@
 # Troubleshooting
 
-Work from the top: check the bridge, then the extension, then Gemini itself. The Options page (Refresh status / Refresh diagnostics) and the toolbar popup show the same state in a friendlier form than an agent's error.
+Work from the top: check the bridge, then the extension, then Gemini itself. The Options page (Refresh status / Refresh diagnostics) and the toolbar popup show the same state in a friendlier form than an agent's error. Other chapters: [Manual](README.md), [Install](install.md), [Usage](usage.md).
 
 ## First checks
 
 ```bash
-cd /home/user/src/gemini-advice
-node bridge/install.mjs doctor
+cd /path/to/gemini-advice
+npm run doctor
+# or: node bridge/install.mjs doctor
+# Chrome: npm run doctor -- --browser chrome
+# Firefox: npm run doctor -- --browser firefox
 ```
 
-Then:
+Re-running `npm run setup` repairs the staged extension, native host, runtime token and OpenCode MCP entry in one idempotent pass (add `--browser chrome` or `--browser firefox` if you installed for that browser). Then:
 
 - Popup badges: **Bridge on** means the local bridge is connected; **Gemini tab** means at least one owned Gemini tab is attached (hover for the owned tab-pool count); **Gemini ready** means Gemini is signed in and usable.
 - Options → Diagnostics: bridge state, extension ID, version, native host path, active jobs (with running/max, long-lane cap, queued jobs and pool tab count) and last error.
+- `opencode mcp list` should show `gemini connected` once OpenCode has started the MCP server.
 - `gemini_status` with `action: "health"` from an agent gives the same picture in text (including active-job count/limit, queue length and pool tabs).
 
 ## The native host is not found
@@ -27,11 +31,11 @@ The host manifest must be at:
 
 Checks:
 
-1. Run `node bridge/install.mjs doctor` and fix every `issue` line by re-running `node bridge/install.mjs install`.
+1. Run the doctor command for your browser and runtime directory (for example `npm run doctor`, `npm run doctor -- --browser chrome`, or add `--runtime-dir <path>`) and fix every `issue` line by re-running `node bridge/install.mjs install` with the same flags.
 2. Make sure the browser and the install command see the same `HOME` and `XDG_CONFIG_HOME`. A browser started by a desktop launcher can have a different environment than your terminal; if they differ, install from the same environment or restart the browser from that shell.
 3. Compare the extension ID on `brave://extensions` with `node bridge/install.mjs print-id`. If they differ, you loaded a copy without the manifest's pinned key: load `dist/chrome` again, or reinstall with `--extension-id <id>`.
-4. If the repository moved, re-run the install command: the launcher contains absolute paths.
-5. If you rebooted or logged out, re-run the install command: the default runtime directory under `/run` is cleared.
+4. If the repository moved, re-run `npm run setup` with the same flags (or `node bridge/install.mjs install` with the same `--browser` and `--runtime-dir`): the launcher contains absolute paths.
+5. If you rebooted or logged out, re-run `npm run setup` with the same flags (or `node bridge/install.mjs install --browser ... --runtime-dir ...`): the default runtime directory under `/run` is cleared and a bare command may target a different browser or path.
 6. If `XDG_RUNTIME_DIR` is unset (unusual), pass an explicit `--runtime-dir` to the install command and set the same path as `GEMINI_ADVICE_RUNTIME_DIR` in the MCP server's environment.
 
 ## The extension is not connected
@@ -62,7 +66,7 @@ A timeout is a bounded result, not a hang.
 - `timeout` (error): the transport deadline expired or the turn stalled. The job may still be running server-side; do not resend. If you have a `job_id`, make at most one `gemini_result` call with an explicit `wait_s`, then continue locally.
 - `state: "partial"` or `timed_out`: the answer is incomplete. Read what is there and collect more with `gemini_result` and `next_offset` if needed.
 - `state: "ambiguous"` or flag `ambiguous_submit`: the prompt may or may not have been sent. Never resend automatically; check the Gemini conversation first.
-- Default soft waits cover normal chat latency (30 s for asks, replies, tasks and approvals, 5 s with `detach`, 20 s for `gemini_result`, 5 s for `gemini_status`, with a 3 s minimum floor). The MCP soft timer fires at `wait_s` itself with no extra 2 s grace; only the separate transport deadline keeps a safety grace. Live logged-in Pro Temporary Chat baseline (6 samples): median first text 3.95 s, footer 7.18 s, settled 8.38 s, max settled 17.08 s.
+- Default soft waits cover normal chat latency (30 s for asks, replies, tasks and approvals, 5 s with `detach` for ask/reply/task only, 20 s for `gemini_result`, and a 5 s transport deadline for `gemini_status` with no `wait_s` parameter, plus a 3 s minimum floor). The MCP soft timer fires at `wait_s` itself with no extra 2 s grace; only the separate transport deadline keeps a safety grace. Live logged-in Pro Temporary Chat baseline (6 samples): median first text 3.95 s, footer 7.18 s, settled 8.38 s, max settled 17.08 s.
 - Completion acceptance adds a 250 ms visible-foreground settle window by default (Options range 50-3000 ms); hidden/background tabs keep 3000 ms for safety. A separate 5-prompt live study measured 0 ms answer-text lag after Gemini's complete footer/toolbar, so the visible default was lowered from 1200 ms.
 - For long Deep Research or Tasks runs, raise `timeout.execution` in the OpenCode MCP config (for example `1800000`) and pass a larger `wait_s`.
 - For ordinary asks, pass a larger `wait_s`; Options → Default wait timeout is the Chat job ceiling and the extension fallback when the bridge sends no deadline.
@@ -83,7 +87,7 @@ The extension never signs in for you and never solves a CAPTCHA, and it does not
 
 - Concurrency is bounded by default: up to 3 active jobs across up to 3 owned tabs (Options → Max concurrent jobs), one long-running Deep Research/Tasks lane of 1, one active turn per conversation, and one media capture at a time. A live 3-tab trial showed near-single-request latency (TTFT 4.09-4.64 s each; all done 7.38 s versus about 21.5 s serialized), but 3 is the tested ceiling.
 - `rate_limited`: stop dispatching, pause the queue if needed, and wait before asking again; do not retry in a storm. `busy` can mean the host in-flight caps (8 total, 6 per client, 2 control-reserved slots), the MCP pending-call cap (32), a duplicate prompt, or one active turn in that conversation; wait for a job to finish or cancel one, and use `gemini_status`/`gemini_result` for control calls since they have reserved host slots.
-- One ask in flight per conversation; a duplicate returns `deduped`. Parallel asks must target separate new conversations.
+- One ask in flight per conversation; a duplicate returns a typed `busy` error with `detail.job_id` and `detail.deduped: true`. Parallel asks must target separate new conversations.
 - A stuck job: popup → **Cancel** for the oldest active job, the side panel → **Cancel** on that job card (or cancel queued jobs individually), or **Stop all**, then start a fresh ask.
 - `requires_action`: a Task or Deep Research plan needs approval. Call `gemini_approve` with the result's `job_id` (`action: "approve"` or `"reject"`); it reattaches to the conversation, clicks the page control once and never resends the prompt. If approval keeps failing, resolve it in the Gemini UI or cancel the job, then reconcile with `gemini_result`.
 - A conversation Gemini no longer has: `conversation_not_found`; start a new ask instead of replying.
@@ -112,19 +116,31 @@ node bridge/install.mjs install --browser firefox
 
 Then load `dist/firefox/manifest.json` from `about:debugging#/runtime/this-firefox` with **Load Temporary Add-on**. The host manifest lives in `~/.mozilla/native-messaging-hosts/`. The Gecko ID is a development placeholder, so the add-on cannot be signed until it is replaced. If the sidebar does not appear, open it from Firefox's sidebar menu; if the bridge does not connect, run the doctor command with `--browser firefox`.
 
+## OpenCode does not list the gemini tools
+
+Symptoms: no `gemini_*` tools in a fresh OpenCode session, or `opencode mcp list` does not show `gemini connected`.
+
+1. Check the config shape: OpenCode v2 uses `mcp.servers.gemini` with an object `timeout` (see [Install](install.md#4-register-the-mcp-server-in-opencode)); a legacy config may keep `mcp.gemini` directly under `mcp`. `npm run setup` writes the matching shape automatically and keeps a backup.
+2. Run `opencode mcp list` once. If the config is right but the server is not listed yet, restart OpenCode so it reloads the MCP configuration.
+3. If `npm run setup` failed on the OpenCode config, it refuses symlinks and invalid JSON rather than overwriting them. Fix the JSON or symlink, or run `npm run setup -- --no-opencode` and merge the printed `mcp.servers.gemini` entry by hand (or `mcp.gemini` for a legacy top-level shape); your previous file was not modified.
+4. Make sure `timeout` is an object, not a number, and that the `command` points to this checkout's `bridge/mcp-server.mjs` with an absolute Node path if `node` is not on OpenCode's PATH.
+5. If OpenCode still reports the server as failed, check OpenCode's own logs; the MCP server logs metadata-only errors to stderr.
+
+## Setup failed partway
+
+`npm run setup` runs staging, host installation, OpenCode config merge and doctor in order. It validates an existing OpenCode config before staging or installing host files, so invalid JSON or a symlinked config fails without changing anything. If a later step fails, fix the reported path, JSON syntax, symlink or permission and re-run `npm run setup` with the same flags; every step is idempotent. A failed native host install rolls back its own partial files. If you need to skip OpenCode config entirely, pass `--no-opencode`.
+
 ## Diagnostics and logs
 
 - Options → **Refresh diagnostics** shows a sanitized summary: bridge, extension ID, version, native host path, active jobs (total, running/max, long-lane cap, queued, pool tabs), last error.
-- The bridge log, when present, is at `~/.local/state/gemini-advice/bridge.log` (under `$XDG_STATE_HOME` when set). It contains IDs, stages, durations and error codes, not prompts or answers.
-- For more detail, start OpenCode with `GEMINI_ADVICE_DEBUG=1` in the MCP server's environment.
+- The bridge and MCP server log metadata-only lines to stderr (IDs, stages, durations and fixed error codes; never prompts, answers or the token). There is no bridge log file by default: inspect OpenCode's MCP/extension logs, or start OpenCode with `GEMINI_ADVICE_DEBUG=1` in the MCP server's environment for more detail. For the browser side, inspect the service worker console on `brave://extensions` (Inspect views → service worker).
 
 ## Reinstall from scratch
 
 ```bash
-cd /home/user/src/gemini-advice
-node bridge/install.mjs uninstall
-npm run stage -- chrome
-node bridge/install.mjs install
+cd /path/to/gemini-advice
+npm run setup -- --browser brave
+# For Chrome or a custom runtime, reuse the flags from your original install.
 ```
 
 Then reload the extension on `brave://extensions`, restart OpenCode, and open Gemini once to sign in.
@@ -133,5 +149,5 @@ Then reload the extension on `brave://extensions`, restart OpenCode, and open Ge
 
 1. Remove the Gemini server from the OpenCode config; restart OpenCode.
 2. Remove the extension from `brave://extensions`.
-3. Run `node bridge/install.mjs uninstall` (add `--browser chrome` or `--browser firefox` if you installed those too).
+3. Run `npm run uninstall-host` (or `node bridge/install.mjs uninstall`; add `--browser chrome` or `--browser firefox`, and `--runtime-dir <path>` if you used a custom runtime).
 4. Optionally delete `dist/`.

@@ -355,15 +355,18 @@ function expectedHostManifest(paths, extensionId) {
 function mcpSnippet(paths) {
   return {
     mcp: {
-      gemini: {
-        type: "local",
-        command: [process.execPath, MCP_SERVER_PATH],
-        environment: {
-          GEMINI_ADVICE_RUNTIME_DIR: paths.runtimeDir,
+      servers: {
+        gemini: {
+          type: "local",
+          command: [process.execPath, MCP_SERVER_PATH],
+          cwd: ROOT,
+          environment: {
+            GEMINI_ADVICE_RUNTIME_DIR: paths.runtimeDir,
+          },
+          timeout: { execution: 900000 },
+          pool: true,
+          codemode: true,
         },
-        timeout: { execution: 900000 },
-        pool: true,
-        codemode: true,
       },
     },
   };

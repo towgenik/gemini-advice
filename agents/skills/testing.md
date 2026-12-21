@@ -20,8 +20,8 @@ Read this before changing checks, tests or the verification harness. The suite m
 | --- | --- | --- | --- |
 | Static | `test/static` (`test/static.d/*-test.sh`) | yes | no |
 | Unit | `test/unit/run` (`test/unit/*.test.mjs`) | yes | no |
-| Extension e2e | `test/extension.d/harness.mjs` | no, explicitly gated | yes, disposable only |
-| Live smoke | manual, `GEMINI_ADVICE_LIVE=1` | no | yes, logged-in disposable profile |
+| Extension e2e | `test/extension.d/e2e-mock.test.mjs` (and `harness.mjs` for self-check/smoke) | no, explicitly gated | yes, disposable only |
+| Live smoke | manual only (disposable logged-in profile) | no | yes, logged-in disposable profile |
 
 ### Static suite
 
@@ -53,11 +53,11 @@ Browser end-to-end tests live in `test/extension.d/` and are deliberately not re
 - **One browser:** the harness takes an exclusive lock with stale-pid reclaim; a second concurrent run fails fast with `busy`. No parallel browser fleet on this machine.
 - **Never:** touch the user's everyday Brave Origin profile or an existing browser session, use port 9222, stage into the repository's `dist/`, or commit a profile or staged build.
 - Headless by default; headful runs need a real X/Wayland session and are only for debugging. Firefox cannot be driven by this harness (no CDP).
-- The mock proves wiring, isolation and content-script injection. It cannot prove real selectors, streaming, login or Deep Research behavior; those need richer fixtures or the gated live smoke. Do not report e2e as passing until the command actually ran.
+- The mock proves wiring, isolation and content-script injection. It cannot prove real selectors, streaming, login or Deep Research behavior; those need richer fixtures or gated live smoke. The richer suite is `GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs` (or `npm run test:e2e:mock`, 31 scenarios). Do not report e2e as passing until the command actually ran.
 
 ### Live smoke
 
-Driving the real Gemini `/app` is manual and gated (for example `GEMINI_ADVICE_LIVE=1`) with a disposable logged-in profile and no CI. Use Temporary Chat where possible, keep one browser, and use one tab for single-flow checks or up to 3 dedicated tabs only for explicit parallel trials; close them afterward. Record an evidence bundle with commands, timestamps, editor variant and transport, confirm cleanup, and set no fake pass thresholds. Live browser-session latency baselines so far: 6 Temporary Chat samples with median first text 3.95 s, footer 7.18 s, settled 8.38 s, max 17.08 s; 5 foreground prompts with 0 ms post-footer answer-text lag (250 ms visible settle recommended); 3 parallel tabs with TTFT 4.09-4.64 s and all stop-gone 7.38 s versus about 21.5 s serialized. Hidden/background tabs can defer DOM completion markers until woken and keep a 3000 ms settle; the extension itself has not yet been installed end-to-end against a logged-in account. If `shellcheck` is absent locally the shell test skips with an explicit reason; do not report that check as executed.
+Driving the real Gemini `/app` is manual (no built-in live gate script and no CI) with a disposable logged-in profile. Use Temporary Chat where possible, keep one browser, and use one tab for single-flow checks or up to 3 dedicated tabs only for explicit parallel trials; close them afterward. Record an evidence bundle with commands, timestamps, editor variant and transport, confirm cleanup, and set no fake pass thresholds. Live browser-session latency baselines so far: 6 Temporary Chat samples with median first text 3.95 s, footer 7.18 s, settled 8.38 s, max 17.08 s; 5 foreground prompts with 0 ms post-footer answer-text lag (250 ms visible settle recommended); 3 parallel tabs with TTFT 4.09-4.64 s and all stop-gone 7.38 s versus about 21.5 s serialized; tuned P6 3-tab run all settled in 4.80 s versus 13.79 s theoretical serial (about 2.87x). Hidden/background tabs can defer DOM completion markers until woken and keep a 3000 ms settle. A manual live install in Brave Origin verified the installed extension end-to-end with `gemini_ask`, `gemini_reply`, `gemini_task` and health against a signed-in account; automated e2e still uses the mock Gemini page. If `shellcheck` is absent locally the shell test skips with an explicit reason; do not report that check as executed.
 
 ## Non-cheating rules
 

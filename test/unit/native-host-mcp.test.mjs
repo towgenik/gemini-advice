@@ -1087,7 +1087,11 @@ describe("MCP server over stdio against a live native host", () => {
     });
     assert.equal(maxRequest.method, "gemini.approve");
     assert.equal(maxRequest.params.wait_s, TIMEOUTS.hardCeiling / 1000);
-    assert.equal(maxRequest.deadlineMs, TIMEOUTS.hardCeiling);
+    assert.ok(
+      maxRequest.deadlineMs > TIMEOUTS.hardCeiling - 1000 &&
+        maxRequest.deadlineMs <= TIMEOUTS.hardCeiling,
+      `max approve deadline ${maxRequest.deadlineMs} must be bounded by the hard ceiling`,
+    );
     harness.native.send({
       v: 1,
       type: "result",

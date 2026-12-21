@@ -7,6 +7,10 @@ description: Consult the Gemini web app through the gemini_* MCP tools (gemini_a
 
 Use Gemini as an advisory peer: a second opinion, a research assistant with Google Search grounding, a long-form drafter, a document reader, or a VM-backed task runner. It never has authority over the repository, the machine, or the plan. You decide, you verify, you execute.
 
+## Setup once
+
+If the `gemini_*` tools are not available yet, install the repository with `npm run setup` from the checkout (it stages the extension, installs the native host, merges the OpenCode MCP entry with a backup, and runs doctor). The human walkthrough is [manual/install.md](../../manual/install.md); the single-prompt agent procedure and human/agent handoff are in [agents/skills/install.md](../../agents/skills/install.md); transport and config reference are in [docs/bridge.md](../../docs/bridge.md). Loading the unpacked extension in the browser and signing in to Gemini (including any consent or CAPTCHA) are human steps; never ask for or handle credentials or cookies. After a restart, check health once with `gemini_status` `action: "health"` and expect `bridge: connected`.
+
 ## When to use it
 
 Use it only when local evidence is not enough: the repo, tests, docs, and your own reasoning leave a real gap, a design trade-off needs an independent view, current web facts need citations, a large document needs reading, or a task needs server-side computation/VM execution.
@@ -42,14 +46,14 @@ Notes:
 - `max_chars` is a byte budget for the preview despite its name: 1-32768, default 8192. When the preview is truncated, page the rest with `offset`/`next_offset` on `gemini_result`.
 - `gemini_status` is a short bounded control call and `gemini_result` is a bounded wait plus paging; neither is a poller.
 - `gemini_approve` resolves a `requires_action` result: pass its `job_id`, `action:"approve"` to click Start research / approve once, or `action:"reject"` to cancel the plan. It reattaches to the conversation and never resends the prompt; on expiry collect with `gemini_result`.
-- A duplicate in-flight ask returns `flags:["deduped"]`; do not resend.
+- A duplicate in-flight ask returns a typed `busy` error with `detail.job_id` and `detail.deduped: true`; do not resend it. Use the reported `job_id` with `gemini_result` if you need the answer.
 - `gemini_reply` fails with `conversation_not_found` instead of silently starting a new conversation.
 
 ### Attachments and Gemini tool labels
 
 - `files` is an array of inline records: `{name, mime, dataBase64}`, where `dataBase64` is standard base64 of the file bytes (the historical `data_base64` spelling is accepted as an alias). `gemini_ask`, `gemini_reply` and `gemini_task` accept it.
-- Caps: at most 10 files and 4 MiB of base64 in total per call. Chunked upload is not implemented, so larger inputs fail with `attachment_too_large`; unsupported types fail with `attachment_unsupported`. Use a safe basename and a real MIME type.
-- `tools` (`gemini_ask` only) is an array of Gemini tool labels, at most 8 labels of 64 characters each, for example `["Search Google"]`, `["Deep research"]`, `["Create image"]`, `["Create video"]`, `["Create music"]`, `["Canvas"]`. Pass the exact UI label; the driver resolves it through the Tools menu (live layout nests Deep research under `More tools`; Canvas and Search Google are top-level, and both nestings are supported), clicks the item, verifies its chip or a positively checked menu state, and fails closed with `tool_unavailable` (surfaced as `bad_request`) if a label cannot be activated. It never sends without every requested tool. Deep research needs a normal New Chat: in Temporary Chat the driver leaves Temporary Chat for a fresh normal conversation first (saved to history) or fails with `temporary_chat_requires_new_chat`.
+- Caps: at most 10 files and 4 MiB of base64 in total per call. Malformed records or too many files fail with `bad_request`; a size/base64 overflow fails with `attachment_too_large`; unsupported types fail with `attachment_unsupported`. Chunked upload is not implemented, so larger inputs fail instead of silently truncating. Use a safe basename and a real MIME type.
+- `tools` (`gemini_ask` only) is an array of Gemini tool labels, at most 8 labels of 64 characters each, for example `["Search Google"]`, `["Deep research"]`, `["Create image"]`, `["Create video"]`, `["Create music"]`, `["Canvas"]`. Pass the exact UI label; the driver resolves it through the Tools menu (live layout nests Deep research under `More tools`; Canvas and Search Google are top-level, and both nestings are supported), clicks the item, verifies its chip or a positively checked menu state, and fails closed with `tool_unavailable` (surfaced as `bad_request`) if a label cannot be activated. It never sends without every requested tool. Deep research needs a normal New Chat: in Temporary Chat the driver leaves Temporary Chat for a fresh normal conversation first (saved to history) or fails closed with `bad_request`.
 - Tasks is a surface, not a tool label: use `gemini_task` or `surface:"task"`.
 
 ### Bounded waits: never loop
@@ -80,7 +84,7 @@ Keep one ask in flight per conversation: parallel asks in the same conversation 
 
 - Chat is the fast default for advice, critique, drafting, Search grounding, Deep Research and media: the ordinary Gemini composer and response path with modes, tools and file input.
 - Task is a composer mode, not a separate page: server-side VM/agent execution for computation and multi-step work. It is slower, has a reduced tool set, and may ask for approval (`requires_action`, `approval_required`) or park. Use `gemini_approve` with the result's `job_id` to approve or reject; nothing is auto-approved, and approval never resends the prompt.
-- Temporary Chat leaves no history and is fine for chat, image and file prompts. Deep Research and Tasks may require a normal New Chat, which keeps history on the account: for Deep Research the driver leaves Temporary Chat itself when it can (flagged in the result), otherwise it fails with `temporary_chat_requires_new_chat`. A `reply` is never moved out of its conversation.
+- Temporary Chat leaves no history and is fine for chat, image and file prompts. Deep Research may require a normal New Chat, which keeps history on the account: the driver leaves Temporary Chat itself when it can (flagged in the result), otherwise it fails closed with `bad_request`. Tasks in Temporary Chat are rejected. A `reply` is never moved out of its conversation.
 - Deep Research and Tasks continue server-side even if the tab closes: expect `parked`/`requires_action` and reconcile through `gemini_status`/`gemini_result` rather than resubmitting.
 
 Mode notes:
@@ -140,7 +144,7 @@ Typed error codes: `bridge_down`, `extension_disconnected`, `extension_state_los
 
 ## Practical MCP config
 
-Register the local MCP server in the OpenCode config. The command runs the bridge's stdio proxy; `pool` and `codemode` match the intended deployment, and `timeout` must be the object form, because a scalar can silently shorten execution:
+`npm run setup` writes this entry automatically (with a backup and explicit runtime environment); to edit by hand, register the local MCP server in the OpenCode config:
 
 ```json
 {
@@ -148,8 +152,9 @@ Register the local MCP server in the OpenCode config. The command runs the bridg
     "servers": {
       "gemini": {
         "type": "local",
-        "command": ["node", "bridge/mcp-server.mjs"],
-        "cwd": "/home/user/src/gemini-advice",
+        "command": ["/absolute/path/to/node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
+        "cwd": "/path/to/gemini-advice",
+        "environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/run/user/1000/gemini-advice" },
         "pool": true,
         "codemode": true,
         "timeout": { "execution": 900000 }
@@ -159,8 +164,8 @@ Register the local MCP server in the OpenCode config. The command runs the bridg
 }
 ```
 
-- 900000 ms (15 min) covers normal asks. Deep Research and Tasks can run much longer: raise `execution` to 1800000 or more for those sessions (the platform's default hard limit is 12 h).
-- If the bridge was installed with a non-default runtime directory, add `"environment": { "GEMINI_ADVICE_RUNTIME_DIR": "<that path>" }`.
+- `timeout` must be the object form, because a scalar can silently shorten execution. 900000 ms (15 min) covers normal asks. Deep Research and Tasks can run much longer: raise `execution` to 1800000 or more for those sessions (the platform's default hard limit is 12 h).
+- `environment.GEMINI_ADVICE_RUNTIME_DIR` must match the runtime directory printed by `node bridge/install.mjs doctor`; omit it only when OpenCode sees the same `$XDG_RUNTIME_DIR`.
 - In Code Mode, call `tools.gemini.ask(...)`, `tools.gemini.reply(...)`, `tools.gemini.task(...)`, `tools.gemini.approve(...)`, `tools.gemini.status(...)`, `tools.gemini.result(...)`.
 
 ### AGENTS.md block

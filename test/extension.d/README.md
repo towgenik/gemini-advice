@@ -1,10 +1,10 @@
 # Extension e2e harness
 
-[`harness.mjs`](harness.mjs) is the zero-dependency Node ESM harness for browser-level extension tests, the future `test/extension` suite described in [docs/testing.md](../../docs/testing.md). It stages the extension with [scripts/stage.mjs](../../scripts/stage.mjs), launches a disposable headless Brave/Chromium, speaks CDP over the Node global WebSocket, and removes every process, profile and scratch directory it creates. It is not registered in `./test/all` yet: this change adds the harness, not a browser test runner.
+[`harness.mjs`](harness.mjs) is the zero-dependency Node ESM harness for browser-level extension tests, alongside the gated suite [`e2e-mock.test.mjs`](e2e-mock.test.mjs) and the richer Gemini-shaped fixture [`mock-gemini.mjs`](mock-gemini.mjs). It stages the extension with [scripts/stage.mjs](../../scripts/stage.mjs), launches a disposable headless Brave/Chromium, speaks CDP over the Node global WebSocket, and removes every process, profile and scratch directory it creates. It is deliberately not registered in `./test/all`; run it explicitly.
 
 ## Requirements
 
-- Node >= 22 for the global `WebSocket`. The repository `engines` field allows 20, but this harness checks for WebSocket and fails with `unsupported_node` instead of guessing.
+- Node >= 22 for the global `WebSocket`. The repository's runtime `engines` field allows Node 20, but this harness checks for WebSocket and fails with `unsupported_node` instead of guessing.
 - A Chromium-family browser >= 148: Brave Origin, Brave, Chromium or Chrome. Firefox is not supported because it has no CDP endpoint.
 - Linux. Process-group cleanup and the scratch layout assume POSIX.
 
@@ -14,15 +14,18 @@
 node --check test/extension.d/harness.mjs
 node test/extension.d/harness.mjs --self-check
 node test/extension.d/harness.mjs --mock
+GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs
+npm run test:e2e:mock
 node test/extension.d/harness.mjs --mock --browser /opt/brave-origin-bin/brave
 node test/extension.d/harness.mjs --mock --keep-scratch --timeout 180000
 ```
 
 - `--self-check` runs pure checks only: extension id derivation, `DevToolsActivePort` parsing, port 9222 refusal, argv isolation, scratch path guards, browser environment isolation, service-worker target matching, CDP command/event correlation over an in-process socket, and mock markup markers. It never launches a browser.
-- `--mock` runs `runMockE2E`: the real staged extension in a disposable browser against the mock Gemini page.
+- `--mock` runs the harness-level `runMockE2E` smoke: the real staged extension in a disposable browser against the basic mock Gemini page, checking wiring and isolation.
+- `GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs` runs the full 31-scenario extension e2e against the richer mock Gemini page (streaming completion, soft-wait continuation, tools and Temporary Chat, approvals, media capture, settle overrides, concurrent pool/queue/long-lane scheduling). It is gated on purpose so `./test/all` stays browser-free. Set `GEMINI_ADVICE_E2E=1`; use `GEMINI_ADVICE_BROWSER=/path/to/browser` to override browser discovery. Expect roughly 75 seconds and one disposable headless browser; all scratch and browser processes are removed afterward.
 - `--browser <path>` overrides browser discovery; `--keep-scratch` keeps the scratch directory for debugging (the browser is still killed); `--timeout <ms>` bounds the whole mock run.
 
-Status: the harness in this change was syntax-checked with `node --check` and exercised with `--self-check`. The browser path (`--mock`) has not been executed yet because the extension runtime is still landing. Do not report browser e2e as passing until `--mock` has actually run.
+Live `/app` smoke against a logged-in Gemini account is manual and separate (no built-in gate script and no CI) with a disposable logged-in profile; see [docs/testing.md](../../docs/testing.md#browser-verification).
 
 ## Safety and isolation
 
@@ -55,20 +58,9 @@ try {
 - `sendMessage(message, { tabId, tabUrlPrefix })` runs `chrome.runtime.sendMessage` in the service worker, or `chrome.tabs.sendMessage` when a tab is selected. It rejects when nothing listens.
 - `runMockE2E(options)` returns a report `{ ok, checks, browser, extensionId, debugPort, scratchDir, durationMs }`. Failed checks are collected in the report instead of thrown, so one run reports everything; `ok` requires at least one pass and no failure.
 
-## What `runMockE2E` checks
-
-The extension and the browser are real; only the Gemini page is mocked.
-
-- Pass: the service worker target exists; the CDP port is ephemeral and not 9222; the staged manifest is MV3; content scripts declare MAIN and ISOLATED worlds and match only `https://gemini.google.com/*`; the mock document loads at the real Gemini origin through CDP Fetch interception; the extension's ISOLATED-world execution context exists, attributed by world name or extension id.
-- Skip: MAIN-world attribution until `gemini-main.js` exposes an observable marker (add `pageProbes` to check it), and the runtime message round-trip unless `messageProbe` is configured.
-- A missing browser or a Node without WebSocket is a skip, never a pass; an all-skip report has `ok: false`.
-
-`MOCK_GEMINI_HTML` is deliberately Gemini-shaped but small: `rich-textarea`/`.ql-editor`, `user-query`, `model-response` and `.response-footer.complete`. `startMockServer` serves it on loopback, and `runMockE2E` proxies it into the intercepted Gemini origin so content scripts actually match. Extend a run with `pageProbes: [{ name, expression, expected }]` and `messageProbe: { message, tabUrlPrefix }`.
-
 ## Limits
 
 - Headless by default; headful runs need a real X/Wayland session and are only for debugging.
 - One browser per machine because of the lock; no parallel browser fleet.
 - Firefox cannot be driven by this harness.
-- The service worker normally starts when the extension loads. If it does not, `waitForServiceWorker` best-effort opens `popup.html` and sends a wake message after `nudgeAfterMs`; that nudge only works once the extension registers a message listener.
-- The mock page is not Gemini. It proves wiring, isolation and content-script injection; it cannot prove selectors, the completion predicate, streaming, login or Deep Research behavior. Those need richer fixtures or the gated live tests from [plans/0001-gemini-advice-extension.md](../../plans/0001-gemini-advice-extension.md).
+- The mock page is not Gemini. The e2e suite proves wiring, isolation, selectors, completion, streaming, tools, approvals, media capture and concurrency against Gemini-shaped fixtures; it cannot prove live account behavior. Use the manual live smoke path in [docs/testing.md](../../docs/testing.md) for real `/app` verification, and keep it separate from CI.

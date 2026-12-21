@@ -368,7 +368,7 @@ const RESULT_WAIT_S_PROPERTY = Object.freeze({
   minimum: 0,
   maximum: RESULT_WAIT_MAX_MS / 1000,
   description:
-    "Soft wait bound in seconds, 0-180 (default 20). On expiry you get a live handle with state generating (or the current attention state), soft_wait and wait_timeout flags, and job_id; page or collect later with offset/next_offset - do not poll.",
+    "Soft wait bound in seconds, 0-180 (default 20). On expiry you get a minimal live handle with state generating, soft_wait and wait_timeout flags, and the job_id (not the partial answer); page or collect later with offset/next_offset - do not poll.",
 });
 
 const APPROVE_WAIT_S_PROPERTY = Object.freeze({

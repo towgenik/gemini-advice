@@ -18,3 +18,9 @@ if output=$(node --check "$ROOT/scripts/stage.mjs" 2>&1); then
 else
   fail "staging script parses" "$output"
 fi
+
+if output=$(node --check "$ROOT/scripts/setup.mjs" 2>&1); then
+  pass "setup script parses without being run"
+else
+  fail "setup script parses" "$output"
+fi

@@ -1,35 +1,37 @@
 # File layout
 
-How `gemini-advice/` is organized. The layout follows Omarchy's split between instructions, reference docs, end-user manual, plans, source, automation, and tests.
+How `gemini-advice/` is organized. The layout follows Omarchy's split between instructions, reference docs, end-user manual, plans, source, automation, and tests. Start at the [documentation map](README.md) for the canonical document per topic.
 
 ## Top-level map
 
 | Path | Responsibility |
 | --- | --- |
-| `AGENTS.md`, `CLAUDE.md` | Canonical agent contract; `CLAUDE.md` is only `@AGENTS.md` |
-| `agents/skills/` | Task procedures read before working in an area |
-| `docs/` | Reference on repository shape, the extension contract, the bridge, and testing |
-| `manual/` | End-user manual, authoritative for installing and using the extension |
-| `plans/` | Substantial design proposals, copied from `plans/0000-template.md` |
-| `manifests/` | Un-staged MV3 manifest templates, one per browser target |
-| `extension/` | Extension runtime: background entry, shared modules, content scripts, UI pages, icons |
-| `bridge/` | Node bridge: native-messaging host, MCP stdio server, installer, config, logging |
-| `skills/` | OpenCode skill that teaches agents to use the Gemini MCP tools |
-| `scripts/` | Zero-dependency structural validation, link-checking, and staging automation |
-| `test/` | Static checks and Node unit tests run by `test/all`; gated browser e2e lives separately |
-| `.github/` | CI and pull-request template |
+| [README.md](../README.md) | Human quick start, value proposition, safety summary and project status; the bottom section is the navigation map for agents. |
+| [AGENTS.md](../AGENTS.md), [CLAUDE.md](../CLAUDE.md) | Canonical agent contract; `CLAUDE.md` is only `@AGENTS.md` |
+| [agents/skills/](../agents/skills/) | Task procedures read before working in an area: [install](../agents/skills/install.md), [extension development](../agents/skills/extension-development.md), [testing](../agents/skills/testing.md) |
+| [docs/](README.md) | Reference on repository shape, extension contract, bridge and testing; index at [docs/README.md](README.md) |
+| [manual/](../manual/README.md) | End-user manual: [install](../manual/install.md), [usage](../manual/usage.md), [troubleshooting](../manual/troubleshooting.md), [FAQ](../manual/faq.md) |
+| [plans/](../plans/0000-template.md) | Substantial design proposals, copied from [plans/0000-template.md](../plans/0000-template.md), plus swarm/build ledgers |
+| [manifests/](../manifests/chrome.json) | Un-staged MV3 manifest templates, one per browser target |
+| [extension/](../extension) | Extension runtime: background entry, shared modules, content scripts, UI pages, theme, icons |
+| [bridge/](../bridge) | Node bridge: native-messaging host, MCP stdio server, installer, config, logging |
+| [scripts/](../scripts) | Zero-dependency setup orchestration, structural validation, link-checking and staging automation |
+| [skills/](../skills/gemini-advice/SKILL.md) | OpenCode skill that teaches agents to use the Gemini MCP tools |
+| [test/](../test/all) | Static checks and Node unit tests run by `test/all`; gated browser e2e lives in `test/extension.d/` |
+| [.github/workflows/test.yml](../.github/workflows/test.yml) | CI: installs ShellCheck and Node.js 22, then runs `./test/all` |
+| [package.json](../package.json), [CHANGELOG.md](../CHANGELOG.md) | npm scripts/version and notable changes under `[Unreleased]` |
 
 ## Extension and staging flow
 
 `extension/` contains the runtime tree and no `manifest.json`. Browsers load a directory containing both runtime files and a manifest, so keeping manifests under `manifests/` means nothing at rest is accidentally loadable and the browser differences stay explicit.
 
-`npm run stage` combines `extension/` with a manifest template for each selected browser (`all` by default):
+`npm run setup` (via [`scripts/setup.mjs`](../scripts/setup.mjs)) orchestrates staging, native host installation, OpenCode config merge and doctor. `npm run stage` combines `extension/` with a manifest template for each selected browser (`all` by default):
 
 ```text
 manifests/<browser>.json + extension/**  ->  dist/<browser>/manifest.json + runtime files
 ```
 
-`dist/` is gitignored generated output. Never edit or commit it. `scripts/stage.mjs` accepts a browser name (`chrome`, `firefox`, or `all`) and `--out <dir>` to stage into a scratch location outside the repository. Files named `.gitkeep` are excluded when staging.
+`dist/` is gitignored generated output. Never edit or commit it. `scripts/stage.mjs` accepts a browser name (`chrome`, `firefox`, or `all`) and `--out <dir>` to stage under `<dir>/<browser>` in a scratch location outside the repository. Files named `.gitkeep` are excluded when staging.
 
 The manifest templates register content scripts as classic scripts (no static `import`/`export`) in manifest order, in two worlds: a MAIN-world passive observer at `document_start` and an ISOLATED-world DOM driver at `document_start`. Shared content-script code is therefore loaded by manifest order, not by module imports; the unit suite compares the classic protocol subset against the ESM copy. Neither template declares web-accessible resources.
 
@@ -48,7 +50,7 @@ The manifest templates register content scripts as classic scripts (no static `i
 
 ### Content scripts
 
-- `extension/content/selectors.js` - runtime selectors and DOM helpers for the Angular/Quill and React/Lexical frontends, including tool-menu/chip identity, approval controls, Temporary Chat evidence, and media controls; loaded in both worlds.
+- `extension/content/selectors.js` - runtime selectors and DOM helpers for the Angular/Quill and React/Lexical frontends, including tool-menu/chip identity, approval controls, Temporary Chat evidence, and media controls; loaded in the ISOLATED world only.
 - `extension/content/gemini-parser.js` - StreamGenerate/WebChannel frame parser with both length conventions.
 - `extension/content/gemini-main.js` - MAIN-world passive `fetch`/XHR observer and page-world bridge; never drives the UI or replays requests.
 - `extension/content/protocol-content.js` - classic-script subset of the protocol, parity-tested against `extension/lib/protocol.js`.
@@ -76,15 +78,25 @@ The manifest templates register content scripts as classic scripts (no static `i
 - `bridge/framing.mjs` - bridge import surface for `extension/lib/framing.js`.
 - `bridge/protocol.mjs` - bridge import surface for `extension/lib/protocol.js`.
 
-## Skills
+## Scripts
 
-- `skills/gemini-advice/SKILL.md` - when and how OpenCode agents consult Gemini: the six-tool surface, Chat versus Tasks, soft-wait and approval rules, media notes, budgets, the skeptical workflow, and treating every answer as untrusted advisory output.
+- `scripts/setup.mjs` - one-command setup orchestrator (`npm run setup`): stages the extension, installs the native host, merges `mcp.servers.gemini` into the OpenCode config with a timestamped `0600` backup (refusing symlinks and invalid JSON), runs doctor, and prints the browser handoff. Supports `--browser`, `--opencode-config`, `--no-opencode`, `--runtime-dir` and `--stage-out`.
+- `scripts/stage.mjs` - materializes `extension/` plus one manifest template into ignored `dist/<browser>/` (or an explicit scratch `--out` outside the repository).
+- `scripts/check-scaffold.mjs` - structural validator for manifests, extension tree, PNG icons, HTML/CSP and script syntax.
+- `scripts/check-doc-links.py` - offline Markdown local-link checker.
+
+## Skills and task guides
+
+- [skills/gemini-advice/SKILL.md](../skills/gemini-advice/SKILL.md) - when and how OpenCode agents consult Gemini: the six-tool surface, Chat versus Tasks, soft-wait and approval rules, media notes, budgets, the skeptical workflow, and treating every answer as untrusted advisory output.
+- [agents/skills/install.md](../agents/skills/install.md) - single copy-paste prompt and safe agent procedure for installing and verifying the whole project.
+- [agents/skills/extension-development.md](../agents/skills/extension-development.md) - procedure before changing manifests, content scripts, background code, the tab pool or bridge coupling.
+- [agents/skills/testing.md](../agents/skills/testing.md) - procedure before changing checks, tests or the verification harness.
 
 ## Tests
 
 - `test/all` - aggregate runner for `test/static` and `test/unit/run`.
 - `test/static`, `test/static.d/*-test.sh` - Bash static suite: layout, structural validation (including the Chrome-only offscreen permission/page pairing), Markdown links, shell syntax/lint, and tooling regressions.
-- `test/unit/run`, `test/unit/*.test.mjs` - Node `--test` unit suite for the pure modules: protocol/envelope and classic-subset parity (including media sanitization), framing, parser, completion/editor and settle windows, selectors/extraction (including media metadata), watchdog/job reducer (approval, auto-start rejection, parking/resume, cancellation), store, tabs/tab pool, native bridge client, host/MCP routing, bounded waits and concurrency admission, installer, attachments, and the latency-concurrency fixes suite.
-- `test/extension.d/` - separate, explicitly gated browser end-to-end harness against a mock Gemini page in a disposable profile; it is not registered in `test/all` and never runs in an everyday profile. Media-capture runs must keep browser downloads inside the disposable profile.
-
-See [extension.md](extension.md) for the manifest and browser contract, and [testing.md](testing.md) for how the tree is verified.
+- `test/static.d/base-test.sh` - shared pass/skip/fail helpers sourced by every static test.
+- `test/static.d/fixtures/tooling-cases.mjs` - validator, staging, link-checker and shell-scanner regression cases against scratch copies only.
+- `test/unit/run`, `test/unit/*.test.mjs` - zero-dependency `node --test` suites for attachments, completion/editor, selectors/extraction, protocol/framing, parser, native bridge, native host/MCP, watchdog/jobs, store, tabs/tab pool, installer, setup orchestration, media tools and the background URL-fallback fixes.
+- `test/extension.d/README.md`, `harness.mjs`, `mock-gemini.mjs`, `e2e-mock.test.mjs` - gated real-browser extension e2e harness, Gemini-shaped mock fixture and 31-scenario suite; not registered in `./test/all`.

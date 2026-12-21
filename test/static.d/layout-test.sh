@@ -34,6 +34,7 @@ required_files=(
   README.md
   package.json
   agents/skills/extension-development.md
+  agents/skills/install.md
   agents/skills/testing.md
   bridge/config.mjs
   bridge/framing.mjs
@@ -42,16 +43,19 @@ required_files=(
   bridge/mcp-server.mjs
   bridge/native-host.mjs
   bridge/protocol.mjs
+  docs/README.md
   docs/bridge.md
   docs/extension.md
   docs/file-layout.md
   docs/testing.md
   manual/README.md
+  manual/faq.md
   manifests/chrome.json
   manifests/firefox.json
   plans/0000-template.md
   scripts/check-doc-links.py
   scripts/check-scaffold.mjs
+  scripts/setup.mjs
   scripts/stage.mjs
   skills/gemini-advice/SKILL.md
   test/all
@@ -67,6 +71,7 @@ required_files=(
   test/static.d/shell-test.sh
   test/static.d/tooling-test.sh
   test/unit/run
+  test/unit/setup.test.mjs
 )
 
 for file in "${required_files[@]}"; do
@@ -79,7 +84,7 @@ for runner in test/all test/static test/unit/run; do
 done
 pass "test runners are executable"
 
-for script in bridge/install.mjs scripts/check-doc-links.py scripts/check-scaffold.mjs scripts/stage.mjs; do
+for script in bridge/install.mjs scripts/check-doc-links.py scripts/check-scaffold.mjs scripts/setup.mjs scripts/stage.mjs; do
   [[ -x $ROOT/$script && ! -L $ROOT/$script ]] || fail "script is an executable regular file: $script"
 done
 pass "scripts are executable"

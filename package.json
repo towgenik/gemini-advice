@@ -8,11 +8,17 @@
     "node": ">=20"
   },
   "scripts": {
+    "setup": "node scripts/setup.mjs",
     "check": "node scripts/check-scaffold.mjs",
+    "check:docs": "python3 scripts/check-doc-links.py",
     "stage": "node scripts/stage.mjs",
     "install-host": "node bridge/install.mjs install",
+    "doctor": "node bridge/install.mjs doctor",
+    "print-id": "node bridge/install.mjs print-id",
+    "uninstall-host": "node bridge/install.mjs uninstall",
     "test": "./test/all",
     "test:unit": "./test/unit/run",
-    "test:static": "./test/static"
+    "test:static": "./test/static",
+    "test:e2e:mock": "GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs"
   }
 }

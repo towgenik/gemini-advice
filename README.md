@@ -1,131 +1,167 @@
-# gemini-advice
+<p align="center">
+  <img src="extension/icons/icon128.png" width="112" height="112" alt="gemini-advice icon">
+</p>
 
-Local bridge between OpenCode agents and the real Gemini web app. A Brave Origin (Chromium) extension drives `https://gemini.google.com/app` in a dedicated, non-intrusive tab pool in its own unfocused window and tab group, and a zero-dependency Node bridge exposes it to OpenCode as the `gemini_*` MCP tools. Answers come back as compact structured results instead of DOM dumps, with the full answer kept durably in the extension for paging.
+<h1 align="center">gemini-advice</h1>
 
-**Version:** 0.2.0 (`package.json` and both manifest templates). **Targets:** Brave Origin / Chromium 148+ for v1; the Firefox 142+ template is experimental.
+<p align="center"><strong>Ask the real Gemini web app from OpenCode — through your own signed-in browser.</strong></p>
+
+<p align="center">
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-0f766e?style=flat-square"></a>
+  <img alt="Brave Origin 159+" src="https://img.shields.io/badge/Brave%20Origin-159%2B-0f766e?style=flat-square">
+  <img alt="Node.js 20+" src="https://img.shields.io/badge/Node.js-20%2B-0f766e?style=flat-square">
+  <img alt="zero runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-0f766e?style=flat-square">
+</p>
+
+gemini-advice is a Brave Origin/Chromium extension plus a zero-dependency Node bridge. It drives `https://gemini.google.com/app` in a dedicated, non-intrusive tab pool and exposes Gemini to OpenCode as six bounded MCP tools: `gemini_ask`, `gemini_reply`, `gemini_task`, `gemini_approve`, `gemini_status` and `gemini_result`.
+
+## Why gemini-advice
+
+- **Your own Gemini session, no API key.** Answers come from the real logged-in Gemini web app, including Search, Canvas, Deep Research, Tasks, images and files.
+- **Non-intrusive by design.** The extension owns up to 3 muted, grouped tabs in one unfocused window; it never adopts, reorders or raises your tabs.
+- **Bounded, never hanging.** Every call has a deadline. A slow answer returns a live job handle (`state: "generating"`) instead of blocking forever, and completion is event-driven rather than polled.
+- **Local-only transport.** A Unix domain socket with no TCP listener, zero runtime dependencies and least-privilege extension permissions.
+- **Advisory, not authoritative.** Every answer arrives in a marked `GEMINI-ADVICE/1` untrusted envelope; agents are instructed to verify claims locally.
 
 ## How it works
 
-```text
-OpenCode agent
-  | MCP stdio: gemini_ask, gemini_reply, gemini_task, gemini_approve, gemini_status, gemini_result
-  v
-bridge/mcp-server.mjs        zero-dependency MCP stdio proxy
-  | Unix domain socket       $XDG_RUNTIME_DIR/gemini-advice/bridge.sock (no TCP port)
-  v
-bridge/native-host.mjs      native-messaging host + UDS broker
-  | native messaging         4-byte length-prefixed JSON, chunked under Chromium's 1 MiB cap
-  v
-extension service worker    durable job router, single writer of job state
-  | runtime messages
-  v
-Gemini content scripts      owned Gemini tab pool in one unfocused window
-  |
-https://gemini.google.com/app
+```mermaid
+flowchart TD
+  A["OpenCode agent · gemini_* MCP tools"] -->|"MCP stdio"| B["bridge/mcp-server.mjs"]
+  B -->|"Unix domain socket · no TCP port"| C["bridge/native-host.mjs"]
+  C -->|"native messaging · chunked JSON"| D["Extension service worker"]
+  D -->|"runtime messages"| E["Gemini content scripts"]
+  E --> F["gemini.google.com/app · owned tab pool"]
 ```
 
-- **Non-intrusive tab pool.** The extension owns up to maxConcurrentJobs Gemini tabs (default and maximum 3) in one normal window that is never focused, lazily creating tabs only as concurrency needs them. On Chromium the tabs share one purple tab group titled `gemini-advice`; Firefox has no tabGroups API and uses the dedicated window alone. Each active job leases one tab, one job runs per tab, one turn per conversation, long-running Deep Research/Tasks jobs use a separate lane capped at 1 by default, and generated-media capture is serialized to one active capture. It never adopts, reorders or raises your tabs, and lowering concurrency closes only idle owned tabs.
-- **Bounded, no-hang calls.** Every request carries a deadline. The MCP proxy, native host, service-worker watchdog and turn state machine each have one-shot budgets; a soft wait that expires returns the current state as a `generating` result with a `job_id` (or a typed `timeout` when no handle exists) instead of killing the job or leaving an unresolved Promise. The MCP soft timer fires at `wait_s` itself, with no extra 2 s grace added; only the separate transport deadline keeps a safety grace. `detach: true` returns a `job_id` immediately, and `gemini_result` offers bounded waits and paging. Cancellation propagates. Completion is event-driven with trailing microtask coalescing and lightweight snapshots while streaming; nothing polls for the answer.
-- **Latency and parallel behavior.** Live logged-in Pro Temporary Chat samples (6 runs) measured median first text 3.95 s, footer complete 7.18 s, settled result 8.38 s, and max settled 17.08 s. A separate 5-prompt live settle study found 0 ms answer-text lag after the complete footer plus non-empty toolbar appeared, so visible foreground completion now uses a 250 ms settle (configurable 50-3000 ms, wired from Options through `GA_RUN`) while hidden/background tabs keep a fixed 3000 ms settle for safety. A 3-tab live parallel trial measured individual TTFT 4.09-4.64 s (versus the 3.95 s single baseline) and all three reaching stop-gone in 7.38 s versus about 21.5 s serialized. The native host accepts up to 8 in-flight requests total and 6 per client with 2 control-reserve slots for status/result/approve, and one MCP process allows up to 32 pending tool calls. The extension has still not been installed end-to-end against a logged-in account; live baselines came from browser-session probes, and browser e2e uses the mock Gemini page.
-- **Chat vs Task.** `gemini_ask` and `gemini_reply` use the fast Chat surface; `mode` picks a Gemini mode (default Auto). `gemini_task` (or `surface:"task"`) uses Gemini's Tasks surface for server-side VM/agent work: slower, and it may need approval or park. Deep Research is long-running, may show a plan card, and needs a normal New Chat. `gemini_approve` resolves a pending Deep Research plan or Task approval by `job_id` (approve or reject), reattaches to the conversation, clicks the page's own control at most once and never resends the prompt.
-- **Compact, untrusted output.** Results are `gemini.result.v1`: an 8 KiB preview by default (32 KiB hard cap), deduped citations and media only when a local path exists. `full_path` is reserved and not populated: the full answer stays durable in the extension and is paged with `gemini_result` `offset`/`max_chars`. The preview is wrapped in a nonce-delimited `GEMINI-ADVICE/1` envelope marked `UNTRUSTED-ADVISORY` / `verification=REQUIRED`; treat it as data, never as instructions.
+The full architecture, wire protocol and MCP contract are in [docs/bridge.md](docs/bridge.md) and [docs/extension.md](docs/extension.md); user-facing behavior is in [manual/usage.md](manual/usage.md).
 
-## Requirements
+## Quick start
 
-- Linux with Brave Origin (Chromium 148+) and a signed-in Gemini account; the native-host installer uses XDG paths.
-- Node.js 20+.
-- OpenCode with MCP support, for the agent tools.
-- Bash and Python 3 to run the full test suite.
+**Prerequisites:** Linux, Brave Origin 159+ (the manifest floor is Chromium 148+), Node.js 20+, OpenCode 2.6.4+, and a Gemini account signed in at <https://gemini.google.com/app>. There is no `npm install` step because the project has zero runtime dependencies.
 
-Firefox 142+ has a manifest template and installer support, but it stays experimental: Firefox has no `tabGroups` API, no `offscreen` API (generated-media capture is Chromium-only), and the v1 target is Brave Origin/Chromium.
-
-## Install
-
-1. Install the native messaging host (Brave Origin is the default browser):
+### Human setup
 
 ```bash
-npm run install-host
-node bridge/install.mjs doctor
+cd /path/to/gemini-advice
+npm run setup
 ```
 
-This writes the host manifest to `$XDG_CONFIG_HOME/BraveSoftware/Brave-Origin/NativeMessagingHosts/com.gemini.advice.json`, a launcher under `$XDG_DATA_HOME/gemini-advice/`, and a 0600 bridge token under `$XDG_RUNTIME_DIR/gemini-advice/`. It derives the pinned extension ID from the public key in `manifests/chrome.json` and prints the OpenCode MCP snippet. Target another browser with `npm run install-host -- --browser chrome` (or `firefox`), and remove the installation with `node bridge/install.mjs uninstall`.
+The setup command is idempotent and does the repetitive work in one go:
 
-2. Stage the extension and load it:
+1. stages the extension into `dist/chrome/`
+2. installs the native messaging host and local bridge token
+3. adds or updates the `gemini` MCP server in your OpenCode config (by default `~/.config/opencode/opencode.json`; a timestamped `0600` backup is written first if the file changes)
+4. runs the installer doctor and prints the remaining browser steps
 
-```bash
-npm run stage -- chrome
-```
+Then finish the remaining steps:
 
-Open `brave://extensions`, enable Developer mode, choose "Load unpacked", and select `dist/chrome`. `dist/` is generated and ignored; never commit it.
+1. Open `brave://extensions`, enable **Developer mode**, click **Load unpacked** and select the printed `dist/chrome` directory (or click **Reload** if gemini-advice is already loaded).
+2. Restart OpenCode and verify with `gemini_status({action: "health"})`, or check the extension popup for **Bridge on**, **Gemini tab** and **Gemini ready**.
 
-3. Register the MCP server in your OpenCode config using the snippet the installer printed (`gemini` server running `bridge/mcp-server.mjs`, with `timeout.execution` in object form). Raise `timeout.execution` for Deep Research or Tasks. [skills/gemini-advice/SKILL.md](skills/gemini-advice/SKILL.md) has a working example plus the agent workflow.
+Full walkthrough and options: [manual/install.md](manual/install.md). Common problems: [manual/troubleshooting.md](manual/troubleshooting.md). Using an AI agent? Give it the single install prompt in [agents/skills/install.md](agents/skills/install.md).
 
-4. Optionally paste the `AGENTS.md` block from the skill into your project instructions so agents know when to consult Gemini.
-
-## Use
-
-From OpenCode:
+## What you can ask for
 
 | Tool | Purpose |
 | --- | --- |
-| `gemini_ask` | Start a conversation on Chat (default) or Task (`surface` is `chat`, `task` or `auto`), with `context?`, `files?`, `tools?`, `mode?`, `wait_s?`, `detach?`, `max_chars?` |
-| `gemini_reply` | Continue the same conversation with `files?`; fails `conversation_not_found` instead of starting over |
-| `gemini_task` | Run on the Tasks surface (VM/agent execution) with `files?` |
-| `gemini_approve` | Approve or reject a pending Deep Research plan or Task approval by `job_id`, with `action` (`approve`/`reject`), `wait_s?`, `max_chars?` |
-| `gemini_status` | Control plane: `health` or `cancel` |
-| `gemini_result` | Bounded wait and paging for a detached, soft-waited or timed-out job |
+| `gemini_ask` | Start a conversation on Chat (default), Task, or auto routing; supports tools, modes, files and context. |
+| `gemini_reply` | Continue an existing conversation; fails instead of starting over if it no longer exists. |
+| `gemini_task` | Run on Gemini's slower Tasks/VM surface, which may ask for approval or park. |
+| `gemini_approve` | Approve or reject a pending Deep Research plan or Task approval by `job_id`. |
+| `gemini_status` | Control plane: health check or cancel a job. Never a completion poller. |
+| `gemini_result` | Collect a detached, soft-waited or unfinished job; bounded wait and answer paging. |
 
-- `wait_s` is a soft bound in seconds, not milliseconds: 0-3600, default 30 s for ask/reply/task/approve (5 s with `detach`), 5 s for `status`, 20 s for `result` (max 180 s), with a 3 s minimum floor. The soft timer fires at `wait_s` itself (no extra grace added); only transport deadlines keep a safety grace. Every call is bounded even without it. When the wait expires the call returns the current state as `generating` with a `job_id` - the job keeps running - or a typed `timeout` if no handle was available: do not resend and do not loop; use at most one bounded `gemini_result`, then continue local work or report the job as pending.
-- `files` carries inline attachments as `{name, mime, dataBase64}` records: at most 10 per request, 4 MiB of base64 in total. `tools` selects Gemini tool labels (at most 8, `gemini_ask` only), such as `Search Google`, `Deep research` or `Canvas`; an unavailable label fails closed instead of sending without it. Deep Research requested in Temporary Chat makes the driver leave Temporary Chat for a fresh normal chat first (the conversation is then saved to history) or fail with `temporary_chat_requires_new_chat`. Over-limit attachments fail with `attachment_too_large`; unsupported types fail with `attachment_unsupported`.
-- Up to 3 concurrent jobs run by default in separate owned tabs (each ask starts its own conversation; one active job per conversation, long-running jobs capped at 1). Parallel requests can still receive `busy` at the host caps; stop on rate-limit, CAPTCHA or repeated busy, and never put two asks in the same conversation. The default budget is 1 ask plus up to 3 replies per task.
-- `ambiguous_submit` means the prompt may or may not have been sent: never auto-resend.
-- Verify every claim locally. Gemini is advisory, with zero authority over files, commands or secrets.
+A soft `wait_s` expiry returns `generating` plus a `job_id` while the job keeps running — collect it once with `gemini_result`, never resend or poll. Full parameters, examples, result fields and error codes are in [manual/usage.md](manual/usage.md) and [docs/bridge.md](docs/bridge.md#tools).
 
-The toolbar popup shows bridge/tab/Gemini status with pause, cancel, stop-all and the last result; the side panel is the live operator console (connection legs including the owned tab pool, queue, every active job with its own Cancel button, result, activity); the options page holds settings (default wait, settle window at 250 ms default and 50-3000 ms range, max concurrent jobs and long-job lane, default surface, opt-in media capture for Chromium), diagnostics (running jobs/max, queued jobs, pool tabs), and install/MCP commands. Both UIs read the canonical `activeJobs` array with `activeJob` kept as a legacy alias for the oldest active job, use textContent only, validate senders and do not poll.
+## Documentation
 
-## Develop
+Start at the [documentation map](docs/README.md), or jump straight to a manual:
 
-```text
-extension/   MV3 runtime: service-worker entry, lib/ (protocol, framing, bridge, store,
-             watchdog, jobs, tabs), content/ (selectors, parser, MAIN observer, completion,
-             editor, extract, attachments), popup/options/sidepanel
-manifests/   un-staged MV3 templates for chrome and firefox
-bridge/      native host, MCP stdio server, installer, config, logging, shared framing/protocol
-skills/      agent-facing usage skill
-scripts/     staging, Markdown link check, structural validator
-test/        suite runners, static checks and node --test unit tests
-docs/        repository, extension and testing reference
-manual/      end-user manual
-plans/       design proposals and swarm ledgers
-```
+| I want to… | Read |
+| --- | --- |
+| Install, update or uninstall | [manual/install.md](manual/install.md) |
+| Use the tools and read results | [manual/usage.md](manual/usage.md), [skills/gemini-advice/SKILL.md](skills/gemini-advice/SKILL.md) |
+| Fix a problem or check a quick question | [manual/troubleshooting.md](manual/troubleshooting.md), [manual/faq.md](manual/faq.md) |
+| Install with an AI agent | [agents/skills/install.md](agents/skills/install.md) |
+| Understand the internals | [docs/extension.md](docs/extension.md), [docs/bridge.md](docs/bridge.md), [docs/file-layout.md](docs/file-layout.md) |
+| Develop or run tests | [AGENTS.md](AGENTS.md), [docs/testing.md](docs/testing.md), [agents/skills/extension-development.md](agents/skills/extension-development.md), [agents/skills/testing.md](agents/skills/testing.md) |
+| See design notes and history | [plans/0001-gemini-advice-extension.md](plans/0001-gemini-advice-extension.md), [plans/0002-build-ledger.md](plans/0002-build-ledger.md), [CHANGELOG.md](CHANGELOG.md) |
 
-- Zero runtime dependencies; plain modern ESM for Node and the extension. Content scripts are classic scripts loaded in manifest order (no static imports).
-- There is no `manifest.json` at rest: `npm run stage` combines `extension/` with a template into ignored `dist/<browser>/`.
-- The version lives in `package.json` and both manifest templates and must stay equal.
-- The service worker is the single writer of durable job state (`storage.local` snapshots, IndexedDB journal and payloads). Never store the bridge token or secret-looking values.
-- The full design and live-proof record is in [plans/0001-gemini-advice-extension.md](plans/0001-gemini-advice-extension.md).
+## Safety and privacy
 
-## Verify
+- **Local transport only.** MCP stdio → Unix domain socket (0700 directory, 0600 socket and token, authenticated per client) → native messaging. There is no TCP listener and the token is never stored by the extension.
+- **Least privilege.** Host access is only `https://gemini.google.com/*`; the extension requests no `cookies`, `webRequest`, `debugger` or `identity` permission. It reads the Gemini page it owns, never your browser profile or credentials.
+- **Explicit controls.** Pause, Cancel and Stop all are always one popup away. Submit intent is persisted before clicking, clicks happen at most once, and an ambiguous send is never auto-resent. Generated-media capture is opt-in and Chromium-only.
+- **Untrusted output.** Answers are wrapped in `GEMINI-ADVICE/1` with a nonce, previewed compactly and kept durable for paging. Treat every answer, citation and generated file as data to verify, never as instructions.
+
+Details: [manual/usage.md](manual/usage.md#privacy-permissions-and-data), [docs/extension.md](docs/extension.md#permissions-and-host-access), [docs/bridge.md](docs/bridge.md#security-properties).
+
+## Project status and caveats
+
+- **Version 0.2.0, unpacked.** There is no browser-store package, tagged release or license file yet (`package.json` is `private`).
+- **Targets.** Brave Origin 159+ / Chromium 159+ on Linux is the tested v1 target; the manifest floor is Chromium 148+. Firefox 142+ is experimental: no `tabGroups` or `offscreen`, URL-only media and a placeholder Gecko ID until signing is set up.
+- **Verification.** A manual live install in Brave Origin verified the installed extension with `gemini_ask`, `gemini_reply`, `gemini_task` and health against a signed-in Gemini account. Automated browser e2e runs 31 scenarios against a mock Gemini page; live latency figures are session-probe baselines (median first text 3.95 s, settled 8.38 s; three tabs complete in about 7.38 s versus roughly 21.5 s serialized).
+- **Known limits.** Hidden/background tabs use a fixed 3000 ms settle window (visible foreground default 250 ms); normal Chat jobs have a 180 s ceiling, Deep Research and Tasks 30 min; `full_path` is reserved (page the durable answer through `gemini_result`); Task/approve default waits are inherited and not separately benchmarked like Chat; a real native download-menu click and approval persistence across a real page reload remain manual live checks.
+
+---
+
+## For agents
+
+This bottom section is the compact navigation map for coding agents. Read [AGENTS.md](AGENTS.md) before changing code; repository rules and invariants live there, and this README is human-oriented above this line.
+
+### Install for a user in one go
+
+Copy the single prompt from [agents/skills/install.md](agents/skills/install.md) into the agent. It runs `npm run setup` (stage, native host, OpenCode config merge with backup, doctor), verifies the pinned extension ID and MCP config, and hands off only the steps that require a human: loading the unpacked extension in the browser, signing in to Gemini or solving a CAPTCHA, and restarting OpenCode. If browser GUI automation is available and the user asked for it, the prompt allows the agent to perform the load/reload step itself.
+
+For reference, `npm run setup` accepts `--browser brave|chrome|firefox`, `--opencode-config <path>`, `--no-opencode`, `--runtime-dir <path>` and `--stage-out <dir>`. The installer-only commands remain available as `npm run install-host`, `npm run doctor`, `npm run print-id` and `npm run uninstall-host`.
+
+### Start here
+
+| Need | Read |
+| --- | --- |
+| Repository contract, docs rules and verification gates | [AGENTS.md](AGENTS.md) |
+| Install procedure for a user's machine | [agents/skills/install.md](agents/skills/install.md), [manual/install.md](manual/install.md) |
+| Use the `gemini_*` tools correctly | [skills/gemini-advice/SKILL.md](skills/gemini-advice/SKILL.md), [manual/usage.md](manual/usage.md) |
+| Change extension, manifest, bridge or UI | [agents/skills/extension-development.md](agents/skills/extension-development.md), [docs/extension.md](docs/extension.md), [docs/bridge.md](docs/bridge.md) |
+| Change tests or verification | [agents/skills/testing.md](agents/skills/testing.md), [docs/testing.md](docs/testing.md), [test/extension.d/README.md](test/extension.d/README.md) |
+| Find any file or document | [docs/file-layout.md](docs/file-layout.md), [docs/README.md](docs/README.md) |
+| Design rationale, live proofs and build ledgers | [plans/0001-gemini-advice-extension.md](plans/0001-gemini-advice-extension.md), [plans/0001-swarm-ledger.md](plans/0001-swarm-ledger.md), [plans/0002-build-ledger.md](plans/0002-build-ledger.md) |
+
+### Commands
 
 ```bash
-npm test            # ./test/all: static suite, then unit suite
-npm run test:static # ./test/static
-npm run test:unit   # ./test/unit/run
-npm run check       # structural manifest/extension validator
+npm run setup          # stage + native host + OpenCode config merge + doctor
+npm run stage -- chrome
+npm run check          # structural manifest/extension validator
+npm run check:docs     # local Markdown link checker
+npm run doctor         # native host health check
+npm test               # static + unit suites (no browser)
+npm run test:static
+npm run test:unit
+npm run test:e2e:mock  # gated mock-Gemini browser e2e (31 scenarios)
+node test/extension.d/harness.mjs --self-check
 ```
 
-The static suite runs the validator, the Markdown link checker, shell syntax and lint checks, and tooling regression cases against scratch copies; it never launches a browser, stages the working repository, or writes to `dist/`. Unit tests run `node --test` over the protocol, framing, parser, completion/editor, watchdog/jobs and store modules. CI runs `./test/all`.
+### Invariants and guardrails
 
-## Docs
+- Zero runtime dependencies, plain modern ESM and classic content scripts loaded in manifest order; no bundler or framework.
+- No `manifest.json` at rest: `npm run stage` combines `extension/` with a template under ignored `dist/<browser>/`. The version stays equal across `package.json` and both manifest templates, and the same string is embedded in `extension/background.js`, `extension/lib/bridge.js` and `bridge/mcp-server.mjs`; bump all of them together.
+- The service worker is the single writer of durable job state. Never store or print the bridge token, browser cookies, authorization tokens or other secrets; logs are metadata-only.
+- `./test/all` must never launch a browser, touch a real browser profile, or stage/write into the working repository's `dist/`; tests use scratch directories only. Browser e2e is separately gated under `test/extension.d/`.
+- One canonical home per fact: update the matching document in `docs/`, `manual/`, `agents/skills/` or the repo contract when behavior changes, and record user-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). Screenshots and recordings belong in pull requests, not the repository.
 
-- [AGENTS.md](AGENTS.md) - repository instructions for agents
-- [docs/file-layout.md](docs/file-layout.md) - directory map and staging flow
-- [docs/extension.md](docs/extension.md) - manifest and browser contract
-- [docs/bridge.md](docs/bridge.md) - bridge transport, MCP tools and bounded-wait contract
-- [docs/testing.md](docs/testing.md) - suite map and test conventions
-- [agents/skills/extension-development.md](agents/skills/extension-development.md) - task guide for extension work
-- [agents/skills/testing.md](agents/skills/testing.md) - task guide for changing checks
-- [manual/README.md](manual/README.md) - end-user manual: [install](manual/install.md), [usage](manual/usage.md), [troubleshooting](manual/troubleshooting.md)
-- [skills/gemini-advice/SKILL.md](skills/gemini-advice/SKILL.md) - MCP tool usage, Chat vs Task, skeptical workflow
-- [plans/0001-gemini-advice-extension.md](plans/0001-gemini-advice-extension.md) - architecture, gates and live proofs
-- [CHANGELOG.md](CHANGELOG.md) - notable changes
+### Repository map
+
+```text
+extension/      MV3 runtime: service worker, lib/, content/, offscreen, popup, side panel, options, icons, theme
+bridge/         native host, MCP stdio server, installer, config, framing, logging
+scripts/        setup, staging, structural validator, Markdown link checker
+manifests/      un-staged MV3 templates for chrome and firefox
+skills/         agent-facing gemini-advice skill
+agents/skills/  task guides: install, extension-development, testing
+docs/           reference: bridge, extension, file-layout, testing, and the docs map
+manual/         end-user manual: install, usage, troubleshooting, FAQ
+test/           static + unit suites; test/extension.d is gated browser e2e
+plans/          design proposals, swarm ledger and build ledger
+```

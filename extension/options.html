@@ -119,23 +119,26 @@
 
       <section class="card" aria-labelledby="native-host-title">
         <h2 id="native-host-title">Native host &amp; OpenCode setup</h2>
-        <p>Install the local native-messaging host once per machine, from the gemini-advice repository:</p>
+        <p>From the gemini-advice repository, <code>npm run setup</code> performs the local setup: it stages the extension, installs the native-messaging host below, updates the OpenCode MCP entry and runs doctor. To install only the native-messaging host once per machine:</p>
         <div class="code-block">
           <pre id="install-command" tabindex="0">node bridge/install.mjs install</pre>
           <button type="button" class="button button--secondary copy-button" data-copy-target="install-command" aria-label="Copy native host install command">Copy</button>
         </div>
         <p class="hint">Run <code>node bridge/install.mjs doctor</code> to check the installation and <code>node bridge/install.mjs uninstall</code> to remove it.</p>
 
-        <p>Then register the MCP server in your OpenCode configuration:</p>
+        <p>Then register the MCP server in your OpenCode configuration. <code>npm run setup</code> updates this automatically with a backup; the manual entry looks like:</p>
         <div class="code-block">
           <pre id="mcp-config" tabindex="0">{
   "mcp": {
-    "gemini": {
-      "type": "local",
-      "command": ["node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
-      "timeout": { "execution": 900000 },
-      "pool": true,
-      "codemode": true
+    "servers": {
+      "gemini": {
+        "type": "local",
+        "command": ["node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
+        "cwd": "/path/to/gemini-advice",
+        "timeout": { "execution": 900000 },
+        "pool": true,
+        "codemode": true
+      }
     }
   }
 }</pre>
