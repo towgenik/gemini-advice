@@ -23,7 +23,7 @@ Static test files and what each owns:
 ### Unit suite (`test/unit/run`)
 
 - **`test/unit/run`** discovers `test/unit/*.test.mjs`, runs each file with `node --test` from the repository root in its own process, and keeps going after a failing file. Each file's complete output is logged under `$TMPDIR/gemini-advice-unit.XXXXXX/` and printed. It reports files that logged a skip (`# SKIP`) and files that failed, exits non-zero on any failure, and refuses to pass with no tests.
-- Unit tests cover the pure modules and CLI sandboxes only: no browser globals, no live DOM, no `chrome.*`/`browser.*`, no network, and no writes outside `$TMPDIR`. Time is injected (virtual clocks, explicit `now` values), and pure modules are exercised with a scheduler that throws if they create a timer. Areas grow with the modules - protocol/framing (including media sanitization), parser, job reducer/watchdog, completion/editor and settle windows, selectors/extraction, storage, tabs/tab pool, native bridge client, host/MCP concurrency admission and reserved control slots, installer, setup orchestration, attachments, media tools and the background URL-fallback fixes suite - and the runner picks up every new `*.test.mjs` automatically. Current counts are recorded in [plans/0002-build-ledger.md](../plans/0002-build-ledger.md).
+- Unit tests cover the pure modules and CLI sandboxes only: no browser globals, no live DOM, no `chrome.*`/`browser.*`, no network, and no writes outside `$TMPDIR`. Time is injected (virtual clocks, explicit `now` values), and pure modules are exercised with a scheduler that throws if they create a timer. Areas grow with the modules - protocol/framing (including media sanitization), parser, job reducer/watchdog, completion/editor and settle windows, selectors/extraction, storage, tabs/tab pool, native bridge client, host/MCP concurrency admission and reserved control slots, installer, source setup orchestration, release CLI core, attachments, media tools and the background URL-fallback fixes suite - and the runner picks up every new `*.test.mjs` automatically. Current counts are recorded in [plans/0002-build-ledger.md](../plans/0002-build-ledger.md).
 
 ### Extension e2e (`test/extension.d`, gated)
 
@@ -61,11 +61,15 @@ npm run check:docs
 python3 scripts/check-doc-links.py
 bash test/static.d/layout-test.sh
 node scripts/check-scaffold.mjs
+node --test test/unit/release-cli.test.mjs
+npm run release:build        # maintainer Bun build -> dist-release/gemini-advice-linux-x64
 node test/extension.d/harness.mjs --self-check
 node test/extension.d/harness.mjs --mock
 GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs
 npm run test:e2e:mock
 ```
+
+Release-binary verification is a maintainer check: build the binary with `npm run release:build`, then run it in a scratch `HOME`/`XDG_*` sandbox for `--version`, `--help`, `setup` (extension extraction, host manifest/launcher, OpenCode config, doctor, idempotent rerun), `doctor`, `print-id`, `mcp` initialize/tools-list and a native-host origin check. The compiled binary must never be committed; `dist-release/` is ignored.
 
 ## The base-test.sh contract
 
@@ -104,7 +108,7 @@ Tests reference repository files through `$ROOT`, never the caller's working dir
 
 ## Browser verification
 
-The static and unit suites cannot tell whether Chrome or Firefox accepts a manifest or renders a page correctly. For browser-visible changes, stage a build and load it in a disposable profile:
+The static and unit suites cannot tell whether Chrome or Firefox accepts a manifest or renders a page correctly. Release-binary users do not run these developer staging commands: `gemini-advice setup` extracts the embedded extension. For browser-visible source changes, stage a build and load it in a disposable profile:
 
 ```bash
 scratch=$(mktemp -d)

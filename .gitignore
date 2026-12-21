@@ -1,6 +1,7 @@
 # Dependencies and generated staging output
 node_modules/
 dist/
+dist-release/
 build/
 coverage/
 test-results/

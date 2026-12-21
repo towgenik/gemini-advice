@@ -13,7 +13,7 @@ Start here to find the canonical document for a topic. There is one home per fac
 | Document | Covers |
 | --- | --- |
 | [manual/README.md](../manual/README.md) | Manual index and what gemini-advice does. |
-| [manual/install.md](../manual/install.md) | One-command setup, manual installation in Brave Origin, OpenCode MCP registration, updating, uninstalling and experimental Firefox. |
+| [manual/install.md](../manual/install.md) | Self-contained Linux x64 release binary download, `gemini-advice setup`, updating, uninstalling, experimental Firefox and the source-checkout contributor path. |
 | [manual/usage.md](../manual/usage.md) | The six Gemini tools, examples, bounded waits and job handles, results, settings, privacy and untrusted output. |
 | [manual/troubleshooting.md](../manual/troubleshooting.md) | Native host, connection, tab group, timeouts, sign-in/CAPTCHA, rate limits, media capture and reinstall fixes. |
 | [manual/faq.md](../manual/faq.md) | Quick answers: API vs web app, owned window, `generating` vs `timeout`, setup backups, tokens, reboot behavior, media, privacy and platform support. |
@@ -23,7 +23,7 @@ Start here to find the canonical document for a topic. There is one home per fac
 | Document | Covers |
 | --- | --- |
 | [AGENTS.md](../AGENTS.md) | Canonical repository contract, invariants, verification gates and task-guide links. |
-| [agents/skills/install.md](../agents/skills/install.md) | The single copy-paste prompt and safe agent procedure for installing the whole project. |
+| [agents/skills/install.md](../agents/skills/install.md) | The single copy-paste prompt and safe agent procedure for downloading the release binary and installing the whole project. |
 | [skills/gemini-advice/SKILL.md](../skills/gemini-advice/SKILL.md) | When and how agents consult Gemini: six-tool surface, Chat versus Task, bounded waits, approvals, budgets and the skeptical workflow. |
 | [agents/skills/extension-development.md](../agents/skills/extension-development.md) | Read before changing manifests, content scripts, background code, the owned tab pool or anything coupling the extension to the bridge. |
 | [agents/skills/testing.md](../agents/skills/testing.md) | Read before changing checks, tests or the verification harness. |
@@ -33,9 +33,9 @@ Start here to find the canonical document for a topic. There is one home per fac
 
 | Document | Covers |
 | --- | --- |
-| [docs/bridge.md](bridge.md) | Architecture, components, end-to-end request, wire formats and limits, installation, paths, extension identity, token/auth, OpenCode configuration, tools, results, bounded waits, security and troubleshooting. |
+| [docs/bridge.md](bridge.md) | Architecture, components, end-to-end request, wire formats and limits, release/installer setup, paths, extension identity, token/auth, OpenCode configuration, tools, results, bounded waits, security and troubleshooting. |
 | [docs/extension.md](extension.md) | Browser targets, identity/version, permissions and host access, content scripts, security/CSP, runtime architecture, Task/Chat surface, latency/concurrency, staging/loading, validation. |
-| [docs/file-layout.md](file-layout.md) | Top-level repository map, extension and staging flow, every runtime directory, bridge, scripts, skills and tests. |
+| [docs/file-layout.md](file-layout.md) | Top-level repository map, extension and source staging flow, every runtime directory, bridge, scripts (including release CLI/build), skills and tests. |
 | [docs/testing.md](testing.md) | Suite map (static, unit, gated browser e2e), non-cheating rules, direct commands, runner contracts, adding checks, CI and browser verification. |
 | [test/extension.d/README.md](../test/extension.d/README.md) | Gated browser e2e harness, mock Gemini page, safety/isolation rules and commands. |
 

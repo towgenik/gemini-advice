@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "gemini-advice",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local bridge between OpenCode agents and the Gemini web app: drives the real Gemini UI and returns compact, structured answers.",
   "minimum_chrome_version": "148",
   "icons": {

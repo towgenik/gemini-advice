@@ -42,7 +42,7 @@ export const BRIDGE_STATES = Object.freeze({
 export const DEFAULT_HOST_NAME = "com.gemini.advice";
 
 /** Default extension version sent in hello. */
-export const DEFAULT_EXTENSION_VERSION = "0.2.0";
+export const DEFAULT_EXTENSION_VERSION = "0.3.0";
 
 /**
  * Concurrent host requests allowed before a welcome says otherwise. Matches

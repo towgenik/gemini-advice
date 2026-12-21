@@ -9,7 +9,7 @@ Use Gemini as an advisory peer: a second opinion, a research assistant with Goog
 
 ## Setup once
 
-If the `gemini_*` tools are not available yet, install the repository with `npm run setup` from the checkout (it stages the extension, installs the native host, merges the OpenCode MCP entry with a backup, and runs doctor). The human walkthrough is [manual/install.md](../../manual/install.md); the single-prompt agent procedure and human/agent handoff are in [agents/skills/install.md](../../agents/skills/install.md); transport and config reference are in [docs/bridge.md](../../docs/bridge.md). Loading the unpacked extension in the browser and signing in to Gemini (including any consent or CAPTCHA) are human steps; never ask for or handle credentials or cookies. After a restart, check health once with `gemini_status` `action: "health"` and expect `bridge: connected`.
+If the `gemini_*` tools are not available yet, install gemini-advice from the self-contained Linux x64 release binary: download `https://github.com/towgenik/gemini-advice/releases/latest/download/gemini-advice-linux-x64` to `~/.local/bin/gemini-advice`, `chmod +x` it, and run `gemini-advice setup` once. No git clone, compiler, Node.js or npm install is required. Setup unpacks the embedded extension, installs the native host, writes the OpenCode MCP entry with a backup, runs doctor and prints the extension directory and remaining human handoff. The human walkthrough is [manual/install.md](../../manual/install.md); the single-prompt agent procedure and human/agent handoff are in [agents/skills/install.md](../../agents/skills/install.md); transport and config reference are in [docs/bridge.md](../../docs/bridge.md). Loading the unpacked extension in the browser and signing in to Gemini (including consent or CAPTCHA) are human steps; never ask for or handle credentials or cookies. After a restart, check health once with `gemini_status` `action: "health"` and expect `bridge: connected`. Source-checkout development uses `npm run setup` instead and is documented in [AGENTS.md](../../AGENTS.md).
 
 ## When to use it
 
@@ -144,7 +144,7 @@ Typed error codes: `bridge_down`, `extension_disconnected`, `extension_state_los
 
 ## Practical MCP config
 
-`npm run setup` writes this entry automatically (with a backup and explicit runtime environment); to edit by hand, register the local MCP server in the OpenCode config:
+`gemini-advice setup` writes this entry automatically (with a backup and explicit runtime environment); from a source checkout `npm run setup` does the same. To edit by hand, register the local MCP server in the OpenCode config:
 
 ```json
 {
@@ -152,8 +152,8 @@ Typed error codes: `bridge_down`, `extension_disconnected`, `extension_state_los
     "servers": {
       "gemini": {
         "type": "local",
-        "command": ["/absolute/path/to/node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
-        "cwd": "/path/to/gemini-advice",
+        "command": ["/home/you/.local/bin/gemini-advice", "mcp"],
+        "cwd": "/home/you/.local/bin",
         "environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/run/user/1000/gemini-advice" },
         "pool": true,
         "codemode": true,
@@ -165,7 +165,7 @@ Typed error codes: `bridge_down`, `extension_disconnected`, `extension_state_los
 ```
 
 - `timeout` must be the object form, because a scalar can silently shorten execution. 900000 ms (15 min) covers normal asks. Deep Research and Tasks can run much longer: raise `execution` to 1800000 or more for those sessions (the platform's default hard limit is 12 h).
-- `environment.GEMINI_ADVICE_RUNTIME_DIR` must match the runtime directory printed by `node bridge/install.mjs doctor`; omit it only when OpenCode sees the same `$XDG_RUNTIME_DIR`.
+- `environment.GEMINI_ADVICE_RUNTIME_DIR` must match the runtime directory printed by `gemini-advice doctor` (or setup); omit it only when OpenCode sees the same `$XDG_RUNTIME_DIR`. In a source checkout the command is `["node", "<repo>/bridge/mcp-server.mjs"]` with `cwd` the repository root.
 - In Code Mode, call `tools.gemini.ask(...)`, `tools.gemini.reply(...)`, `tools.gemini.task(...)`, `tools.gemini.approve(...)`, `tools.gemini.status(...)`, `tools.gemini.result(...)`.
 
 ### AGENTS.md block

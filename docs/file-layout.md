@@ -15,17 +15,19 @@ How `gemini-advice/` is organized. The layout follows Omarchy's split between in
 | [manifests/](../manifests/chrome.json) | Un-staged MV3 manifest templates, one per browser target |
 | [extension/](../extension) | Extension runtime: background entry, shared modules, content scripts, UI pages, theme, icons |
 | [bridge/](../bridge) | Node bridge: native-messaging host, MCP stdio server, installer, config, logging |
-| [scripts/](../scripts) | Zero-dependency setup orchestration, structural validation, link-checking and staging automation |
+| [scripts/](../scripts) | Release CLI and build automation, source setup orchestration, structural validation, link-checking and staging automation |
 | [skills/](../skills/gemini-advice/SKILL.md) | OpenCode skill that teaches agents to use the Gemini MCP tools |
 | [test/](../test/all) | Static checks and Node unit tests run by `test/all`; gated browser e2e lives in `test/extension.d/` |
 | [.github/workflows/test.yml](../.github/workflows/test.yml) | CI: installs ShellCheck and Node.js 22, then runs `./test/all` |
 | [package.json](../package.json), [CHANGELOG.md](../CHANGELOG.md) | npm scripts/version and notable changes under `[Unreleased]` |
 
-## Extension and staging flow
+## Extension, release and staging flow
 
-`extension/` contains the runtime tree and no `manifest.json`. Browsers load a directory containing both runtime files and a manifest, so keeping manifests under `manifests/` means nothing at rest is accidentally loadable and the browser differences stay explicit.
+Normal users download the self-contained Linux x64 release binary from GitHub Releases. `scripts/build-release.mjs` embeds the `extension/` tree and both manifest templates into that executable; `gemini-advice setup` unpacks them under the user's data directory and installs the native host/MCP configuration without a source clone, compiler, Node.js or npm.
 
-`npm run setup` (via [`scripts/setup.mjs`](../scripts/setup.mjs)) orchestrates staging, native host installation, OpenCode config merge and doctor. `npm run stage` combines `extension/` with a manifest template for each selected browser (`all` by default):
+`extension/` contains the source runtime tree and no `manifest.json`. Browsers load a directory containing both runtime files and a manifest, so keeping manifests under `manifests/` means nothing at rest is accidentally loadable and the browser differences stay explicit.
+
+For source development, `npm run setup` (via [`scripts/setup.mjs`](../scripts/setup.mjs)) orchestrates staging, native host installation, OpenCode config merge and doctor. `npm run stage` combines `extension/` with a manifest template for each selected browser (`all` by default):
 
 ```text
 manifests/<browser>.json + extension/**  ->  dist/<browser>/manifest.json + runtime files
@@ -80,7 +82,9 @@ The manifest templates register content scripts as classic scripts (no static `i
 
 ## Scripts
 
-- `scripts/setup.mjs` - one-command setup orchestrator (`npm run setup`): stages the extension, installs the native host, merges `mcp.servers.gemini` into the OpenCode config with a timestamped `0600` backup (refusing symlinks and invalid JSON), runs doctor, and prints the browser handoff. Supports `--browser`, `--opencode-config`, `--no-opencode`, `--runtime-dir` and `--stage-out`.
+- `scripts/release-cli.mjs` - logic compiled into the single release binary: subcommands `setup`, `doctor`, `install`, `uninstall`, `print-id`, `mcp`, `native-host`; extracts embedded extension files atomically, invokes the in-process installer/MCP/native-host and writes the binary-based OpenCode entry.
+- `scripts/build-release.mjs` - maintainer build with Bun (`npm run release:build`): embeds `extension/` and both manifest templates, compiles `dist-release/gemini-advice-linux-x64`, and writes its `.sha256`. Not needed by users.
+- `scripts/setup.mjs` - source-checkout setup orchestrator (`npm run setup`): stages the extension, installs the native host, merges `mcp.servers.gemini` into the OpenCode config with a timestamped `0600` backup (refusing symlinks and invalid JSON), runs doctor, and prints the browser handoff. Supports `--browser`, `--opencode-config`, `--no-opencode`, `--runtime-dir` and `--stage-out`.
 - `scripts/stage.mjs` - materializes `extension/` plus one manifest template into ignored `dist/<browser>/` (or an explicit scratch `--out` outside the repository).
 - `scripts/check-scaffold.mjs` - structural validator for manifests, extension tree, PNG icons, HTML/CSP and script syntax.
 - `scripts/check-doc-links.py` - offline Markdown local-link checker.
@@ -98,5 +102,5 @@ The manifest templates register content scripts as classic scripts (no static `i
 - `test/static`, `test/static.d/*-test.sh` - Bash static suite: layout, structural validation (including the Chrome-only offscreen permission/page pairing), Markdown links, shell syntax/lint, and tooling regressions.
 - `test/static.d/base-test.sh` - shared pass/skip/fail helpers sourced by every static test.
 - `test/static.d/fixtures/tooling-cases.mjs` - validator, staging, link-checker and shell-scanner regression cases against scratch copies only.
-- `test/unit/run`, `test/unit/*.test.mjs` - zero-dependency `node --test` suites for attachments, completion/editor, selectors/extraction, protocol/framing, parser, native bridge, native host/MCP, watchdog/jobs, store, tabs/tab pool, installer, setup orchestration, media tools and the background URL-fallback fixes.
+- `test/unit/run`, `test/unit/*.test.mjs` - zero-dependency `node --test` suites for attachments, completion/editor, selectors/extraction, protocol/framing, parser, native bridge, native host/MCP, watchdog/jobs, store, tabs/tab pool, installer, source setup orchestration, release CLI core, media tools and the background URL-fallback fixes.
 - `test/extension.d/README.md`, `harness.mjs`, `mock-gemini.mjs`, `e2e-mock.test.mjs` - gated real-browser extension e2e harness, Gemini-shaped mock fixture and 31-scenario suite; not registered in `./test/all`.

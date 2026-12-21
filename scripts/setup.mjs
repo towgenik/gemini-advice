@@ -21,7 +21,14 @@ import { fileURLToPath } from "node:url";
 
 import { pathsFor } from "../bridge/config.mjs";
 
-const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+const ROOT = (() => {
+  const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+})();
 const STAGE_SCRIPT = path.join(ROOT, "scripts", "stage.mjs");
 const INSTALLER_SCRIPT = path.join(ROOT, "bridge", "install.mjs");
 const MCP_SERVER_PATH = path.join(ROOT, "bridge", "mcp-server.mjs");
@@ -278,7 +285,7 @@ function resolveOpenCodeConfigPath(explicit) {
   return path.join(paths.configRoot, "opencode", "opencode.json");
 }
 
-function buildGeminiServer(existing, runtimeDir) {
+function buildGeminiServer(existing, runtimeDir, serverRuntime = null) {
   const current = isObject(existing) ? existing : {};
   const currentEnvironment = isObject(current.environment) ? current.environment : {};
   const currentTimeout = isObject(current.timeout) ? current.timeout : {};
@@ -286,11 +293,19 @@ function buildGeminiServer(existing, runtimeDir) {
     Number.isInteger(currentTimeout.execution) && currentTimeout.execution > 0
       ? currentTimeout.execution
       : MCP_EXECUTION_TIMEOUT_MS;
+  const command =
+    Array.isArray(serverRuntime?.command) && serverRuntime.command.length > 0
+      ? serverRuntime.command
+      : [process.execPath, MCP_SERVER_PATH];
+  const cwd =
+    typeof serverRuntime?.cwd === "string" && serverRuntime.cwd.length > 0
+      ? serverRuntime.cwd
+      : ROOT;
   return {
     ...current,
     type: "local",
-    command: [process.execPath, MCP_SERVER_PATH],
-    cwd: ROOT,
+    command,
+    cwd,
     environment: {
       ...currentEnvironment,
       GEMINI_ADVICE_RUNTIME_DIR: runtimeDir,
@@ -313,7 +328,7 @@ function looksLikeServerEntry(value) {
   );
 }
 
-function mergeOpenCodeConfig(existing, runtimeDir) {
+function mergeOpenCodeConfig(existing, runtimeDir, serverRuntime = null) {
   if (!isObject(existing)) {
     throw new Error("OpenCode config root must be a JSON object");
   }
@@ -342,7 +357,7 @@ function mergeOpenCodeConfig(existing, runtimeDir) {
   }
 
   const existingEntry = isObject(servers.gemini) ? servers.gemini : undefined;
-  servers.gemini = buildGeminiServer(existingEntry, runtimeDir);
+  servers.gemini = buildGeminiServer(existingEntry, runtimeDir, serverRuntime);
   return config;
 }
 
@@ -495,7 +510,7 @@ function assertConfigDirectoryUsable(directory) {
   }
 }
 
-function loadOpenCodeConfig(configPath, runtimeDir) {
+function loadOpenCodeConfig(configPath, runtimeDir, serverRuntime = null) {
   assertConfigDirectoryUsable(path.dirname(configPath));
   const stats = lstatOrNull(configPath);
   if (stats?.isSymbolicLink()) {
@@ -520,17 +535,17 @@ function loadOpenCodeConfig(configPath, runtimeDir) {
     }
   }
 
-  const merged = mergeOpenCodeConfig(existing, runtimeDir);
+  const merged = mergeOpenCodeConfig(existing, runtimeDir, serverRuntime);
   const nextText = `${JSON.stringify(merged, null, 2)}\n`;
   return { stats, existingText, mode, nextText };
 }
 
-function preflightOpenCodeConfig(configPath, runtimeDir) {
-  loadOpenCodeConfig(configPath, runtimeDir);
+function preflightOpenCodeConfig(configPath, runtimeDir, serverRuntime = null) {
+  loadOpenCodeConfig(configPath, runtimeDir, serverRuntime);
 }
 
-function configureOpenCode(configPath, runtimeDir) {
-  const { stats, existingText, mode, nextText } = loadOpenCodeConfig(configPath, runtimeDir);
+function configureOpenCode(configPath, runtimeDir, serverRuntime = null) {
+  const { stats, existingText, mode, nextText } = loadOpenCodeConfig(configPath, runtimeDir, serverRuntime);
 
   if (existingText === nextText) {
     return { action: "unchanged", path: configPath, backup: null };
@@ -587,82 +602,104 @@ function nextSteps(options, stageDir, runtimeDir) {
   return lines.join("\n");
 }
 
-let options;
-try {
-  options = parseArgs(process.argv.slice(2));
-} catch (error) {
-  console.error(`setup: ${error.message}`);
-  printUsage();
-  process.exit(1);
-}
+function runSetupCliMain() {
+  let options;
+  try {
+    options = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(`setup: ${error.message}`);
+    printUsage();
+    process.exit(1);
+  }
 
-if (options.help) {
-  printUsage();
-  process.exit(0);
-}
+  if (options.help) {
+    printUsage();
+    process.exit(0);
+  }
 
-try {
-  console.log(`gemini-advice setup (${BROWSER_LABELS[options.browser]})`);
-  const stageTarget = BROWSER_STAGE_TARGETS[options.browser];
-  const stageOut = options.stageOut;
-  const runtimeDir = options.runtimeDir ?? pathsFor({ env: process.env, home: os.homedir() }).runtimeDir;
-  const configPath = options.noOpencode ? null : resolveOpenCodeConfigPath(options.opencodeConfig);
+  try {
+    console.log(`gemini-advice setup (${BROWSER_LABELS[options.browser]})`);
+    const stageTarget = BROWSER_STAGE_TARGETS[options.browser];
+    const stageOut = options.stageOut;
+    const runtimeDir = options.runtimeDir ?? pathsFor({ env: process.env, home: os.homedir() }).runtimeDir;
+    const configPath = options.noOpencode ? null : resolveOpenCodeConfigPath(options.opencodeConfig);
 
-  // Validate an existing OpenCode config before staging or installing any host
-  // files, so an invalid/symlinked config fails without partial side effects.
-  if (configPath !== null) preflightOpenCodeConfig(configPath, runtimeDir);
+    // Validate an existing OpenCode config before staging or installing any host
+    // files, so an invalid/symlinked config fails without partial side effects.
+    if (configPath !== null) preflightOpenCodeConfig(configPath, runtimeDir);
 
-  stageExtension(stageTarget, stageOut);
+    stageExtension(stageTarget, stageOut);
 
-  runNodeStep("Installing the native messaging host", [
-    INSTALLER_SCRIPT,
-    "install",
-    "--browser",
-    options.browser,
-    "--runtime-dir",
-    runtimeDir,
-  ]);
+    runNodeStep("Installing the native messaging host", [
+      INSTALLER_SCRIPT,
+      "install",
+      "--browser",
+      options.browser,
+      "--runtime-dir",
+      runtimeDir,
+    ]);
 
-  let configReport = null;
-  if (options.noOpencode) {
-    console.log("\n==> OpenCode MCP configuration");
-    console.log("Skipped (--no-opencode). Copy the snippet printed above into your OpenCode config.");
-  } else {
-    console.log("\n==> Configuring OpenCode MCP server");
-    configReport = configureOpenCode(configPath, runtimeDir);
-    if (configReport.action === "unchanged") {
-      console.log(`OpenCode config already up to date: ${configReport.path}`);
-    } else if (configReport.action === "created") {
-      console.log(`OpenCode config created: ${configReport.path}`);
+    let configReport = null;
+    if (options.noOpencode) {
+      console.log("\n==> OpenCode MCP configuration");
+      console.log("Skipped (--no-opencode). Copy the snippet printed above into your OpenCode config.");
     } else {
-      console.log(`OpenCode config updated: ${configReport.path}`);
-      console.log(`  backup: ${configReport.backup}`);
+      console.log("\n==> Configuring OpenCode MCP server");
+      configReport = configureOpenCode(configPath, runtimeDir);
+      if (configReport.action === "unchanged") {
+        console.log(`OpenCode config already up to date: ${configReport.path}`);
+      } else if (configReport.action === "created") {
+        console.log(`OpenCode config created: ${configReport.path}`);
+      } else {
+        console.log(`OpenCode config updated: ${configReport.path}`);
+        console.log(`  backup: ${configReport.backup}`);
+      }
     }
+
+    runNodeStep("Checking the installation", [
+      INSTALLER_SCRIPT,
+      "doctor",
+      "--browser",
+      options.browser,
+      "--runtime-dir",
+      runtimeDir,
+    ]);
+
+    const socket = path.join(runtimeDir, "bridge.sock");
+    const socketStats = lstatOrNull(socket);
+    if (!socketStats) {
+      console.log("\nBridge socket: not running yet (load or reload the extension in the browser).");
+    } else if (!socketStats.isSocket()) {
+      console.log(`\nBridge socket path exists but is not a socket (stale file?): ${socket}`);
+    } else {
+      console.log(
+        `\nBridge socket present: ${socket} (connection not probed; confirm with gemini_status action "health").`,
+      );
+    }
+
+    console.log(nextSteps(options, path.join(stageOut, stageTarget), runtimeDir));
+  } catch (error) {
+    console.error(`\nsetup: ${error.message}`);
+    process.exit(1);
   }
-
-  runNodeStep("Checking the installation", [
-    INSTALLER_SCRIPT,
-    "doctor",
-    "--browser",
-    options.browser,
-    "--runtime-dir",
-    runtimeDir,
-  ]);
-
-  const socket = path.join(runtimeDir, "bridge.sock");
-  const socketStats = lstatOrNull(socket);
-  if (!socketStats) {
-    console.log("\nBridge socket: not running yet (load or reload the extension in the browser).");
-  } else if (!socketStats.isSocket()) {
-    console.log(`\nBridge socket path exists but is not a socket (stale file?): ${socket}`);
-  } else {
-    console.log(
-      `\nBridge socket present: ${socket} (connection not probed; confirm with gemini_status action "health").`,
-    );
-  }
-
-  console.log(nextSteps(options, path.join(stageOut, stageTarget), runtimeDir));
-} catch (error) {
-  console.error(`\nsetup: ${error.message}`);
-  process.exit(1);
 }
+
+function isMainModule() {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry.length === 0) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+export {
+  buildGeminiServer,
+  configureOpenCode,
+  mergeOpenCodeConfig,
+  preflightOpenCodeConfig,
+  resolveOpenCodeConfigPath,
+};
+
+if (isMainModule()) runSetupCliMain();

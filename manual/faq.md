@@ -8,7 +8,11 @@ Neither. It drives the real Gemini web app at <https://gemini.google.com/app> in
 
 ## What is the difference between the extension and the bridge?
 
-The browser extension owns and drives the Gemini tab pool and extracts compact answers. The local Node bridge connects OpenCode to the extension through a native-messaging host and a Unix domain socket. The installer and `npm run setup` set up the host; you only load the extension in the browser once.
+The browser extension owns and drives the Gemini tab pool and extracts compact answers. The local bridge connects OpenCode to the extension through a native-messaging host and a Unix domain socket. The release binary embeds both the extension and the bridge; `gemini-advice setup` extracts the extension and wires the host. You only load the extension in the browser once.
+
+## Do I need to clone the repository, compile, or install Node.js?
+
+No. Download the single Linux x64 binary from GitHub Releases and run `gemini-advice setup`. The binary bundles the extension, manifest templates, native-messaging host and MCP server. Node.js and npm are needed only if you develop from a source checkout or build the release binary yourself.
 
 ## Why does a new window and tab group appear?
 
@@ -20,15 +24,15 @@ That is the owned Gemini tab pool: up to 3 muted tabs in one unfocused window, g
 
 ## Is it safe for an agent to install with one prompt?
 
-Yes. The prompt in [agents/skills/install.md](../agents/skills/install.md) runs `npm run setup`, which is idempotent, refuses symlinks and invalid JSON, preserves unrelated OpenCode config entries, and writes a timestamped `0600` backup before changing an existing config. The agent must not read or print your bridge token, cookies or tokens, and it must hand off Google sign-in, consent and CAPTCHA to you. Loading the unpacked extension is also human-handled unless you explicitly authorize browser automation.
+Yes. The prompt in [agents/skills/install.md](../agents/skills/install.md) downloads the release binary and runs `gemini-advice setup`, which is idempotent, refuses symlinks and invalid JSON, preserves unrelated OpenCode config entries, and writes a timestamped `0600` backup before changing an existing config. The agent must not read or print your bridge token, cookies or tokens, and it must hand off Google sign-in, consent and CAPTCHA to you. Loading the unpacked extension is also human-handled unless you explicitly authorize browser automation.
 
-## Where is the bridge token and OpenCode config backup stored?
+## Where are the extension, bridge token and OpenCode config backup stored?
 
-The bridge token lives in the runtime directory, normally `$XDG_RUNTIME_DIR/gemini-advice/token` with mode `0600` (the directory is `0700`), or under `$XDG_DATA_HOME/gemini-advice/run` when no XDG runtime directory exists. `npm run setup` writes OpenCode config backups beside `opencode.json` with a `.backup-gemini-advice-<timestamp>` suffix and mode `0600`; they can contain other provider settings, so keep them private and delete old backups when no longer needed.
+`gemini-advice setup` extracts the bundled extension to `~/.local/share/gemini-advice/extension/chrome` by default (or the printed `firefox` / `--extension-dir` path). The bridge token lives in the runtime directory, normally `$XDG_RUNTIME_DIR/gemini-advice/token` with mode `0600` (the directory is `0700`), or under `$XDG_DATA_HOME/gemini-advice/run` when no XDG runtime directory exists. Setup writes OpenCode config backups beside `opencode.json` with a `.backup-gemini-advice-<timestamp>` suffix and mode `0600`; they can contain other provider settings, so keep them private and delete old backups when no longer needed.
 
 ## The bridge stops working after logout or reboot.
 
-The default runtime directory under `/run/user/...` is cleared at logout or reboot, taking the token with it. Run `npm run setup` with the same flags you originally used (for example `--browser chrome --runtime-dir /custom/runtime`) or `node bridge/install.mjs install` with the same `--browser` and `--runtime-dir` after logging back in; otherwise the token can be recreated for a different browser or path. For a directory that survives reboots, install with a persistent `--runtime-dir` (for example under `~/.local/share/gemini-advice/run`) and pass the same path to the MCP server's `environment.GEMINI_ADVICE_RUNTIME_DIR`; `npm run setup -- --runtime-dir <path>` wires both automatically.
+The default runtime directory under `/run/user/...` is cleared at logout or reboot, taking the token with it. Run `gemini-advice setup` with the same flags you originally used (for example `--browser chrome --runtime-dir /custom/runtime`) after logging back in; otherwise the token can be recreated for a different browser or path. For a directory that survives reboots, install with a persistent `--runtime-dir` (for example under `~/.local/share/gemini-advice/run`) and `gemini-advice setup --runtime-dir <path>` wires the launcher and MCP environment automatically.
 
 ## Where do generated images and other media go?
 
@@ -44,8 +48,8 @@ Visible foreground answers use a 250 ms settle window by default after Gemini's 
 
 ## Does it work in Chrome or Firefox?
 
-Brave Origin 159+ / Chromium 159+ on Linux is the tested v1 target; the manifest floor is Chromium 148+. `npm run setup -- --browser chrome` targets Google Chrome. Firefox 142+ is experimental and not at parity: no tab groups, no offscreen/media capture, and a placeholder Gecko ID that must be replaced before signing. See [Install](install.md#firefox-experimental).
+Brave Origin 159+ / Chromium 159+ on Linux is the tested v1 target; the manifest floor is Chromium 148+. `gemini-advice setup --browser chrome` targets Google Chrome. Firefox 142+ is experimental and not at parity: no tab groups, no offscreen/media capture, and a placeholder Gecko ID that must be replaced before signing. See [Install](install.md#firefox-experimental).
 
 ## Why is there no license or browser-store listing yet?
 
-The project is at version 0.2.0, loaded unpacked from `dist/chrome`, with no tagged release, browser-store package or license file yet (`package.json` is `private`). [CHANGELOG.md](../CHANGELOG.md) records notable changes.
+Version 0.3.0 is the first GitHub Release, distributed as a self-contained Linux x64 binary whose embedded extension is loaded unpacked after setup. There is no browser-store package or license file yet (`package.json` is `private`). [CHANGELOG.md](../CHANGELOG.md) records notable changes.

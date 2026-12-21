@@ -26,7 +26,7 @@ Brave Origin starts the native host when the extension service worker calls `run
 
 | File | Role |
 | --- | --- |
-| [`bridge/mcp-server.mjs`](../bridge/mcp-server.mjs) | Zero-dependency MCP stdio server (`gemini-advice` 0.2.0). Exposes `ask`, `reply`, `task`, `approve`, `status`, `result`, validates arguments, opens the UDS connection, enforces a per-request transport deadline and turns an expired soft wait into a `generating` handle. |
+| [`bridge/mcp-server.mjs`](../bridge/mcp-server.mjs) | Zero-dependency MCP stdio server (`gemini-advice` 0.3.0). Exposes `ask`, `reply`, `task`, `approve`, `status`, `result`, validates arguments, opens the UDS connection, enforces a per-request transport deadline and turns an expired soft wait into a `generating` handle. |
 | [`bridge/native-host.mjs`](../bridge/native-host.mjs) | Native-messaging host and UDS broker. Authenticates proxies, remaps request ids, enforces global/per-client in-flight caps and reserved control slots, routes frames to the extension, owns deadlines and acks terminal frames. |
 | [`bridge/install.mjs`](../bridge/install.mjs) | `install`, `uninstall`, `doctor` and `print-id` for the native host manifest, launcher, runtime directory and token. |
 | [`bridge/config.mjs`](../bridge/config.mjs) | Computes every path (XDG aware), reads and validates the token, derives the Chromium extension ID from a manifest public key. |
@@ -69,9 +69,11 @@ Three legs, three framings:
 
 ## Installation
 
-For a one-command local setup run `npm run setup` from the repository root. It stages `dist/chrome` (or `dist/firefox` with `--browser firefox`), runs `bridge/install.mjs install` with the shared runtime directory, merges `mcp.servers.gemini` into the OpenCode config (preserving unrelated entries and writing a timestamped `0600` backup when changing an existing file), and finishes with `doctor`. The [agent install procedure](../agents/skills/install.md) wraps this in a single prompt and explains the human browser handoff.
+Normal users install the self-contained Linux x64 release binary: download `gemini-advice-linux-x64` from GitHub Releases to `~/.local/bin/gemini-advice`, `chmod +x` it, and run `gemini-advice setup`. The binary embeds the extension files, manifest templates, native host and MCP server; setup extracts the extension (default `~/.local/share/gemini-advice/extension/chrome`), installs the native host launcher and token, merges `mcp.servers.gemini` into the OpenCode config (preserving unrelated entries and writing a timestamped `0600` backup when changing an existing file), runs doctor and prints the browser handoff. The [agent install procedure](../agents/skills/install.md) wraps this in a single prompt.
 
-`bridge/install.mjs` is the lower-level native-host installer and manages only the files it owns; it is idempotent. Every write is atomic (`O_EXCL | O_NOFOLLOW` temp file, fsync, rename), symlink targets are refused, and a partial install rolls back.
+From a source checkout (contributors), `npm run setup` stages `dist/chrome` (or `dist/firefox` with `--browser firefox`), runs `bridge/install.mjs install` with the shared runtime directory, merges the OpenCode config and finishes with `doctor`.
+
+`bridge/install.mjs` is the lower-level native-host installer used in source checkouts and in-process by the release binary; it manages only the files it owns and is idempotent. Every write is atomic (`O_EXCL | O_NOFOLLOW` temp file, fsync, rename), symlink targets are refused, and a partial install rolls back. Source-checkout commands:
 
 ```bash
 node bridge/install.mjs install                  # Brave Origin (default)
@@ -95,11 +97,11 @@ Options:
 `install` writes:
 
 - the host manifest, with `allowed_origins` pinned to `chrome-extension://<pinned-id>/` (or `allowed_extensions` for Firefox), `type: "stdio"` and `path` pointing at the launcher;
-- an executable launcher at `<dataDir>/launch-host.sh` that exports `GEMINI_ADVICE_RUNTIME_DIR` and `exec`s `node bridge/native-host.mjs "$@"`;
+- an executable launcher at `<dataDir>/launch-host.sh` that exports `GEMINI_ADVICE_RUNTIME_DIR` and `GEMINI_ADVICE_NATIVE_BROWSER` and `exec`s `<binaryPath> native-host "$@"` in the standalone binary (or `node bridge/native-host.mjs "$@"` in a source checkout);
 - the runtime directory (0700, owned by the user) and the bridge token (0600), unless a valid token already exists;
 - a 0600 `.token-owner` marker recording the SHA-256 of the token this installer wrote.
 
-The launcher and token are browser-independent, so installing for several browsers shares them. `uninstall` removes the host manifest only when its `name` and `path` still match this installer. It keeps the launcher and token while any host manifest in a managed browser directory still points at that launcher, and otherwise removes the launcher only when it carries the managed marker and the token only when it matches the `.token-owner` marker. The runtime and data directories are removed only when they end up empty. `doctor` checks Node, the extension id, the runtime directory mode, the token file mode, size and shape, the launcher, and the host manifest fields, then exits 1 if any check fails.
+The launcher and token are browser-independent, so installing for several browsers shares them. `uninstall` removes the host manifest only when its `name` and `path` still match this installer. It keeps the launcher and token while any host manifest in a managed browser directory still points at that launcher, and otherwise removes the launcher only when it carries the managed marker and the token only when it matches the `.token-owner` marker. The runtime and data directories are removed only when they end up empty. `doctor` checks the runtime executable (`runtime:` in the standalone binary or `node:` in a source checkout), the extension id, the runtime directory mode, the token file mode, size and shape, the launcher (including that it still matches the current binary/browser/runtime), and the host manifest fields, then exits 1 if any check fails.
 
 ## Paths on Linux
 
@@ -145,9 +147,18 @@ The bridge token is the only credential on the UDS leg, and it never crosses the
 
 New UDS connections must authenticate within 5 seconds. The first line must be an `auth` frame; the host compares the token in constant time (both sides hashed to 32 bytes before `timingSafeEqual`) and closes mismatches with `unauthorized`. A presented token longer than 4096 bytes is rejected before comparison. The token is never printed, logged or included in error details.
 
-## Staging and loading in Brave Origin
+## Extension loading in Brave Origin
 
-Nothing is loadable at rest: `manifests/` holds un-staged templates. Stage a complete extension directory first:
+The release binary already embeds the staged extension: `gemini-advice setup` extracts it under `<dataDir>/extension/chrome` (or `firefox` for `--browser firefox`, or the printed `--extension-dir`) and prints that directory. Load that directory unpacked in the browser:
+
+1. Open `brave://extensions`.
+2. Enable **Developer mode**.
+3. Choose **Load unpacked** and select the extension directory setup printed.
+4. Re-run `gemini-advice setup` and press **Reload** on the extension card after updating the binary; after changing the host manifest or launcher, restart Brave Origin.
+
+The extension ID shown by Brave must equal the pinned ID above.
+
+From a source checkout (contributors), nothing is loadable at rest: `manifests/` holds un-staged templates. Stage a complete extension directory first:
 
 ```bash
 npm run stage -- chrome                  # -> dist/chrome (ignored)
@@ -155,14 +166,7 @@ npm run stage -- chrome --out /tmp/opencode/gemini-advice-chrome
                                          # -> /tmp/opencode/gemini-advice-chrome/chrome
 ```
 
-Inside the repository, staging is allowed only under ignored `dist/`; any other `--out` value must be a scratch directory outside the repository. Then:
-
-1. Open `brave://extensions`.
-2. Enable **Developer mode**.
-3. Choose **Load unpacked** and select the staged directory (`dist/chrome` or `<scratch>/chrome`).
-4. After changing extension code, re-stage and press **Reload** on the extension card; after changing the host manifest, reinstall it and restart Brave Origin.
-
-The extension ID shown by Brave must equal the pinned ID above; if it differs, the manifest key is missing from the staged copy.
+Inside the repository, staging is allowed only under ignored `dist/`; any other `--out` value must be a scratch directory outside the repository. Load `dist/chrome` (or `<scratch>/chrome`) unpacked as above.
 
 ## OpenCode configuration
 
@@ -175,8 +179,9 @@ Register the stdio proxy as a local MCP server in OpenCode V2. Server entries li
     "servers": {
       "gemini": {
         "type": "local",
-        "command": ["node", "/home/user/src/gemini-advice/bridge/mcp-server.mjs"],
-        "cwd": "/home/user/src/gemini-advice",
+        "command": ["/home/you/.local/bin/gemini-advice", "mcp"],
+        "cwd": "/home/you/.local/bin",
+        "environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/run/user/1000/gemini-advice" },
         "timeout": { "execution": 900000 },
         "pool": true,
         "codemode": true
@@ -186,10 +191,11 @@ Register the stdio proxy as a local MCP server in OpenCode V2. Server entries li
 }
 ```
 
+- `gemini-advice setup` writes this entry automatically (matching the current binary path, binary directory and runtime directory) with a backup. The snippet above is for hand-editing; a source checkout uses `["node", "<repo>/bridge/mcp-server.mjs"]` with `cwd` the repository root instead.
 - `timeout.execution` is in milliseconds. 900000 (15 min) covers normal asks; raise it to 1800000 or more for Deep Research or Tasks sessions. V2 defaults are 30 s startup, 30 s catalog and 12 h execution.
 - `pool: true` shares one local server connection across directories; `codemode: true` exposes the tools as `tools.gemini.*` (Code Mode is the V2 default, stated here explicitly).
-- If the bridge was installed with a non-default `--runtime-dir`, add `"environment": { "GEMINI_ADVICE_RUNTIME_DIR": "<that path>" }`.
-- `node bridge/install.mjs install` prints a ready-made snippet in the V2 `mcp.servers` shape; `npm run setup` can also merge it into the OpenCode config with a backup.
+- `environment.GEMINI_ADVICE_RUNTIME_DIR` must match the runtime directory setup/doctor used; setup writes it automatically.
+- `gemini-advice setup --no-opencode` (or `node bridge/install.mjs install` in a source checkout) prints a ready-made snippet in the V2 `mcp.servers` shape without modifying the config.
 
 ## Tools
 
@@ -267,7 +273,7 @@ Keep one ask in flight per conversation: the extension locks a conversation to o
 - **Pinned caller.** The host manifest allows exactly one origin, `chrome-extension://<pinned-id>/`; Brave enforces it before launching the host. `native-host.mjs` re-checks the origin argument and exits with code 2 on a mismatch. The expected id comes from `bridge/config.mjs`: an explicit option, `GEMINI_ADVICE_EXTENSION_ID`, or the public `key` in the Chromium manifest template, so the origin pin is active by default; with no id available it logs a warning instead.
 - **Token-gated broker.** UDS clients must authenticate first with a 0600 owner-only token of 32-4096 printable ASCII characters, compared in constant time after hashing both sides; 5 s auth timeout; at most 16 concurrent connections, 8 in-flight requests total (6 per client) with 2 control-reserved slots by default.
 - **Filesystem hardening.** The installer refuses symlinks, world-writable parent directories without the sticky bit, non-file targets, and a runtime directory or token it does not own; it tightens an existing runtime directory only when it is empty or already holds the bridge token, writes atomically with `O_EXCL | O_NOFOLLOW`, fsyncs, and rolls back. The runtime directory must be a real 0700 directory owned by the user. The token reader re-checks through the file descriptor to resist a swap between `lstat` and `open`.
-- **Safe setup merge.** `npm run setup` refuses a symlinked or non-regular OpenCode config directory/file and invalid JSON, preserves unrelated top-level keys, servers and existing extra fields, writes a timestamped `0600` backup beside the config before changing it, and writes the updated config atomically. It never prints the bridge token or config contents.
+- **Safe setup merge.** `gemini-advice setup` (and `npm run setup` in a source checkout) refuses a symlinked or non-regular OpenCode config directory/file and invalid JSON, preserves unrelated top-level keys, servers and existing extra fields, writes a timestamped `0600` backup beside the config before changing it, and writes the updated config atomically. It never prints the bridge token or config contents. The standalone binary also validates that its launcher still matches the current binary path, runtime directory and browser, so moving the binary requires re-running setup.
 - **Browser data is never touched.** Neither the bridge nor the extension reads cookies, session tokens or account identity; Gemini's own browser session is used only by the browser.
 - **Redacted logging.** Logs carry ids, stages, durations and fixed error codes to stderr; prompts, answers, params and tokens are excluded.
 - **Bounded, validated frames.** Shared validators enforce protocol version, known frame types, method params, id syntax and an 8 MiB cap on every leg; progress frames may not carry answer text. Host-to-browser output is queued only up to 8 MiB of backpressure, then the native leg fails closed instead of growing without limit.
@@ -277,7 +283,7 @@ Residual risks: a same-user attacker who can already read the runtime directory 
 
 ## Troubleshooting
 
-Run `node bridge/install.mjs doctor` first; it names the failing file or mode. Check the extension's service-worker console in `brave://extensions` and the native host's stderr for the fixed error codes.
+Run `gemini-advice doctor` (or `node bridge/install.mjs doctor` in a source checkout) first; it names the failing file or mode. Check the extension's service-worker console in `brave://extensions` and the native host's stderr for the fixed error codes.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
@@ -290,7 +296,7 @@ Run `node bridge/install.mjs doctor` first; it names the failing file or mode. C
 | `busy` | Host in-flight caps reached (8 total, 6 per client, prompt lane 6 global / 4 per client; 2 control slots reserved), MCP pending-call cap (32), duplicate prompt, or one active turn per conversation | Wait for a running job or cancel one with `gemini_status action:"cancel"`; use `gemini_result`/`gemini_status` for control calls, which have reserved host slots. After a soft wait the bridge request slot is free, so an immediate `gemini_result` should not be busy; if rate-limited/CAPTCHA appears, pause instead of retrying |
 | `timeout` | Transport deadline reached before a handle, or a stalled turn | Keep the `job_id` if one was reported, make one bounded `result` call, raise `wait_s` or `timeout.execution` for long jobs |
 | `state: "generating"` (not an error) | The soft wait expired while the job is still running | Do not resend; collect the answer with one bounded `gemini_result` using the returned `job_id` |
-| Works until reboot, then fails | Runtime dir is on tmpfs (`$XDG_RUNTIME_DIR` default) and the token is gone | Re-run `npm run setup` with the same flags, or `node bridge/install.mjs install --browser <browser> --runtime-dir <path>` matching the original install, or use a persistent `--runtime-dir` |
+| Works until reboot, then fails | Runtime dir is on tmpfs (`$XDG_RUNTIME_DIR` default) and the token is gone | Re-run `gemini-advice setup` with the same flags, or use a persistent `--runtime-dir`; source checkout: `npm run setup` or `node bridge/install.mjs install` with the same flags |
 | `doctor` exits 1 | One or more rows marked `issue` | Fix exactly those paths/modes and rerun |
 
 ## References

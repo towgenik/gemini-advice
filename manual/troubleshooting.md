@@ -1,18 +1,19 @@
 # Troubleshooting
 
-Work from the top: check the bridge, then the extension, then Gemini itself. The Options page (Refresh status / Refresh diagnostics) and the toolbar popup show the same state in a friendlier form than an agent's error. Other chapters: [Manual](README.md), [Install](install.md), [Usage](usage.md).
+Work from the top: check the bridge, then the extension, then Gemini itself. The Options page (Refresh status / Refresh diagnostics) and the toolbar popup show the same state in a friendlier form than an agent's error. Other chapters: [Manual](README.md), [Install](install.md), [Usage](usage.md), [FAQ](faq.md).
+
+Commands below assume the release binary is at `~/.local/bin/gemini-advice`; use its actual path if you installed it elsewhere.
 
 ## First checks
 
 ```bash
-cd /path/to/gemini-advice
-npm run doctor
-# or: node bridge/install.mjs doctor
-# Chrome: npm run doctor -- --browser chrome
-# Firefox: npm run doctor -- --browser firefox
+~/.local/bin/gemini-advice doctor
+# Chrome or Firefox:
+# ~/.local/bin/gemini-advice doctor --browser chrome
+# ~/.local/bin/gemini-advice doctor --browser firefox
 ```
 
-Re-running `npm run setup` repairs the staged extension, native host, runtime token and OpenCode MCP entry in one idempotent pass (add `--browser chrome` or `--browser firefox` if you installed for that browser). Then:
+Re-running `~/.local/bin/gemini-advice setup` with the same flags repairs the extracted extension, native host, runtime token and OpenCode MCP entry in one idempotent pass. Then:
 
 - Popup badges: **Bridge on** means the local bridge is connected; **Gemini tab** means at least one owned Gemini tab is attached (hover for the owned tab-pool count); **Gemini ready** means Gemini is signed in and usable.
 - Options → Diagnostics: bridge state, extension ID, version, native host path, active jobs (with running/max, long-lane cap, queued jobs and pool tab count) and last error.
@@ -31,21 +32,21 @@ The host manifest must be at:
 
 Checks:
 
-1. Run the doctor command for your browser and runtime directory (for example `npm run doctor`, `npm run doctor -- --browser chrome`, or add `--runtime-dir <path>`) and fix every `issue` line by re-running `node bridge/install.mjs install` with the same flags.
-2. Make sure the browser and the install command see the same `HOME` and `XDG_CONFIG_HOME`. A browser started by a desktop launcher can have a different environment than your terminal; if they differ, install from the same environment or restart the browser from that shell.
-3. Compare the extension ID on `brave://extensions` with `node bridge/install.mjs print-id`. If they differ, you loaded a copy without the manifest's pinned key: load `dist/chrome` again, or reinstall with `--extension-id <id>`.
-4. If the repository moved, re-run `npm run setup` with the same flags (or `node bridge/install.mjs install` with the same `--browser` and `--runtime-dir`): the launcher contains absolute paths.
-5. If you rebooted or logged out, re-run `npm run setup` with the same flags (or `node bridge/install.mjs install --browser ... --runtime-dir ...`): the default runtime directory under `/run` is cleared and a bare command may target a different browser or path.
-6. If `XDG_RUNTIME_DIR` is unset (unusual), pass an explicit `--runtime-dir` to the install command and set the same path as `GEMINI_ADVICE_RUNTIME_DIR` in the MCP server's environment.
+1. Run `~/.local/bin/gemini-advice doctor` with your browser/runtime flags and fix every `issue` line by re-running `~/.local/bin/gemini-advice setup` with the same flags.
+2. Make sure the browser and setup see the same `HOME` and `XDG_CONFIG_HOME`. A browser started by a desktop launcher can have a different environment than your terminal; if they differ, run setup from the same environment or restart the browser from that shell.
+3. Compare the extension ID on `brave://extensions` with `~/.local/bin/gemini-advice print-id`. If they differ, the loaded extension is not from the release build: remove it and load the extension directory setup printed again (for Chrome/Firefox, use its browser-specific directory/manifest).
+4. If you moved `gemini-advice` to a different path, run `~/.local/bin/gemini-advice setup` from the new path: the launcher and OpenCode command contain absolute paths. Doctor reports a launcher mismatch if the binary moved.
+5. If you rebooted or logged out, re-run `~/.local/bin/gemini-advice setup` with the same flags you originally used: the default runtime directory under `/run` is cleared and a bare command may target a different browser or path.
+6. If `XDG_RUNTIME_DIR` is unset (unusual), use an explicit persistent `--runtime-dir` in setup; it writes the same path into the launcher and OpenCode environment.
 
 ## The extension is not connected
 
 Symptoms: "Bridge off", `extension_disconnected`, "Receiving end does not exist", or the popup shows an error instead of status.
 
 1. Reload the extension on `brave://extensions` (circular arrow), then reload the Gemini tab.
-2. Confirm the MCP server path in the OpenCode config is correct and the `timeout` is an object, not a number.
-3. Restart OpenCode.
-4. Check that the native host is installed for the browser you actually use (`--browser brave` is the default).
+2. Confirm the MCP server entry in OpenCode has `command` `[~/.local/bin/gemini-advice, "mcp"]`, `cwd` the binary's directory, and `environment.GEMINI_ADVICE_RUNTIME_DIR` matching the runtime directory from setup/doctor. `timeout` must be an object, not a number.
+3. Restart OpenCode so it starts the MCP server.
+4. Check that setup was run for the browser you actually use (`--browser brave` is the default; use `--browser chrome` or `--browser firefox` if that is your target).
 
 ## The Gemini tab group is hidden
 
@@ -110,25 +111,24 @@ The extension never signs in for you and never solves a CAPTCHA, and it does not
 Firefox support is experimental and not at parity: it uses the sidebar rather than a side panel and has no tab-group support. To try it:
 
 ```bash
-npm run stage -- firefox
-node bridge/install.mjs install --browser firefox
+~/.local/bin/gemini-advice setup --browser firefox
 ```
 
-Then load `dist/firefox/manifest.json` from `about:debugging#/runtime/this-firefox` with **Load Temporary Add-on**. The host manifest lives in `~/.mozilla/native-messaging-hosts/`. The Gecko ID is a development placeholder, so the add-on cannot be signed until it is replaced. If the sidebar does not appear, open it from Firefox's sidebar menu; if the bridge does not connect, run the doctor command with `--browser firefox`.
+Then open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the `manifest.json` path setup printed (usually `~/.local/share/gemini-advice/extension/firefox/manifest.json`). The host manifest lives in `~/.mozilla/native-messaging-hosts/`. The Gecko ID is a development placeholder, so the add-on cannot be signed until it is replaced. If the sidebar does not appear, open it from Firefox's sidebar menu; if the bridge does not connect, run `~/.local/bin/gemini-advice doctor --browser firefox`.
 
 ## OpenCode does not list the gemini tools
 
 Symptoms: no `gemini_*` tools in a fresh OpenCode session, or `opencode mcp list` does not show `gemini connected`.
 
-1. Check the config shape: OpenCode v2 uses `mcp.servers.gemini` with an object `timeout` (see [Install](install.md#4-register-the-mcp-server-in-opencode)); a legacy config may keep `mcp.gemini` directly under `mcp`. `npm run setup` writes the matching shape automatically and keeps a backup.
+1. Check the config shape: OpenCode v2 uses `mcp.servers.gemini` with an object `timeout` (see [Install](install.md)); a legacy config may keep `mcp.gemini` directly under `mcp`. `gemini-advice setup` writes the matching shape automatically and keeps a backup.
 2. Run `opencode mcp list` once. If the config is right but the server is not listed yet, restart OpenCode so it reloads the MCP configuration.
-3. If `npm run setup` failed on the OpenCode config, it refuses symlinks and invalid JSON rather than overwriting them. Fix the JSON or symlink, or run `npm run setup -- --no-opencode` and merge the printed `mcp.servers.gemini` entry by hand (or `mcp.gemini` for a legacy top-level shape); your previous file was not modified.
-4. Make sure `timeout` is an object, not a number, and that the `command` points to this checkout's `bridge/mcp-server.mjs` with an absolute Node path if `node` is not on OpenCode's PATH.
+3. If `gemini-advice setup` failed on the OpenCode config, it refuses symlinks and invalid JSON rather than overwriting them. Fix the JSON or symlink, or run `gemini-advice setup --no-opencode` and merge the printed `mcp.servers.gemini` entry by hand (or `mcp.gemini` for a legacy top-level shape); your previous file was not modified.
+4. Make sure `timeout` is an object, not a number, and that `command` points to the absolute `gemini-advice` binary path plus `mcp` (`cwd` its directory, `environment.GEMINI_ADVICE_RUNTIME_DIR` matching setup's printed runtime directory).
 5. If OpenCode still reports the server as failed, check OpenCode's own logs; the MCP server logs metadata-only errors to stderr.
 
 ## Setup failed partway
 
-`npm run setup` runs staging, host installation, OpenCode config merge and doctor in order. It validates an existing OpenCode config before staging or installing host files, so invalid JSON or a symlinked config fails without changing anything. If a later step fails, fix the reported path, JSON syntax, symlink or permission and re-run `npm run setup` with the same flags; every step is idempotent. A failed native host install rolls back its own partial files. If you need to skip OpenCode config entirely, pass `--no-opencode`.
+`gemini-advice setup` validates an existing OpenCode config before extracting the extension or installing host files, so invalid JSON or a symlinked config fails without changing anything. If a later step fails, fix the reported path, JSON syntax, symlink or permission and re-run `gemini-advice setup` with the same flags; every step is idempotent. Extraction refuses foreign non-empty directories and symlinked targets, and a failed native host install rolls back its own partial files. If you need to skip OpenCode config entirely, pass `--no-opencode`.
 
 ## Diagnostics and logs
 
@@ -137,17 +137,18 @@ Symptoms: no `gemini_*` tools in a fresh OpenCode session, or `opencode mcp list
 
 ## Reinstall from scratch
 
+Re-download the release binary over `~/.local/bin/gemini-advice`, then run setup with the flags you originally used:
+
 ```bash
-cd /path/to/gemini-advice
-npm run setup -- --browser brave
+~/.local/bin/gemini-advice setup --browser brave
 # For Chrome or a custom runtime, reuse the flags from your original install.
 ```
 
-Then reload the extension on `brave://extensions`, restart OpenCode, and open Gemini once to sign in.
+Then reload the extension on `brave://extensions`, restart OpenCode, and open Gemini once to sign in. From a source checkout, `node bridge/install.mjs uninstall` followed by `npm run setup` performs the equivalent source-based reinstall.
 
 ## Uninstall completely
 
 1. Remove the Gemini server from the OpenCode config; restart OpenCode.
-2. Remove the extension from `brave://extensions`.
-3. Run `npm run uninstall-host` (or `node bridge/install.mjs uninstall`; add `--browser chrome` or `--browser firefox`, and `--runtime-dir <path>` if you used a custom runtime).
-4. Optionally delete `dist/`.
+2. Remove the extension from `brave://extensions` (or `about:debugging` for temporary Firefox add-ons).
+3. Run `~/.local/bin/gemini-advice uninstall` (add `--browser chrome` or `--browser firefox`, and `--runtime-dir <path>` if you used a custom runtime).
+4. Optionally delete `~/.local/share/gemini-advice/extension/`, the runtime/data directories, OpenCode backups you no longer need, and `~/.local/bin/gemini-advice`.

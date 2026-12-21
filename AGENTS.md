@@ -10,7 +10,7 @@ Research and gate-closing are recorded in [`plans/0001-gemini-advice-extension.m
 
 Deeper instructions for specific kinds of work live in `agents/skills/`. Read the matching guide before starting:
 
-- [`agents/skills/install.md`](agents/skills/install.md) - when installing or verifying gemini-advice on a user's machine; contains the single copy-paste install prompt and the human/agent handoff boundaries
+- [`agents/skills/install.md`](agents/skills/install.md) - when installing or verifying gemini-advice on a user's machine; downloads the self-contained release binary and contains the single copy-paste install prompt plus the human/agent handoff boundaries
 - [`agents/skills/extension-development.md`](agents/skills/extension-development.md) - before changing manifests, content scripts, browser code, the dedicated tab, or anything coupling the extension to the bridge
 - [`agents/skills/testing.md`](agents/skills/testing.md) - before changing checks, tests, or the verification harness
 
@@ -35,7 +35,7 @@ Write a document when the thing it describes exists. Update the matching documen
 - `manifests/` - complete but un-staged MV3 templates for `chrome` and `firefox`
 - `bridge/` - native-messaging host (`native-host.mjs`), MCP stdio server (`mcp-server.mjs`), installer (`install.mjs`), plus `config.mjs`, `log.mjs`, `framing.mjs` and `protocol.mjs`
 - `skills/gemini-advice/SKILL.md` - the OpenCode skill that teaches agents when and how to use the Gemini tools
-- `scripts/` - zero-dependency setup orchestration (`setup.mjs`), staging (`stage.mjs`), structural validation (`check-scaffold.mjs`) and Markdown link checking (`check-doc-links.py`)
+- `scripts/` - release CLI/build (`release-cli.mjs`, `build-release.mjs`), source setup orchestration (`setup.mjs`), staging (`stage.mjs`), structural validation (`check-scaffold.mjs`) and Markdown link checking (`check-doc-links.py`)
 - `test/` - Omarchy-style static and unit suites run by `test/all`; gated browser e2e lives in `test/extension.d/`
 
 ## Extension Contract
@@ -47,7 +47,7 @@ These invariants hold for every change. They are the implemented contract, not a
 - **Bounded and fail-fast.** No call may stay unresolved: every layer (OpenCode MCP execution timeout, MCP proxy `wait_s`, native host, extension stage budgets) has a deadline and a terminal outcome, and the shortest applicable deadline wins. A soft wait that expires is not an error - return `ok: true` with `state: "generating"` (or `parked`/`requires_action`) and a `job_id`, never a resend. `gemini_status` and `gemini_result` are bounded control-plane calls, never completion pollers.
 - **Event-driven, no polling.** Completion is a conjunction of positive DOM evidence - turn-scoped footer `.complete`, non-empty action toolbar, no stopped marker, no stop/thinking/error, non-empty answer body, and a stable fingerprint over the settle window (250 ms foreground default, configurable 50-3000 ms; 3000 ms hidden with footer). Watchdogs are one-shot `chrome.alarms` deadlines (call `alarms.get` before `create`) that report stall or expiry only, never answer completion. No fixed sleeps, no retry-until-green, and no `requestAnimationFrame` in completion, extraction or batching. Streaming mutations coalesce in a trailing microtask with lightweight snapshots; full fingerprint/report work runs only near completion/settle.
 - **At-most-once submit.** Persist `SUBMIT_INTENT` before the click, click exactly once, require positive acceptance evidence within 15 s, and classify a timeout as `AMBIGUOUS` with no auto-resend. Cancellation is a monotonic persisted flag; late results are ignored and acked.
-- **No `manifest.json` at rest.** `manifests/chrome.json` and `manifests/firefox.json` are templates; `npm run stage` copies the selected template(s) beside `extension/` into ignored `dist/<browser>/` for browser testing (`all` by default, `--out` only outside the repository). Never edit or commit `dist/`.
+- **No `manifest.json` at rest.** `manifests/chrome.json` and `manifests/firefox.json` are templates; `npm run stage` copies the selected template(s) beside `extension/` into ignored `dist/<browser>/` for source browser testing (`all` by default, `--out` only outside the repository). `npm run release:build` embeds `extension/` and both templates into the self-contained release binary, and `gemini-advice setup` extracts the embedded extension for users (no clone/compile/Node required). Never edit or commit `dist/` or `dist-release/`.
 - **Manifest parity and least privilege.** Shared metadata stays identical across templates. Chrome uses the MV3 service worker (`background.service_worker`); Firefox uses the MV3 event page (`background.scripts`). Permissions are `storage`, `alarms`, `nativeMessaging`, `downloads`, `tabs`, plus Chrome's `sidePanel`, `tabGroups` and `offscreen`; Firefox has none of those three and uses `sidebar_action` with `open_at_install: false`. Host access is exactly `https://gemini.google.com/*`. v1 has no optional permissions, web-accessible resources, `externally_connectable`, or deny-listed permissions such as `cookies`, `webRequest`, `debugger`, `identity` or `scripting`.
 - **Declare data honestly.** Firefox sets `data_collection_permissions.required` to `["websiteContent"]` because prompts and Gemini page content leave the browser through the user's own Gemini session. Update it when data flows change, and replace the `.invalid` gecko ID with a stable project-controlled ID before signing.
 - **Identity and secrets.** The Chromium extension ID `pmmdhfddglheeneepgmodfmioghcihin` is pinned by the public `key`; the private key is never committed. Never read, store or replay Gemini cookies, authorization tokens or account identity. The bridge token stays in the 0600 runtime directory, the UDS socket is 0600 inside a 0700 directory, and logs carry IDs, stages, durations and fixed error codes only - never prompts, answers or tokens.
@@ -66,7 +66,8 @@ npm run test:static
 npm run test:unit
 npm run check       # structural validator only
 npm run check:docs  # local Markdown link checker
-npm run setup       # stage + native host + OpenCode config merge + doctor
+npm run setup       # source-checkout stage + native host + OpenCode config merge + doctor
+npm run release:build  # maintainer Bun build: dist-release/gemini-advice-linux-x64 + .sha256
 ```
 
 - Run the focused test file first (`bash test/static.d/<area>-test.sh` or `node --test test/unit/<area>.test.mjs`), then `./test/all` once at the end when shared files or runners changed.
@@ -74,7 +75,7 @@ npm run setup       # stage + native host + OpenCode config merge + doctor
 - A test earns its place by catching a real regression. Extend the test that owns the area instead of adding a new file for a small check. No snapshots or exact-tree dumps.
 - The browser e2e harness under `test/extension.d/` is gated and not registered in `./test/all`. `node test/extension.d/harness.mjs --self-check` runs pure checks; `node test/extension.d/harness.mjs --mock` runs the harness-level smoke; `GEMINI_ADVICE_E2E=1 node --test test/extension.d/e2e-mock.test.mjs` (or `npm run test:e2e:mock`) runs the full 31-scenario mock Gemini suite in a disposable Brave Origin/Chromium profile. Do not report browser e2e as passing until the relevant command has actually run. Live `/app` smoke is separate again: manual with a disposable logged-in profile and an evidence bundle (no built-in live gate script).
 - Verify visible changes in a disposable browser profile, never in the user's everyday profile, and never touch its session or port 9222. Put screenshots or recordings in the pull request, not the repository.
-- `scripts/stage.mjs` is opt-in for real smoke tests. Running `./test/all` must never stage the working repository, launch a browser, or write into the repository's `dist/` or the user's real home/OpenCode config; tooling regression cases and setup tests may invoke staging/setup only inside scratch copies they remove afterward.
+- `scripts/stage.mjs` is opt-in for real smoke tests. Running `./test/all` must never stage the working repository, launch a browser, or write into the repository's `dist/` or the user's real home/OpenCode config; tooling regression cases and setup tests may invoke staging/setup only inside scratch copies they remove afterward. Release builds are gated maintainer work (`npm run release:build` requires Bun only on the build machine); never commit the binary or `dist-release/`. Normal users install from the GitHub Release binary with `gemini-advice setup` (see `agents/skills/install.md`).
 
 See [`docs/testing.md`](docs/testing.md) for the suite contract.
 

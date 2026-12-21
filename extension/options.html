@@ -119,22 +119,23 @@
 
       <section class="card" aria-labelledby="native-host-title">
         <h2 id="native-host-title">Native host &amp; OpenCode setup</h2>
-        <p>From the gemini-advice repository, <code>npm run setup</code> performs the local setup: it stages the extension, installs the native-messaging host below, updates the OpenCode MCP entry and runs doctor. To install only the native-messaging host once per machine:</p>
+        <p>The release binary's <code>gemini-advice setup</code> performs the local setup in one go: it extracts the bundled extension, installs the native-messaging host, updates the OpenCode MCP entry and runs doctor. From a source checkout, use <code>npm run setup</code> instead. To rerun the release setup:</p>
         <div class="code-block">
-          <pre id="install-command" tabindex="0">node bridge/install.mjs install</pre>
-          <button type="button" class="button button--secondary copy-button" data-copy-target="install-command" aria-label="Copy native host install command">Copy</button>
+          <pre id="install-command" tabindex="0">gemini-advice setup</pre>
+          <button type="button" class="button button--secondary copy-button" data-copy-target="install-command" aria-label="Copy gemini-advice setup command">Copy</button>
         </div>
-        <p class="hint">Run <code>node bridge/install.mjs doctor</code> to check the installation and <code>node bridge/install.mjs uninstall</code> to remove it.</p>
+        <p class="hint">Run <code>gemini-advice doctor</code> to check the installation and <code>gemini-advice uninstall</code> to remove the host.</p>
 
-        <p>Then register the MCP server in your OpenCode configuration. <code>npm run setup</code> updates this automatically with a backup; the manual entry looks like:</p>
+        <p>Then register the MCP server in your OpenCode configuration. <code>gemini-advice setup</code> updates this automatically with a backup; the manual entry looks like:</p>
         <div class="code-block">
           <pre id="mcp-config" tabindex="0">{
   "mcp": {
     "servers": {
       "gemini": {
         "type": "local",
-        "command": ["node", "/path/to/gemini-advice/bridge/mcp-server.mjs"],
-        "cwd": "/path/to/gemini-advice",
+        "command": ["/home/you/.local/bin/gemini-advice", "mcp"],
+        "cwd": "/home/you/.local/bin",
+        "environment": { "GEMINI_ADVICE_RUNTIME_DIR": "/run/user/1000/gemini-advice" },
         "timeout": { "execution": 900000 },
         "pool": true,
         "codemode": true
@@ -144,7 +145,7 @@
 }</pre>
           <button type="button" class="button button--secondary copy-button" data-copy-target="mcp-config" aria-label="Copy OpenCode MCP configuration">Copy</button>
         </div>
-        <p class="hint">Adjust the path for your checkout. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_task</code>, <code>gemini_approve</code>, <code>gemini_status</code> and <code>gemini_result</code>. Multiple calls may be in flight at once (host default 8 total, 6 per client, with 2 control slots reserved for status/result/approve); the extension schedules them across the owned tab pool, with long jobs on their own lane.</p>
+        <p class="hint">Adjust the binary and runtime paths for your machine. <code>timeout.execution</code> is in milliseconds; raise it for Deep Research / Tasks. The server exposes <code>gemini_ask</code>, <code>gemini_reply</code>, <code>gemini_task</code>, <code>gemini_approve</code>, <code>gemini_status</code> and <code>gemini_result</code>. Multiple calls may be in flight at once (host default 8 total, 6 per client, with 2 control slots reserved for status/result/approve); the extension schedules them across the owned tab pool, with long jobs on their own lane.</p>
       </section>
 
       <section class="card" aria-labelledby="diagnostics-title">

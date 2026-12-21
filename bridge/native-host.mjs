@@ -1391,18 +1391,33 @@ function normalizeExtensionOrigin(value) {
 
 async function runMain() {
   const config = loadConfig();
-  const origin = findExtensionOrigin(process.argv);
-  const pinnedId = normalizeExtensionId(config.extensionId);
-  if (pinnedId.length > 0) {
-    const expected = `chrome-extension://${pinnedId}/`;
-    const normalized = normalizeExtensionOrigin(origin);
-    if (normalized !== expected) {
-      emitMain("error", "native_origin_rejected", { expected: pinnedId });
+  const nativeBrowser = process.env.GEMINI_ADVICE_NATIVE_BROWSER;
+  if (nativeBrowser === "firefox") {
+    const expectedGecko = process.env.GEMINI_ADVICE_FIREFOX_GECKO_ID ?? "";
+    if (
+      expectedGecko.length === 0 ||
+      !process.argv.slice(1).includes(expectedGecko)
+    ) {
+      emitMain("error", "native_origin_rejected", {
+        expected: expectedGecko.length > 0 ? expectedGecko : "(missing)",
+      });
       process.exitCode = 2;
       return;
     }
-  } else if (origin === null) {
-    emitMain("warn", "native_origin_missing", {});
+  } else {
+    const origin = findExtensionOrigin(process.argv);
+    const pinnedId = normalizeExtensionId(config.extensionId);
+    if (pinnedId.length > 0) {
+      const expected = `chrome-extension://${pinnedId}/`;
+      const normalized = normalizeExtensionOrigin(origin);
+      if (normalized !== expected) {
+        emitMain("error", "native_origin_rejected", { expected: pinnedId });
+        process.exitCode = 2;
+        return;
+      }
+    } else if (origin === null) {
+      emitMain("warn", "native_origin_missing", {});
+    }
   }
 
   const host = await startHost({ config });
@@ -1427,8 +1442,10 @@ function emitMain(level, event, fields) {
   }
 }
 
-if (isMainModule()) {
-  runMain().catch((error) => {
+async function runNativeHost() {
+  try {
+    await runMain();
+  } catch (error) {
     emitMain("error", "host_crashed", { code: errorCode(error), message: String(error?.message ?? "") });
     process.exitCode = 1;
     // Startup may have failed with the browser's stdin pipe still open; do not
@@ -1439,5 +1456,11 @@ if (isMainModule()) {
     } catch {
       // best effort
     }
-  });
+  }
+}
+
+export { runNativeHost };
+
+if (isMainModule()) {
+  void runNativeHost();
 }

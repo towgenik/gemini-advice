@@ -53,8 +53,10 @@ required_files=(
   manifests/chrome.json
   manifests/firefox.json
   plans/0000-template.md
+  scripts/build-release.mjs
   scripts/check-doc-links.py
   scripts/check-scaffold.mjs
+  scripts/release-cli.mjs
   scripts/setup.mjs
   scripts/stage.mjs
   skills/gemini-advice/SKILL.md
@@ -71,6 +73,7 @@ required_files=(
   test/static.d/shell-test.sh
   test/static.d/tooling-test.sh
   test/unit/run
+  test/unit/release-cli.test.mjs
   test/unit/setup.test.mjs
 )
 
@@ -84,7 +87,7 @@ for runner in test/all test/static test/unit/run; do
 done
 pass "test runners are executable"
 
-for script in bridge/install.mjs scripts/check-doc-links.py scripts/check-scaffold.mjs scripts/setup.mjs scripts/stage.mjs; do
+for script in bridge/install.mjs scripts/build-release.mjs scripts/check-doc-links.py scripts/check-scaffold.mjs scripts/setup.mjs scripts/stage.mjs; do
   [[ -x $ROOT/$script && ! -L $ROOT/$script ]] || fail "script is an executable regular file: $script"
 done
 pass "scripts are executable"

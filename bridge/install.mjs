@@ -29,7 +29,14 @@ import {
   tokenProblem,
 } from "./config.mjs";
 
-const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+const ROOT = (() => {
+  const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+})();
 const CHROME_MANIFEST_PATH = path.join(ROOT, "manifests", "chrome.json");
 const FIREFOX_MANIFEST_PATH = path.join(ROOT, "manifests", "firefox.json");
 const NATIVE_HOST_PATH = path.join(ROOT, "bridge", "native-host.mjs");
@@ -303,8 +310,30 @@ function deriveExtensionId() {
   return resolveExtensionIdFromManifest(CHROME_MANIFEST_PATH);
 }
 
+function normalizeRuntime(runtime) {
+  if (runtime === null || runtime === undefined) return null;
+  if (typeof runtime !== "object" || Array.isArray(runtime)) {
+    throw new Error("invalid standalone runtime metadata");
+  }
+  if (typeof runtime.binaryPath !== "string" || !path.isAbsolute(runtime.binaryPath)) {
+    throw new Error("standalone runtime binaryPath must be an absolute path");
+  }
+  if (typeof runtime.extensionId !== "string" || !EXTENSION_ID_PATTERN.test(runtime.extensionId)) {
+    throw new Error("standalone runtime extensionId must be 32 characters in a-p");
+  }
+  if (
+    typeof runtime.firefoxGeckoId !== "string" ||
+    runtime.firefoxGeckoId.length === 0 ||
+    runtime.firefoxGeckoId.length > 200 ||
+    /[\s\x00-\x1f\x7f]/.test(runtime.firefoxGeckoId)
+  ) {
+    throw new Error("standalone runtime firefoxGeckoId is invalid");
+  }
+  return runtime;
+}
+
 function resolveExtensionId(options) {
-  const extensionId = options.extensionId ?? deriveExtensionId();
+  const extensionId = options.extensionId ?? options.runtime?.extensionId ?? deriveExtensionId();
   if (!EXTENSION_ID_PATTERN.test(extensionId)) {
     throw new Error(
       `invalid extension ID ${JSON.stringify(extensionId)}: expected 32 characters in a-p`,
@@ -313,7 +342,13 @@ function resolveExtensionId(options) {
   return extensionId;
 }
 
-function firefoxGeckoId() {
+function firefoxGeckoId(runtime = null) {
+  if (
+    typeof runtime?.firefoxGeckoId === "string" &&
+    runtime.firefoxGeckoId.length > 0
+  ) {
+    return runtime.firefoxGeckoId;
+  }
   const manifest = readJsonFile(FIREFOX_MANIFEST_PATH, "manifests/firefox.json");
   const geckoId = manifest?.browser_specific_settings?.gecko?.id;
   if (typeof geckoId !== "string" || geckoId.length === 0) {
@@ -324,18 +359,26 @@ function firefoxGeckoId() {
 
 // --- installed content -----------------------------------------------------
 
-function launcherContent(runtimeDir) {
-  return [
+function launcherContent(runtimeDir, runtime = null, browser = "brave") {
+  const lines = [
     "#!/bin/sh",
     `# ${MANAGED_MARKER}; reinstall instead of editing.`,
     `GEMINI_ADVICE_RUNTIME_DIR=${shQuote(runtimeDir)}`,
     "export GEMINI_ADVICE_RUNTIME_DIR",
-    `exec ${shQuote(process.execPath)} ${shQuote(NATIVE_HOST_PATH)} "$@"`,
-    "",
-  ].join("\n");
+  ];
+  if (typeof runtime?.binaryPath === "string" && runtime.binaryPath.length > 0) {
+    lines.push(`GEMINI_ADVICE_NATIVE_BROWSER=${shQuote(browser)}`, "export GEMINI_ADVICE_NATIVE_BROWSER");
+    lines.push(
+      `exec ${shQuote(runtime.binaryPath)} native-host "$@"`,
+      "",
+    );
+    return lines.join("\n");
+  }
+  lines.push(`exec ${shQuote(process.execPath)} ${shQuote(NATIVE_HOST_PATH)} "$@"`, "");
+  return lines.join("\n");
 }
 
-function expectedHostManifest(paths, extensionId) {
+function expectedHostManifest(paths, extensionId, runtime = null) {
   const manifest = {
     name: paths.hostName,
     description: HOST_DESCRIPTION,
@@ -344,7 +387,7 @@ function expectedHostManifest(paths, extensionId) {
   };
 
   if (paths.browser === "firefox") {
-    manifest.allowed_extensions = [firefoxGeckoId()];
+    manifest.allowed_extensions = [firefoxGeckoId(runtime)];
   } else {
     manifest.allowed_origins = [`chrome-extension://${extensionId}/`];
   }
@@ -352,14 +395,15 @@ function expectedHostManifest(paths, extensionId) {
   return manifest;
 }
 
-function mcpSnippet(paths) {
+function mcpSnippet(paths, runtime = null) {
+  const standalone = typeof runtime?.binaryPath === "string" && runtime.binaryPath.length > 0;
   return {
     mcp: {
       servers: {
         gemini: {
           type: "local",
-          command: [process.execPath, MCP_SERVER_PATH],
-          cwd: ROOT,
+          command: standalone ? [runtime.binaryPath, "mcp"] : [process.execPath, MCP_SERVER_PATH],
+          cwd: standalone ? path.dirname(runtime.binaryPath) : ROOT,
           environment: {
             GEMINI_ADVICE_RUNTIME_DIR: paths.runtimeDir,
           },
@@ -715,7 +759,9 @@ function install(options) {
       ? null
       : resolveExtensionId(options);
 
-  assertExecutableFile(process.execPath, "node");
+  const runtime = options.runtime ?? null;
+  const runtimeExecutable = runtime?.binaryPath ?? process.execPath;
+  assertExecutableFile(runtimeExecutable, runtime?.binaryPath ? "gemini-advice" : "node");
 
   assertSafeParentChain(paths.runtimeDir);
   assertSafeParentChain(paths.dataDir);
@@ -738,7 +784,7 @@ function install(options) {
       writeTokenOwner(paths.tokenOwnerPath, tokenState.token, tracker);
     }
 
-    const launcher = launcherContent(paths.runtimeDir);
+    const launcher = launcherContent(paths.runtimeDir, runtime, paths.browser);
     const launcherState = fileNeedsUpdate(paths.launcherPath, launcher, LAUNCHER_MODE);
     if (launcherState.write) {
       tracker.file(paths.launcherPath, snapshotFile(paths.launcherPath));
@@ -751,7 +797,7 @@ function install(options) {
       report.launcher = "unchanged";
     }
 
-    const manifestText = `${JSON.stringify(expectedHostManifest(paths, extensionId), null, 2)}\n`;
+    const manifestText = `${JSON.stringify(expectedHostManifest(paths, extensionId, runtime), null, 2)}\n`;
     const manifestState = fileNeedsUpdate(paths.manifestPath, manifestText, MANIFEST_MODE);
     if (manifestState.write) {
       tracker.file(paths.manifestPath, snapshotFile(paths.manifestPath));
@@ -771,10 +817,10 @@ function install(options) {
     throw error;
   }
 
-  printInstallReport(paths, extensionId, report);
+  printInstallReport(paths, extensionId, report, runtime);
 }
 
-function printInstallReport(paths, extensionId, report) {
+function printInstallReport(paths, extensionId, report, runtime = null) {
   const lines = [
     `gemini-advice native messaging host installed for ${BROWSER_LABELS[paths.browser]}`,
   ];
@@ -789,22 +835,35 @@ function printInstallReport(paths, extensionId, report) {
   );
 
   if (paths.browser === "firefox") {
-    lines.push(`  firefox extension id: ${firefoxGeckoId()} (from manifests/firefox.json)`);
+    lines.push(
+      `  firefox extension id: ${firefoxGeckoId(runtime)} (${runtime?.firefoxGeckoId ? "embedded" : "from manifests/firefox.json"})`,
+    );
   }
 
-  const stageBrowser = paths.browser === "firefox" ? "firefox" : "chrome";
+  if (runtime?.inSetup) {
+    // The standalone setup command reports the extension directory and config
+    // results itself after host installation.
+  } else if (typeof runtime?.binaryPath === "string" && runtime.binaryPath.length > 0) {
+    lines.push(
+      "",
+      "  extension and OpenCode setup:",
+      `    run ${shQuote(runtime.binaryPath)} setup`,
+    );
+  } else {
+    const stageBrowser = paths.browser === "firefox" ? "firefox" : "chrome";
 
-  lines.push(
-    "",
-    "  extension build:",
-    `    npm run stage -- ${stageBrowser}`,
-    `    load unpacked from ${path.join(ROOT, "dist", stageBrowser)}`,
-    "",
-    "  OpenCode MCP config:",
-    ...JSON.stringify(mcpSnippet(paths), null, 2)
-      .split("\n")
-      .map((line) => `    ${line}`),
-  );
+    lines.push(
+      "",
+      "  extension build:",
+      `    npm run stage -- ${stageBrowser}`,
+      `    load unpacked from ${path.join(ROOT, "dist", stageBrowser)}`,
+      "",
+      "  OpenCode MCP config:",
+      ...JSON.stringify(mcpSnippet(paths, runtime), null, 2)
+        .split("\n")
+        .map((line) => `    ${line}`),
+    );
+  }
 
   console.log(lines.join("\n"));
 }
@@ -1026,7 +1085,7 @@ function checkToken(paths, ok, issue) {
   return ok(`token file: ${paths.tokenPath} (${modeString(mode)})`);
 }
 
-function checkLauncher(paths, ok, issue) {
+function checkLauncher(paths, ok, issue, runtime = null) {
   const stats = lstatOrNull(paths.launcherPath);
   if (!stats) {
     return issue(`launcher is missing: ${paths.launcherPath}`);
@@ -1050,10 +1109,24 @@ function checkLauncher(paths, ok, issue) {
   if (!content.includes(MANAGED_MARKER)) {
     return issue(`launcher is not managed by this installer: ${paths.launcherPath}`);
   }
+  if (typeof runtime?.binaryPath === "string" && runtime.binaryPath.length > 0) {
+    const expected = launcherContent(paths.runtimeDir, runtime, paths.browser);
+    if (content !== expected) {
+      return issue(
+        `launcher does not match the current binary, runtime directory or browser ` +
+          `(re-run setup after moving the binary): ${paths.launcherPath}`,
+      );
+    }
+    try {
+      assertExecutableFile(runtime.binaryPath, "gemini-advice runtime");
+    } catch (error) {
+      return issue(error.message);
+    }
+  }
   return ok(`launcher: ${paths.launcherPath} (${modeString(mode)})`);
 }
 
-function checkHostManifest(paths, extensionId, ok, issue) {
+function checkHostManifest(paths, extensionId, ok, issue, runtime = null) {
   const stats = lstatOrNull(paths.manifestPath);
   if (!stats) {
     return issue(`host manifest is missing: ${paths.manifestPath}`);
@@ -1090,7 +1163,7 @@ function checkHostManifest(paths, extensionId, ok, issue) {
   if (paths.browser === "firefox") {
     let geckoId = null;
     try {
-      geckoId = firefoxGeckoId();
+      geckoId = firefoxGeckoId(runtime);
     } catch (error) {
       problems.push(error.message);
     }
@@ -1131,10 +1204,13 @@ function doctor(options) {
   const rows = [];
   const ok = (message) => rows.push({ status: "ok", message });
   const issue = (message) => rows.push({ status: "issue", message });
+  const runtime = options.runtime ?? null;
+  const runtimeExecutable = runtime?.binaryPath ?? process.execPath;
+  const runtimeLabel = runtime?.binaryPath ? "runtime" : "node";
 
   try {
-    assertExecutableFile(process.execPath, "node");
-    ok(`node: ${process.execPath}`);
+    assertExecutableFile(runtimeExecutable, runtimeLabel);
+    ok(`${runtimeLabel}: ${runtimeExecutable}`);
   } catch (error) {
     issue(error.message);
   }
@@ -1153,8 +1229,8 @@ function doctor(options) {
 
   checkRuntimeDir(paths, ok, issue);
   checkToken(paths, ok, issue);
-  checkLauncher(paths, ok, issue);
-  checkHostManifest(paths, extensionId, ok, issue);
+  checkLauncher(paths, ok, issue, runtime);
+  checkHostManifest(paths, extensionId, ok, issue, runtime);
 
   console.log(`gemini-advice bridge doctor (${BROWSER_LABELS[paths.browser]})`);
   for (const row of rows) {
@@ -1177,9 +1253,10 @@ function printId(options) {
   process.stdout.write(`${resolveExtensionId(options)}\n`);
 }
 
-function main(argv) {
+function main(argv, runtime = null) {
   try {
     const options = parseArgs(argv);
+    options.runtime = normalizeRuntime(runtime);
 
     if (options.help) {
       printUsage();
@@ -1210,4 +1287,18 @@ function main(argv) {
   }
 }
 
-process.exitCode = main(process.argv.slice(2));
+function isMainModule() {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry.length === 0) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(entry);
+  } catch {
+    return false;
+  }
+}
+
+export { main as runInstaller, mcpSnippet };
+
+if (isMainModule()) {
+  process.exitCode = main(process.argv.slice(2));
+}

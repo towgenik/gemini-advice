@@ -24,3 +24,11 @@ if output=$(node --check "$ROOT/scripts/setup.mjs" 2>&1); then
 else
   fail "setup script parses" "$output"
 fi
+
+for script in scripts/release-cli.mjs scripts/build-release.mjs; do
+  if output=$(node --check "$ROOT/$script" 2>&1); then
+    pass "$(basename "$script") parses without being run"
+  else
+    fail "$(basename "$script") parses" "$output"
+  fi
+done

@@ -82,7 +82,7 @@ import { createLogger } from "./log.mjs";
 export const SERVER_NAME = "gemini-advice";
 
 /** MCP server version reported in `initialize`. */
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.3.0";
 
 /** MCP protocol revisions this server understands, newest first. */
 export const MCP_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2025-03-26", "2024-11-05"]);
@@ -1912,7 +1912,7 @@ function isMainModule() {
   }
 }
 
-function main() {
+function runMcpServer() {
   const server = createMcpServer({});
   let shuttingDown = false;
   const shutdown = () => {
@@ -1941,4 +1941,6 @@ function main() {
   process.once("SIGTERM", shutdown);
 }
 
-if (isMainModule()) main();
+export { runMcpServer };
+
+if (isMainModule()) runMcpServer();

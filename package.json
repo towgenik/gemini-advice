@@ -1,6 +1,6 @@
 {
   "name": "gemini-advice",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Browser extension that bridges OpenCode agents to the real Gemini web app and returns compact, structured answers.",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
+    "release:build": "node scripts/build-release.mjs",
     "check": "node scripts/check-scaffold.mjs",
     "check:docs": "python3 scripts/check-doc-links.py",
     "stage": "node scripts/stage.mjs",

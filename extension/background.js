@@ -133,7 +133,7 @@ import {
 // Constants
 // ---------------------------------------------------------------------------
 
-const EXTENSION_VERSION = "0.2.0";
+const EXTENSION_VERSION = "0.3.0";
 const NATIVE_HOST_NAME = "com.gemini.advice";
 const SIDEPANEL_PORT = "sidepanel";
 
